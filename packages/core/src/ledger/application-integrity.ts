@@ -45,11 +45,11 @@ export function snapshotApplicationHash(application: PreparableApplication): App
   const revert = full.revert;
   if (full.mode === "revert") {
     if (revert === undefined) {
-      throw new LedgerError("hash-mismatch", "A revert application must carry its revert payload");
+      throw new LedgerError("hash-mismatch", "A revert application must have its revert payload");
     }
     checkRevertPayload(revert);
   } else if (revert !== undefined) {
-    throw new LedgerError("hash-mismatch", "Only a revert application may carry a revert payload");
+    throw new LedgerError("hash-mismatch", "Only a revert application may have a revert payload");
   }
   const bytes = applicationHashBytes({
     domain: "racoons:application:v1",

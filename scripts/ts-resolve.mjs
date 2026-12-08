@@ -36,8 +36,9 @@ function readPaths() {
 
 const PATHS = readPaths();
 
-// A name mapping is used only when its target exists: a missing source file must not
-// turn into a silent resolution failure of the built package that might be present.
+// A matched name must resolve to one of its source targets. When the mapping is
+// present but every target is gone, falling through would load the package's built
+// `dist/` and test stale output while reporting green (ISSUE-999), so it throws.
 function sourceTarget(specifier) {
   for (const [name, targets] of Object.entries(PATHS)) {
     if (name !== specifier) continue;
@@ -45,6 +46,8 @@ function sourceTarget(specifier) {
       const candidate = join(ROOT, target);
       if (existsSync(candidate)) return pathToFileURL(candidate).href;
     }
+    throw new Error(`ts-resolve: ${specifier} is mapped in ${TSCONFIG} but its source target `
+      + `is missing (${targets.join(', ')}); refused to fall back to the built package`);
   }
   return undefined;
 }

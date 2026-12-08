@@ -3,7 +3,7 @@ import type {
   RuleId, SessionId, Sha256, SourceRef,
 } from "../types/identity.js";
 import type { Clock } from "../types/transcript.js";
-import type { BreakerState, ValidationIssue } from "../guard/types.js";
+import type { ValidationIssue } from "../guard/types.js";
 import type { RevertCost } from "../revert/types.js";
 import type { BlobStore } from "./blob-store.js";
 import type { RecallRecord } from "./manifest.js";
@@ -75,6 +75,15 @@ export interface ApplyReceipt {
   readonly appliedAtMs: number;
 }
 
+/**
+ * The receipt field whose value differs from the prepared intent (ISSUE-913).
+ * `receiptMismatchField` checks the shape in this order, so a conflict row can
+ * name the first field that failed.
+ */
+export type ReceiptField =
+  | "intentId" | "sessionId" | "applicationSha256"
+  | "baseRevision" | "resultRevision" | "appliedAtMs";
+
 export interface LedgerEventBase {
   readonly sessionId: SessionId;
   readonly eventKey: string;
@@ -86,13 +95,11 @@ export type LedgerEvent = LedgerEventBase & (
       readonly applicationSha256: Sha256 }
   | { readonly kind: "applied"; readonly receipt: ApplyReceipt }
   | { readonly kind: "abandoned"; readonly intentId: IntentId;
-      readonly reason: string }
+      readonly reason: string;
+      /** The port's own refusal code and detail, when it kept one (additive). */
+      readonly code?: string; readonly detail?: string }
   | { readonly kind: "validation"; readonly eventId: EventId;
-      readonly ok: boolean; readonly issues: readonly ValidationIssue[];
-      readonly breaker: BreakerState }
-  | { readonly kind: "breaker-disabled"; readonly turnOrdinal: number;
-      readonly reason: "two-validation-failures" }
-  | { readonly kind: "breaker-announced"; readonly recordId: string }
+      readonly ok: boolean; readonly issues: readonly ValidationIssue[] }
 );
 
 export interface LedgerEntry {

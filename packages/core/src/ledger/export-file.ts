@@ -122,7 +122,7 @@ export async function exportSession(
       ...partRows.map(row => text(row, "blob_sha256")),
     ])].sort();
     const blobRows = inClause(db, "blobs", hashes, "sha256 ASC");
-    if (blobRows.length !== hashes.length) mismatch("Ledger omits a blob its recalls name");
+    if (blobRows.length !== hashes.length) mismatch("The backup omits a blob its recalls name");
     recorded = tableRows(
       db, sessionId, recalls, { recalls: recallRows, "recall_parts": partRows, blobs: blobRows },
     );
@@ -134,11 +134,11 @@ export async function exportSession(
   const blobs: ArchiveBlob[] = [];
   for (const row of recorded.blobs) {
     const hash = row["sha256"];
-    if (typeof hash !== "string") mismatch("Invalid sha256 in a ledger row");
+    if (typeof hash !== "string") mismatch("Invalid sha256 in a backup row");
     assertHash(hash);
     const length = row["byte_length"];
     if (typeof length !== "number" || !Number.isSafeInteger(length)) {
-      throw new LedgerError("storage", "Invalid byte_length in a ledger row");
+      throw new LedgerError("storage", "Invalid byte_length in a backup row");
     }
     const body = new Uint8Array(await store.get(hash));
     await verifyBytes(body, hash, length);
@@ -161,15 +161,15 @@ export function parseArchiveDocument(bytes: Bytes): LedgerArchiveDocument {
   try {
     raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch (error) {
-    throw new LedgerError("hash-mismatch", "Malformed ledger archive", { cause: error });
+    throw new LedgerError("hash-mismatch", "Malformed backup archive", { cause: error });
   }
   const root = record(raw, "archive");
   if (root["kind"] !== ARCHIVE_KIND) {
-    throw new LedgerError("unsupported-schema", "Archive is not a CREMATOR ledger archive");
+    throw new LedgerError("unsupported-schema", "Archive is not a CREMATOR backup archive");
   }
   if (root["version"] !== ARCHIVE_VERSION) {
     throw new LedgerError("unsupported-schema",
-      `Unsupported ledger archive version ${String(root["version"])}`);
+      `Unsupported backup archive version ${String(root["version"])}`);
   }
   const sessionId = root["sessionId"];
   if (typeof sessionId !== "string" || sessionId.trim() === "") {
@@ -197,7 +197,7 @@ export function parseArchiveDocument(bytes: Bytes): LedgerArchiveDocument {
     if (typeof hash !== "string") mismatch("Archive blob names no hash");
     assertHash(hash);
     const values = entry["bytes"];
-    if (!Array.isArray(values)) mismatch("Archive blob carries no bytes");
+    if (!Array.isArray(values)) mismatch("Archive blob has no bytes");
     const body = new Uint8Array(values.length);
     values.forEach((value: unknown, offset: number) => {
       if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) {
@@ -284,7 +284,7 @@ function project(name: ArchiveTableName, rows: readonly Row[]): readonly Archive
 function value(row: Row, column: string): SqlValue {
   const found = row[column];
   if (found === null || typeof found === "string" || typeof found === "number") return found;
-  throw new LedgerError("storage", `Invalid ${column} in a ledger row`);
+  throw new LedgerError("storage", `Invalid ${column} in a backup row`);
 }
 
 function archiveRow(spec: ArchiveTableSpec, raw: unknown, index: number): ArchiveRow {
@@ -292,7 +292,7 @@ function archiveRow(spec: ArchiveTableSpec, raw: unknown, index: number): Archiv
   const keys = Object.keys(row).sort();
   if (keys.length !== spec.columns.length ||
       keys.some((key, position) => key !== [...spec.columns].sort()[position])) {
-    mismatch(`Archive ${spec.name} row ${String(index)} carries the wrong columns`);
+    mismatch(`Archive ${spec.name} row ${String(index)} has the wrong columns`);
   }
   const output: Record<string, SqlValue> = {};
   for (const column of spec.columns) {

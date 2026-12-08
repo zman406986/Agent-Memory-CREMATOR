@@ -4,7 +4,7 @@ import type { TranscriptNode } from "../types/transcript.js";
 import { splitLineOffsets } from "../util/lines.js";
 import { unitRemoval } from "../units/tracker.js";
 import type { ProcessingUnit } from "../units/types.js";
-import { clampDescriptor, normalizeLabel } from "./labels.js";
+import { normalizeLabel } from "./labels.js";
 import type { KeptLineSpan, Verdict, VerdictState } from "./types.js";
 
 /** The rule id a verdict plan carries; the guard accepts `verdict` ops under it. */
@@ -49,11 +49,12 @@ export interface VerdictRemoval {
  * names the removed ranges and carries no descriptor.
  *
  * A verdict whose spans cannot be satisfied — malformed, out of the unit's
- * bounds, keeping every line or keeping none — is planned as nothing. The
- * planner never repairs an answer: the guard refuses the batch instead, and a
- * hand-built state that skips the batch is still refused by the same guard
- * re-derivation. There are no defaults in either direction, so an unanswered
- * unit is never burned by silence.
+ * bounds, keeping none, or a `forgetlines` naming every line — is planned as
+ * nothing. The planner never repairs an answer: the guard refuses those rows
+ * instead. A `keeplines` that keeps every line is planned as nothing too, but
+ * it is no refusal: it is a keep, and ADR-0131 reads it as one, so the unit
+ * stays whole and the rest of the answer applies. There are no defaults in
+ * either direction, so an unanswered unit is never burned by silence.
  *
  * A keep-only window has nothing to apply: there is no `ack` operation in the
  * plan vocabulary. The ack is a seam-level record (design-protocol §7 item 2),
@@ -120,7 +121,8 @@ export function planVerdictApplication(input: VerdictPlanInput): RulePlan | null
  * The removal one verdict claims, derived from the unit and the verdict alone.
  * `null` when the verdict names no legal removal: a `keepall`, a unit that is
  * not line-addressable under a partial class, malformed or out-of-unit spans, or
- * a partial class that keeps every line or gives up none of them.
+ * a partial class that gives up none of them (a `keeplines` keeping every line
+ * derives nothing because it is a keep, not because it is refused — ADR-0131).
  *
  * Span semantics (ISSUE-017): `from`/`to` are 1-based, inclusive and relative
  * to the unit's own content, so `1` is the unit's first line whatever line of
@@ -235,18 +237,36 @@ export function complementLineSpans(
 }
 
 /**
+ * True when the answer keeps every line of its unit: a `keeplines` whose merged
+ * spans cover the unit's own `1..L` names everything, so it removes nothing and
+ * is a `keepall` in other words (ADR-0131). That row is a keep, never a refusal,
+ * and it is the one shape the plan derives nothing for and the guard lets pass.
+ * Only a `keeplines` can answer this way; `forgetlines`' mirror names every line
+ * as the whole unit and is still refused.
+ */
+export function keepsEveryLine(verdict: Verdict, unit: ProcessingUnit): boolean {
+  if (verdict.action !== "keeplines") return false;
+  const lines = unit.span.lineRange;
+  if (lines === null) return false;
+  const count = lines.endLineInclusive - lines.startLine + 1;
+  const named = normalizeKeptSpans(verdict.ranges);
+  if (named === null || named.length === 0) return false;
+  return complementLineSpans(named, count).length === 0;
+}
+
+/**
  * The label a receipt may show for one verdict: the clamped descriptor for a
  * `forgetall`, normalised to one line, with blank becoming `null` so the floor
  * line ships without one. A `keeplines` or `forgetlines` receipt carries no
  * descriptor.
  *
- * The clamp is the plan layer's headroom: an over-long descriptor is cut and
- * marked rather than silently shipped. The guard still refuses an over-limit
- * answer, so an agent's overshoot is re-asked, never absorbed.
+ * There is no clamp: the tombstone carries the whole descriptor the model wrote,
+ * at any length (owner ruling 2026-12-08, ADR-0124). `receiptLabel` still
+ * collapses it to one line and trims it.
  */
 export function receiptLabelFor(verdict: Verdict): string | null {
   if (verdict.action !== "forgetall") return null;
-  return receiptLabel(clampDescriptor(verdict.summary ?? ""));
+  return receiptLabel(verdict.summary ?? "");
 }
 
 /**

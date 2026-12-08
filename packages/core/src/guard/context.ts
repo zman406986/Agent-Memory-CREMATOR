@@ -1,7 +1,9 @@
 import type { Episode } from "../episodes/types.js";
 import type { ByteRange } from "../types/identity.js";
 import type { TranscriptNode } from "../types/transcript.js";
-import type { ValidationCode, ValidationInput, ValidationIssue } from "./types.js";
+import type {
+  UnappliedDecision, ValidationCode, ValidationInput, ValidationIssue,
+} from "./types.js";
 
 export interface CheckContext {
   readonly value: ValidationInput;
@@ -9,6 +11,8 @@ export interface CheckContext {
   readonly episodes: readonly Episode[];
   readonly freshStart: number;
   readonly issues: ValidationIssue[];
+  /** Decision rows the pass applies nothing for (ADR-0131); never a refusal. */
+  readonly unapplied: UnappliedDecision[];
 }
 export type Report = (code: ValidationCode, detail: string, nodeId?: string | null) => void;
 export function reporter(context: CheckContext, ruleId: string | null, operationIndex: number | null): Report {

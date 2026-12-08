@@ -49,7 +49,7 @@ The mount entry is the subpath export; the package's default entry has no host d
 ```yaml
 - insert:
     - id: racoons-mount
-      name: 'file:///C:/Users/<user>/Desktop/racoons/dist/plugin.js'
+      name: 'file:///<absolute path to the unpacked cremator-dsh>/dist/plugin.js'
       config:
         barBytes: 512
         enforcement: apply
@@ -61,10 +61,9 @@ The mount entry is the subpath export; the package's default entry has no host d
 ```
 
 The entry is a Cordis plugin (`name`, `inject`, `apply`) and also exports a default instance, so a
-`file:///` specifier or a bare package specifier both work. The example URL is for the
-`C:\Users\<user>\` device; on the other use
-`file:///C:/Users/<user>/Desktop/racoons/dist/plugin.js`. Config keys are the
-mount's flat knobs:
+`file:///` specifier or a bare package specifier both work. In the example URL,
+`<absolute path to the unpacked cremator-dsh>` stands for the absolute path of the folder where
+the package is unpacked. Config keys are the mount's flat knobs:
 `barBytes`, `floorBytes`, `episodeNoNewPathSteps`, `sealMaxLatencyTurns`, `minCutFreedBytes`,
 `enforcement`, `recordName`, `anchors`, `judgeTimeoutMs`, `crematorStorageRoot`,
 `contextWindowTokens`, `pruneThresholdTokens`, `nativeCompactionBackstop`, `entryAskTrigger`,
@@ -80,37 +79,36 @@ the pass the turn's `agent/pre-step` runs inside the open turn. The marker step 
 so the model sees no `/cremate` message and the turn sends no request; the marker carries the
 command's id as `source.commandId`. The pass must run inside a turn because the host's session log
 accepts a tool-result surface replacement only with an open turn; running it from the handler
-corrupts the stored session (ISSUE-535). A typed `/cremate` message keeps its queued path: it marks
+corrupts the stored session. A typed `/cremate` message keeps its queued path: it marks
 the session and the next `agent/pre-step` runs the pass.
 
-Defaults that matter: `barBytes` 512 (ADR-0051), `enforcement` `apply` (ADR-0008; `record-only` is
-the explicit opt-out), `entryAskGrammar` `jsonl-20`, `pruneAskGrammar` `nokeepall` (ADR-0056), and
+Defaults that matter: `barBytes` 512, `enforcement` `apply` (`record-only` is the explicit
+opt-out), `entryAskGrammar` `jsonl-20`, `pruneAskGrammar` `nokeepall`, and
 `nativeCompactionBackstop` `true`. `contextWindowTokens` is the host window the apply leg plans
-against; `pruneThresholdTokens` is the absolute depth bar (test value 60,000) and requires the window.
-`entryAskTrigger` defaults to `{ mode: "off" }`: the per-result entry ask is retired (ADR-0050), and
+against; `pruneThresholdTokens` is the absolute depth bar (60,000 in the sample) and requires the window.
+`entryAskTrigger` defaults to `{ mode: "off" }`: the per-result entry ask is retired, and
 the entry seam stays for compatibility. An explicit `{ mode: "count" }` selects the retired
 per-result cadence; `entryAskBatchSize` applies only on that path.
 
-`capBytes` and `capHeadBytes` are accepted and ignored since 2026-10-23: ADR-0014 scrapped the
-entry-time cap, so an old config file still mounts and neither value is read. Remove them from new
-rows. `minCutFreedBytes` is also accepted and ignored: the cut is the earliest forgotten node
-(ADR-0034). `anchors` is also accepted and ignored: ADR-0028 removed the judge pass, so the entry
+`capBytes` and `capHeadBytes` are accepted and ignored since 2026-10-23: the entry-time cap was
+scrapped, so an old config file still mounts and neither value is read. Remove them from new
+rows. `minCutFreedBytes` is also accepted and ignored: the cut is the earliest forgotten node.
+`anchors` is also accepted and ignored: the judge pass was removed, so the entry
 checkpoint's ask renders its anchors unconditionally and no config value selects an arm.
 
 ## Durable storage
 
-Storage is durable per session (ADR-0013): session `N`'s trash ledger is
+Storage is durable per session: session `N`'s trash ledger is
 `<crematorStorageRoot>/sessions/N/ledger.sqlite` with its blobs in the sibling `blobs/`
-directory. Removals survive a restart via the durable ledger (ADR-0015); a host-confirmed
+directory. Removals survive a restart via the durable ledger; a host-confirmed
 conflict blocks and journals.
 
 Only the storage root is configurable; a per-session path pair (`databasePath` + `blobRoot`) is
 refused with `explicit-storage-paths`, because one shared ledger would break the per-session rule.
 
 `crematorStorageRoot` is the config key. It must be absolute. Absent, it resolves to
-`<DSH_HOME>/storages/cremator`, where `DSH_HOME` defaults to `~/.dsh`:
-`C:\Users\<user>\.dsh\storages\cremator` on one owner device, `C:\Users\<user>\.dsh\storages\cremator`
-on the other. `storages` is dsh's own storage root; `cremator` is a subdirectory, so no dsh file
+`<DSH_HOME>/storages/cremator`, where `DSH_HOME` is `~/.dsh` by default. `storages` is dsh's own
+storage root; `cremator` is a subdirectory, so no dsh file
 is ever shared — CREMATOR stamps its own `application_id` and `user_version`, and a shared file
 would be unreadable by both sides.
 
@@ -121,7 +119,7 @@ import { createRacoonsPlugin } from 'cremator-dsh';
 
 const plugin = createRacoonsPlugin({
   config: { enforcement: 'apply', barBytes: 512,
-    crematorStorageRoot: 'C:/Users/<user>/.dsh/storages/cremator' },
+    crematorStorageRoot: '<DSH_HOME>/storages/cremator' },
   journal: (record) => console.error(record.kind),
 });
 // mount: await plugin.apply(ctx)
@@ -129,9 +127,9 @@ const plugin = createRacoonsPlugin({
 
 The mount journals one `mounted` record carrying `ledgerSource`
 (`'durable' | 'host' | 'memory'`), `node` (`process.version`) and, for the durable source,
-`storageRoot` — the runtime evidence ADR-0013 ruling 8 asks for.
+`storageRoot` — the runtime evidence the storage decision asks for.
 
-`':memory:'` is for tests only, through the programmatic `storage` option; no config value
+`':memory:'` is for throwaway runs only, through the programmatic `storage` option; no config value
 selects it.
 
 ### Degradation
@@ -144,14 +142,14 @@ selects it.
   process never minted fails as `not-found`. A retry that succeeds journals `storage-recovered` and
   the mount is fully live.
 - **A restart keeps removals live.** The durable ledger's `applied` receipts are the record of
-  record (ADR-0015): a fresh port answers `unknown` for an intent it never saw, and the removal
+  record: a fresh port answers `unknown` for an intent it never saw, and the removal
   still counts as applied. A host that positively answers `not-applied` contradicts the ledger:
   the pass blocks and journals a `receipt-conflict`. Recall is a read of the durable ledger and
   keeps working either way.
 - **Retention.** Archived bytes live until the user deletes the session directory. There is no
   automatic deletion and no expiry in v1.
 - **Scope.** A recall id resolves within the session that minted it, including after a restart or
-  resume of that session. Cross-session recall is out of scope (ADR-0013 ruling 7).
+  resume of that session. Cross-session recall is out of scope.
 
 The `necromancy` model-facing tool returns the projected output (`recallId`, `text`, `byteLength`,
 `parts`), never the ledger record's `Uint8Array` parts: dsh requires every tool value to be
@@ -160,11 +158,11 @@ admitted request at its next step or turn-end boundary, as one revert plus one r
 
 ## Status
 
-Append-mode Seal is enforced; the entry-time cap is scrapped (ADR-0014, 2026-10-23). Verdict
-enforcement defaults to `apply` (ADR-0008); `record-only` is the explicit opt-out. The
-stale-read and superseded-read proof rules ship and run in the mount's at-rest pass (ISSUE-045
-C3). Per-call usage reconciliation from the host's `assistant/message` row is wired (ISSUE-045
-D1). The per-path coverage meter's rows ride `SessionSnapshot.pathCoverage`, and the recall
+Append-mode Seal is enforced; the entry-time cap is scrapped (2026-10-23). Verdict
+enforcement defaults to `apply`; `record-only` is the explicit opt-out. The
+stale-read and superseded-read proof rules ship and run in the mount's at-rest pass.
+Per-call usage reconciliation from the host's `assistant/message` row is wired.
+The per-path coverage meter's rows ride `SessionSnapshot.pathCoverage`, and the recall
 source-fallback reader is wired (`recallReader`, `recallFromSource`).
 
 ## License

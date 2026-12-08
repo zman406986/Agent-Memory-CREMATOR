@@ -37,9 +37,9 @@ export interface KeepAllVerdict extends VerdictBase {
 
 /**
  * Named spans are kept; their complement inside the unit is removed. At least
- * one line must be kept and at least one removed: keeping every line is a
- * `keepall` and keeping none is a `forgetall` in disguise, and both are
- * refused by the guard.
+ * one line must be kept: keeping none is a `forgetall` in disguise and is
+ * refused by the guard. Keeping every line is a `keepall` in other words, and
+ * that row is a keep the guard names once rather than a refusal (ADR-0131).
  */
 export interface KeepLinesVerdict extends VerdictBase {
   readonly action: "keeplines";
@@ -64,7 +64,9 @@ export interface ForgetLinesVerdict extends VerdictBase {
 export interface ForgetAllVerdict extends VerdictBase {
   readonly action: "forgetall";
   /**
-   * The receipt descriptor: at most 25 words as advertised. `null` or a blank
+   * The receipt descriptor: any length is accepted, whole, and carried whole in
+   * the marker (owner ruling 2026-12-08, ADR-0124; the ask suggests under 50
+   * words). `null` or a blank
    * string ships the floor receipt line without one.
    */
   readonly summary: string | null;

@@ -54,6 +54,12 @@ export interface PruneAnswerRowAnswered {
   readonly status: "answered";
   /** The wire verdict plus its `keeplines` summary when the answer carried one. */
   readonly answer: WireAnswer;
+  /**
+   * ADR-0127: the row's `keeplines` named a line past the row's own `L`, so the
+   * answer applied is the whole row. Counted on the `prune-table` line; it
+   * changes nothing the unit does beyond keeping it whole.
+   */
+  readonly keptWhole?: true;
 }
 
 export interface PruneAnswerRowRefused {
@@ -168,7 +174,7 @@ export function parsePruneAnswer(
     for (const index of indices) {
       if (answered.has(index) || refusals.has(index)) continue;
       refusals.set(index, refusalRow(index, options, "missing-index",
-        `No verdict was given for index ${String(index)}; that unit is kept.`, null));
+        `No decision was given for index ${String(index)}; that unit is kept.`, null));
     }
   }
 
@@ -180,7 +186,7 @@ export function parsePruneAnswer(
     // Every index is answered or refused above; the fallback is the refusal rule
     // itself, never a silent keepall, so a bug here still keeps the unit.
     return refusals.get(index) ?? refusalRow(index, options, "missing-index",
-      `No verdict was given for index ${String(index)}; that unit is kept.`, null);
+      `No decision was given for index ${String(index)}; that unit is kept.`, null);
   });
   return { rows, rejected };
 }
@@ -208,10 +214,10 @@ function stampAt(options: ParsePruneAnswerOptions, index: number): WireStamp {
   const stamp = options.stamps.get(index);
   if (stamp === undefined) throw new RangeError(`No stamp for index ${String(index)}.`);
   if (typeof stamp.unitId !== "string" || stamp.unitId.length === 0) {
-    throw new RangeError(`The stamp for index ${String(index)} carries an empty unit id.`);
+    throw new RangeError(`The stamp for index ${String(index)} has an empty unit id.`);
   }
   if (!Number.isSafeInteger(stamp.answeredInRound)) {
-    throw new RangeError(`The stamp for index ${String(index)} carries a non-integer round.`);
+    throw new RangeError(`The stamp for index ${String(index)} has a non-integer round.`);
   }
   return stamp;
 }

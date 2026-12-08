@@ -143,7 +143,7 @@ export function prepareLedgerFile(options: LedgerFileOptions): LedgerFileOutcome
       releaseMigrationLock(lock);
     }
   } catch (error) {
-    throw storageError(error, "Cannot prepare trash ledger file");
+    throw storageError(error, "Cannot prepare the trash backup file");
   }
 }
 
@@ -180,7 +180,7 @@ function planFor(main: string, facts: Facts): FilePlan {
       // Never re-read the backup (ruling), and never silently start an
       // empty ledger over one: that would lose the recorded history.
       return { kind: "refuse", error: new LedgerError("storage",
-        `Trash ledger is missing; ${backup} exists but no complete rebuild is staged`) };
+        `The trash backup is missing; ${backup} exists but no complete rebuild is staged`) };
     }
     return { kind: "resume", backup, staged };
   }
@@ -190,7 +190,7 @@ function planFor(main: string, facts: Facts): FilePlan {
   }
   if (facts.applicationId !== 0 && facts.applicationId !== LEDGER_APPLICATION_ID) {
     return { kind: "refuse", error: new LedgerError("unsupported-schema",
-      `Database is not a CREMATOR trash ledger (application id ${String(facts.applicationId)})`) };
+      `Database is not a CREMATOR trash backup (application id ${String(facts.applicationId)})`) };
   }
   if (facts.version === SCHEMA_VERSION || facts.version === 0) {
     // 0 is an uninitialized SQLite file: `initializeSchema` stamps it, or
@@ -200,14 +200,14 @@ function planFor(main: string, facts: Facts): FilePlan {
   const backupSuffix = BACKUP_SUFFIXES.find(([version]) => version === facts.version)?.[1];
   if (backupSuffix === undefined) {
     return { kind: "refuse", error: new LedgerError("unsupported-schema",
-      `Unsupported trash ledger schema ${String(facts.version)}`) };
+      `Unsupported trash backup schema ${String(facts.version)}`) };
   }
   const backup = `${main}${backupSuffix}`;
   if (existsSync(backup)) {
     // Ruling: an old-version file with its `.bak` sibling is never re-read.
     // Rebuilding again would overwrite the evidence of the first migration.
     return { kind: "refuse", error: new LedgerError("unsupported-schema",
-      `Refusing to re-read a version-${String(facts.version)} trash ledger beside ${backup}`) };
+      `Refusing to re-read a version-${String(facts.version)} trash backup beside ${backup}`) };
   }
   return { kind: "rebuild", backup };
 }
@@ -315,7 +315,7 @@ function rebuild(
       staged.exec("ROLLBACK");
       throw error;
     }
-    assertQuickCheck(staged, "Staged trash ledger failed its integrity check");
+    assertQuickCheck(staged, "Staged trash backup failed its integrity check");
   } finally { staged.close(); }
   onStep?.("staged");
 
@@ -408,7 +408,7 @@ function stagingVersion(staging: string): number | null {
       "SELECT name FROM sqlite_master WHERE type = 'table'").all(), "sqlite_master")
       .map(row => row["name"]);
     if (!LEDGER_TABLES.every(table => tables.includes(table))) return null;
-    assertQuickCheck(db, "Incomplete staged ledger");
+    assertQuickCheck(db, "Incomplete staged backup");
     return version;
   } catch {
     return null;
@@ -534,7 +534,7 @@ function acquireMigrationLock(main: string): HeldMigrationLock {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         throw new LedgerError("storage",
-          `Trash ledger migration is already in progress: ${path}` +
+          `Trash backup migration is already in progress: ${path}` +
           (owner === null ? "" : ` (pid ${String(owner.pid)})`));
       }
       sleepSync(Math.min(MIGRATION_LOCK_RETRY_MS, remaining));
@@ -578,7 +578,7 @@ function releaseMigrationLock(lock: HeldMigrationLock): void {
     unlinkSync(lock.path);
   } catch (error) {
     if (!hasCode(error, "ENOENT")) {
-      throw storageError(error, "Cannot release trash ledger migration lock");
+      throw storageError(error, "Cannot release trash backup migration lock");
     }
   }
 }

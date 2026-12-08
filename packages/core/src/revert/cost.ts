@@ -163,7 +163,7 @@ function freedBytesOfItem(item: RevertItem): number {
 function receiptFor(receiptBytes: (index: number) => number, index: number): number {
   const bytes = receiptBytes(index);
   if (!Number.isSafeInteger(bytes) || bytes < 0) {
-    throw new Error(`Receipt bytes for index ${index} must be a non-negative safe integer`);
+    throw new Error(`The tombstone for index ${index} must have a non-negative safe byte count`);
   }
   return bytes;
 }

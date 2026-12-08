@@ -1,18 +1,15 @@
 /**
- * Line anchors: the deterministic numbering aid the landed-then-ask checkpoint
- * and the bulk prune both carry (ISSUE-058 chunk AN-2; ADR-0022 §5–§8). The
- * mechanics are the binding design at `docs/plans/2026-10-26-anchor/design.md`;
- * this module implements that file and decides nothing new.
+ * Line anchors: the deterministic numbering aid the bulk prune carries over each
+ * table row (ISSUE-058 chunk AN-2; ADR-0022 §5–§8). The mechanics are the
+ * binding design at `docs/plans/2026-10-26-anchor/design.md`; this module
+ * implements that file and decides nothing new.
  *
- * One anchor names a line's 1-based number, optionally out of the result's total
- * `N`, and closes with the tail of that line's content:
+ * One anchor names a line's 1-based number out of the result's total `N`, and
+ * closes with the tail of that line's content:
  *
  *     line 67 of 201 ends with "148 rows to /var/log/app/ingest.jsonl"
- *     line 67 ends with "148 rows to /var/log/app/ingest.jsonl"
  *
- * The prune lane uses the first form, one unit per row, so each row states its
- * own total. The entry ask uses the second: it states `N` once, in the sentence
- * that introduces the quotes.
+ * One unit per row, so each row states its own total.
  *
  * A blank band of two or more lines is stated plainly instead of quoting a
  * far-away line:
@@ -24,20 +21,29 @@
  * neighbours. Because the anchor is a pure function of the bytes, a replay
  * reproduces the same text with no seed to record.
  *
- * Three functions, one rule each:
+ * A body that is exactly one line has no second line position to place a second
+ * quote at, so ADR-0080 gives it its own entry point: the two quotes of a
+ * tabled row come from two byte shares of that one line, and both read
+ * `line 1 of 1 ends with "..."`. The fallbacks are the existing ones.
+ *
+ * Five functions, one rule each:
  *
  * - `quoteLineTail` is the ONE quoting routine: trim the tail, take the last
  *   whole words under the caps, and answer `""` when nothing quotable is left.
+ * - `quoteLineEndingAt` is the same routine at a byte offset inside the line:
+ *   ADR-0080's second entry point, never a second set of fallbacks.
+ * - `oneLineAnchors` is the one-line body's row pair: the two byte shares, each
+ *   rendered in the same format with `N = 1`, never de-duplicated.
  * - `anchorsAt` is the ONE fallback-and-render core: one anchor per 1-based
  *   position a seam supplies, with the band notice, the nearest earlier
  *   quotable line, and omission.
- * - `anchorsFor` is the entry seam: `anchorsAt` at the evenly spaced positions
- *   `entryPositions` derives from `N` alone.
  *
  * Pure and total on transcript data: same lines give the same anchors; no I/O,
  * clock, randomness or environment; blank bodies and odd lines return values,
  * never throw. A non-array argument is a caller bug.
  */
+
+import { fromBytes, toBytes } from "../util/bytes.js";
 
 /** Longest quoted span, in words: the last up to six whole words. */
 export const ANCHOR_QUOTE_MAX_WORDS = 6;
@@ -50,9 +56,6 @@ export const ANCHOR_NO_SPACE_TAIL_CODE_POINTS = 30;
 
 /** Shorter than this, a quote identifies nothing, so no quote ships. */
 export const ANCHOR_QUOTE_MIN_CODE_POINTS = 3;
-
-/** One entry anchor per this many lines above the floor of two: `floor(N / 100)`. */
-export const ANCHOR_LINES_PER_ANCHOR = 100;
 
 /** The fewest quoted lines a tabled entry row shows (ADR-0042 Decision 2). */
 export const ENTRY_ASK_MIN_QUOTE_LINES = 2;
@@ -164,23 +167,80 @@ export function quoteLineTail(line: string): string {
 }
 
 /**
- * The entry seam's positions from `N` alone (ADR-0042 Decision 3, superseding
- * ADR-0022 §5's `k = floor(N/100)`): `count = max(2, floor(N/100))`, interval
- * `m = max(1, floor(N/(count+1)))`, and the positions are `m, 2m, …, count·m`.
- * Both bounds make every tabled row name at least two lines, and the interval
- * floor of one gives a two- or three-line body two distinct positions. For
- * every `N >= 200` the count and the positions are what they were before.
- *
- * `N < 2` has no position: a one-line body cannot supply the two quotes a
- * tabled row shows (ADR-0042 Decision 5), and no position is invented for it.
+ * R5 (ADR-0080): the line's own bytes through the byte at `byteOffset`, cut on
+ * a character boundary. A share that falls inside a UTF-8 sequence keeps every
+ * whole character before it and never half a character; an offset at or past
+ * the last byte is the whole line, and a non-finite or negative one is `""`.
  */
-export function entryPositions(lineCount: number): number[] {
-  if (!Number.isSafeInteger(lineCount) || lineCount < 2) return [];
-  const count = Math.max(2, Math.floor(lineCount / ANCHOR_LINES_PER_ANCHOR));
-  const interval = Math.max(1, Math.floor(lineCount / (count + 1)));
-  const positions: number[] = [];
-  for (let step = 1; step <= count; step += 1) positions.push(step * interval);
-  return positions;
+function prefixEndingAtByte(line: string, byteOffset: number): string {
+  if (!Number.isFinite(byteOffset) || byteOffset < 0) return "";
+  const bytes = toBytes(line);
+  if (bytes.byteLength === 0) return "";
+  // `+ 1` because the byte AT the offset is the quote's last one (the share is
+  // read the same way the line placement reads it, `lineHoldingByte`).
+  let end = Math.min(Math.trunc(byteOffset) + 1, bytes.byteLength);
+  // A UTF-8 continuation byte (0x80–0xBF) opens no character: step back to the
+  // lead byte of the character the offset fell inside.
+  while (end > 0 && end < bytes.byteLength) {
+    const next = bytes[end];
+    if (next === undefined || next < 0x80 || next > 0xbf) break;
+    end -= 1;
+  }
+  return end === bytes.byteLength ? line : fromBytes(bytes.subarray(0, end));
+}
+
+/**
+ * The tail of one line as it stands at a byte offset inside it (ADR-0080
+ * Decision 1): `quoteLineTail` applied to the line's own bytes through the byte
+ * at `byteOffset` instead of the whole line. It is the second entry point and
+ * not a second rule — every fallback (the trim, the last up to six whole words,
+ * the forty-code-point bound, the one-word thirty-code-point tail, the
+ * three-code-point refusal) is `quoteLineTail`'s.
+ *
+ * `""` means "nothing quotable through that byte". A word the offset falls
+ * inside contributes its prefix only: the quote ends at the offset, and the
+ * bytes after it are never read.
+ */
+export function quoteLineEndingAt(line: string, byteOffset: number): string {
+  return quoteLineTail(prefixEndingAtByte(line, byteOffset));
+}
+
+/**
+ * ADR-0080: the two quotes a one-line body's row shows, both taken from its one
+ * line at the given byte shares and both rendered in the existing format with
+ * `N = 1`. Each share is placed at
+ * `offset = floor(share × byteLength)` clamped to `byteLength − 1` over the
+ * LINE's own UTF-8 bytes, and its quote is the last words ending at that offset
+ * (`quoteLineEndingAt`). Shares are never de-duplicated, so two identical tails
+ * ship two identical lines (Decision 6, the renderer's own rule).
+ *
+ * A share with no quotable tail contributes no anchor (Decision 6: no fallback
+ * fabricates a line or a word); an empty line has none. An invalid share throws
+ * `RangeError`, because that is a caller bug, not transcript data.
+ */
+export function oneLineAnchors(
+  line: string,
+  byteShares: readonly [number, number],
+): string[] {
+  const byteLength = toBytes(line).byteLength;
+  if (byteLength === 0) return [];
+  const anchors: string[] = [];
+  for (const share of byteShares) {
+    const offset = Math.min(Math.floor(checkedByteShare(share) * byteLength), byteLength - 1);
+    const quote = quoteLineEndingAt(line, offset);
+    if (quote.length > 0) anchors.push(renderAnchor(1, 1, quote));
+  }
+  return anchors;
+}
+
+/** A finite share in [0, 1]; anything else is a caller bug, not transcript data. */
+function checkedByteShare(share: number): number {
+  if (!Number.isFinite(share) || share < 0 || share > 1) {
+    throw new RangeError(
+      `A one-line anchor share must be a finite number in [0, 1], got ${String(share)}.`,
+    );
+  }
+  return share;
 }
 
 /** True when one rendered anchor quotes a line's tail rather than naming a blank band. */
@@ -208,30 +268,12 @@ export function blankBandNotice(firstLine: number, lastLine: number): string {
 }
 
 /**
- * Whether a content anchor states the total (`line 67 of 201 ends with …`).
- * The prune lane reads one unit per row, so it keeps the total on every anchor.
- * The entry ask states the total once in its range sentence and drops it here,
- * so the same line never says it twice.
+ * One anchor line: `line L of N ends with "<quote>"`. Every content anchor
+ * states the total, because the prune lane reads one unit per row. ASCII, no
+ * trailing punctuation.
  */
-export interface AnchorRenderOptions {
-  /** Append ` of N` to each content anchor. Default `true`. */
-  readonly withTotal?: boolean;
-}
-
-/**
- * One anchor line: `line L of N ends with "<quote>"`, or `line L ends with
- * "<quote>"` when the seam states the total itself. ASCII, no trailing
- * punctuation.
- */
-function renderAnchor(
-  lineNumber: number,
-  lineCount: number,
-  quote: string,
-  withTotal: boolean,
-): string {
-  return withTotal
-    ? `line ${String(lineNumber)} of ${String(lineCount)} ends with "${quote}"`
-    : `line ${String(lineNumber)} ends with "${quote}"`;
+function renderAnchor(lineNumber: number, lineCount: number, quote: string): string {
+  return `line ${String(lineNumber)} of ${String(lineCount)} ends with "${quote}"`;
 }
 
 /** One quote per line index, computed at most once per `anchorsAt` call. */
@@ -290,19 +332,13 @@ function blankRunAround(blank: readonly boolean[], index: number): { first: numb
  *   that band are omitted. Quotes are never de-duplicated — two positions that
  *   resolve to the same line both print.
  *
- * `options.withTotal = false` drops the ` of N` clause from content anchors (the
- * entry ask states `N` once in its range sentence); band notices carry no total
- * either way. Default `true`.
- *
  * A position that is not a safe integer inside `1…N` is ignored, so a seam's
  * clamping bug cannot invent a line. Never throws on transcript data.
  */
 export function anchorsAt(
   lines: readonly string[],
   positions: readonly number[],
-  options: AnchorRenderOptions = {},
 ): string[] {
-  const withTotal = options.withTotal ?? true;
   const total = lines.length;
   const anchors: string[] = [];
   const noticedBands = new Set<string>();
@@ -313,7 +349,7 @@ export function anchorsAt(
   const fallback = (position: number): string | null => {
     const index = earlierQuotable(position - 1);
     if (index < 0) return null;
-    return renderAnchor(index + 1, total, quoteAt(index), withTotal);
+    return renderAnchor(index + 1, total, quoteAt(index));
   };
 
   for (const position of positions) {
@@ -334,23 +370,11 @@ export function anchorsAt(
     }
     const quote = quoteAt(index);
     if (quote.length > 0) {
-      anchors.push(renderAnchor(position, total, quote, withTotal));
+      anchors.push(renderAnchor(position, total, quote));
       continue;
     }
     const anchor = fallback(position);
     if (anchor !== null) anchors.push(anchor);
   }
   return anchors;
-}
-
-/**
- * The entry ask's anchors: `anchorsAt(lines, entryPositions(lines.length))`.
- * Every body of two or more lines gets at least two positions (ADR-0042), so a
- * tabled row names lines rather than rendering bare; `N < 2` has no anchor, and
- * `N` alone is then the whole numbering aid. The entry ask states `N` once in
- * its range sentence, so its content anchors drop the ` of N` clause and read
- * `line 67 ends with "..."`.
- */
-export function anchorsFor(lines: readonly string[]): string[] {
-  return anchorsAt(lines, entryPositions(lines.length), { withTotal: false });
 }

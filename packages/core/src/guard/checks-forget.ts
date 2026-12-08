@@ -33,8 +33,7 @@ export const FORGET_RULE_ID = "forget";
  * - a forget plan on any other event is `invalid-plan`, and any other plan on a
  *   forget event is `wrong-rule` — a forget is planned by this event only.
  *
- * Every refusal leaves the transcript untouched and counts on the breaker, as
- * every validation failure does.
+ * Every refusal leaves the transcript untouched.
  */
 export function checkForget(c: CheckContext): void {
   const input = c.value.input;
@@ -47,7 +46,7 @@ export function checkForget(c: CheckContext): void {
     return;
   }
   for (const plan of plans) if (plan.ruleId !== FORGET_RULE_ID) {
-    reporter(c, plan.ruleId, null)("wrong-rule", "A forget event carries forget plans only");
+    reporter(c, plan.ruleId, null)("wrong-rule", "A forget event holds forget plans only");
   }
   const resolution = resolveForget({
     snapshot: c.value.snapshot, sessionId: c.value.snapshot.sessionId, request: input.request,
@@ -83,12 +82,12 @@ export function checkForget(c: CheckContext): void {
       if (note.removalId !== removal.id || note.unitId !== resolution.unit.id
         || note.path !== resolution.path || !sameLineRanges(note.ranges, resolution.receiptRanges)) {
         report("invalid-note",
-          "A forget receipt must name the request's path and the forgotten unit's lines",
+          "A forget tombstone must name the request's path and the forgotten unit's lines",
           resolution.unit.nodeId);
       }
       if (note.label !== null && labelIssue(note.label) !== null) {
         report("label-too-long",
-          "A forget receipt label must stay within the advertised label limit",
+          "A forget tombstone must keep its label within the advertised limit",
           resolution.unit.nodeId);
       }
     });

@@ -2,10 +2,10 @@
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
-Early stage. The packages are on npm. Install the adapter you use. The `examples/core-offline/` example runs end to end without dsh. The core and the dsh adapter have
-been run against real dsh. The OpenCode adapter passes functional tests against a fake host only;
-its live-run evidence is withdrawn (see [its README](packages/adapters/opencode/README.md)). This
-library does not establish any effect on answer quality.
+Early stage. The packages are on npm. Install the adapter you use. The core and the dsh adapter have
+been run against real dsh. The OpenCode adapter targets OpenCode 2.4.0; its live-run evidence is
+withdrawn (see [its README](packages/adapters/opencode/README.md)). No test suite ships in this
+repository. This library does not establish any effect on answer quality.
 
 CREMATOR is a TypeScript library for coding agents. It removes tool output that is provably dead, or
 that the agent marks as forgotten, soon after it lands. It works by subtraction: it removes what is
@@ -83,8 +83,8 @@ per-result ask, off in the sample config.
   path, the dropped line ranges when there are any, a short label when the drop has one, and the
   recall id that `necromancy`, the restore tool, uses.
 
-Two illustrative ask-table rows; below them, the receipt that `examples/core-offline/` prints. That
-forget drops a whole result, so the receipt names no line ranges:
+Two illustrative ask-table rows; below them, one receipt. That forget drops a whole result, so the
+receipt names no line ranges:
 
 ```text
 1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
@@ -128,15 +128,6 @@ npm install cremator-opencode
 `@cremator/core` installs automatically. For a source checkout, run `npm install`
 and `npm run build` in the cloned repository.
 
-The only example that runs today without dsh is
-`examples/core-offline/`, which drives the core alone:
-
-```sh
-node --experimental-strip-types examples/core-offline/offline.ts
-```
-
-It prints, among other lines, `recalled 34 bytes byte-exact: true`.
-
 Mount the adapter with a `dsh --patch` file containing one insert row that points at the built
 entry:
 
@@ -159,8 +150,8 @@ Replace `path/to/Agent-Memory-CREMATOR` inside the `file:///` URL; keep the pref
 automatic trigger is disabled). The sample row sets the entry ask off; if you omit the key, the
 code default runs the per-result cadence. The entry ask uses `floorBytes`; absent, a per-model table
 decides, with 512 as the fallback.
-`examples/dsh-mount/` shows the row shape. Mount details (config keys, storage layout, degradation
-behavior) are in [`README.dsh.md`](README.dsh.md). The default
+Mount details (config keys, storage layout, degradation behavior) are in
+[`README.dsh.md`](README.dsh.md). The default
 storage root is `<DSH_HOME>/storages/cremator` (`DSH_HOME` defaults to `~/.dsh`). For OpenCode, see
 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md).
 

@@ -40,13 +40,13 @@ export class VerdictTracker {
   constructor(options: VerdictTrackerOptions) {
     const round = options.round ?? 0;
     if (!Number.isSafeInteger(round) || round < 0) {
-      throw new Error("Verdict round must be a non-negative safe integer");
+      throw new Error("The decision round must be a non-negative safe integer");
     }
     const units = new Map<UnitId, ProcessingUnit>();
     for (const unit of options.units) {
       // Two units with one id would silently shrink the window: refuse instead.
       if (units.has(unit.id)) {
-        throw new Error(`Duplicate processing unit ${unit.id} in one verdict window`);
+        throw new Error(`Duplicate processing unit ${unit.id} in one decision window`);
       }
       units.set(unit.id, unit);
     }

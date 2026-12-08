@@ -2,7 +2,6 @@ import { EpisodeTracker } from "../episodes/tracker.js";
 import type { Ledger } from "../ledger/types.js";
 import { LedgerError } from "../ledger/types.js";
 import type { TranscriptNode } from "../types/transcript.js";
-import { Breaker } from "./breaker.js";
 import { buildCandidate } from "./candidate.js";
 import { checkSources, checkTranscript } from "./checks-sources.js";
 import { checkInput } from "./checks-input.js";
@@ -17,38 +16,36 @@ import { reporter } from "./context.js";
 import { finalizeCandidate } from "./finalize.js";
 import { computeFreshZone } from "./fresh-zone.js";
 import { checkEvidenceRecalls } from "./recall.js";
-import type { BreakerState, GuardOptions, ValidationInput, ValidationIssue, ValidationResult } from "./types.js";
+import type {
+  GuardOptions, UnappliedDecision, ValidationInput, ValidationIssue, ValidationResult,
+} from "./types.js";
+
+/**
+ * A pass's cancellation token as the engine reads it (ISSUE-914). The engine owns
+ * the mutable object: `cancelled` flips when the deadline or the signal fires,
+ * and the engine's fenced ledger and port refuse every write after it.
+ */
+export interface ValidationFence {
+  readonly cancelled: boolean;
+}
 
 export class Guard {
   readonly #ledger: Ledger;
-  readonly #breaker: Breaker;
   #sessionId: string | null = null;
   #queue: Promise<void> = Promise.resolve();
   constructor(options: GuardOptions) {
     this.#ledger = options.ledger;
-    this.#breaker = new Breaker(options.initialState);
-  }
-  state(): BreakerState { return this.#breaker.state(); }
-  /**
-   * A validation whose plan set is empty. It is a completed validation, so it
-   * resets the streak exactly as an applied one does. It writes no ledger
-   * event: nothing was applied, so there is no application to record.
-   */
-  recordNoPlan(): Promise<void> {
-    // Queued like a validation, so a real one cannot overtake it mid-flight.
-    const done = this.#queue.then(() => { this.#breaker.recordSuccess(); });
-    this.#queue = done.then(() => undefined, () => undefined);
-    return done;
   }
   validate(input: ValidationInput): Promise<ValidationResult> {
     // Capture now, not when a queued validation starts. Never expose this copy to rules.
-    let value: ValidationInput;
+    let value: ValidationInput | null = null;
+    let copyError: unknown = null;
     try { value = privateCopy(input); }
-    catch (error) {
-      return this.#enqueue(() => this.#reject([this.#issue("invalid-plan",
-        error instanceof Error ? error.message : "Uncopyable validation input")]));
-    }
-    return this.#enqueue(() => this.#validate(value));
+    catch (error) { copyError = error; }
+    return this.#enqueue(() => value === null
+      ? this.#reject([this.#issue("invalid-plan",
+        copyError instanceof Error ? copyError.message : "Uncopyable validation input")])
+      : this.#validate(value));
   }
   #enqueue(work: () => ValidationResult | Promise<ValidationResult>): Promise<ValidationResult> {
     const result = this.#queue.then(work);
@@ -59,13 +56,7 @@ export class Guard {
     return { code, detail, ruleId: null, operationIndex: null, nodeId: null };
   }
   #reject(issues: readonly ValidationIssue[]): ValidationResult {
-    // A refusal while the breaker is already quiet names that fact; it never
-    // extends the disable, which is per-ask (ISSUE-057).
-    if (this.#breaker.state().disabled) return { ok: false, issues: [
-      ...issues, this.#issue("breaker-disabled", "Two consecutive refusals quieted the breaker until a validation completes"),
-    ], breaker: this.state() };
-    this.#breaker.recordFailure();
-    return { ok: false, issues, breaker: this.state() };
+    return { ok: false, issues };
   }
   async #validate(value: ValidationInput): Promise<ValidationResult> {
     const issues: ValidationIssue[] = [];
@@ -81,15 +72,6 @@ export class Guard {
       // malformed first input must never latch the instance (ISSUE-305).
       if (this.#sessionId === null) this.#sessionId = value.snapshot.sessionId;
       const nodes = new Map<string, TranscriptNode>(value.snapshot.nodes.map(node => [node.id, node]));
-      // Under the land-first protocol the host wrote the result before the entry
-      // event was built (ISSUE-058 chunk P3a; ADR-0022 §2), so the snapshot
-      // USUALLY carries it already — and then the snapshot's own node is the
-      // authoritative one. Setting the event's copy unconditionally would both
-      // re-key an already-present node and plant a second node id in the map the
-      // checks read; the event's node is added only when the snapshot lacks it.
-      if (value.input.kind === "entry" && !nodes.has(value.input.result.id)) {
-        nodes.set(value.input.result.id, value.input.result);
-      }
       const episodes = new EpisodeTracker({ noNewPathSteps: value.config.thresholds.episodeNoNewPathSteps }).detect({
         sessionId: value.snapshot.sessionId,
         results: value.snapshot.nodes.filter(node => node.kind === "tool-result"),
@@ -99,8 +81,12 @@ export class Guard {
       // ADR-0020: no component pre-decides which content is kept. The guard
       // validates the agent's own plan; candidate scope is the tracker's rule
       // and nothing here filters a removal by content class.
+      // ADR-0131: a decision row the pass applies nothing for is named in
+      // `unapplied` and still applies the rest of its answer; it is never an
+      // issue, so it never fails the pass.
+      const unapplied: UnappliedDecision[] = [];
       const c: CheckContext = { value, nodes, episodes,
-        freshStart: computeFreshZone(value.snapshot, value.config).startNodeIndex, issues };
+        freshStart: computeFreshZone(value.snapshot, value.config).startNodeIndex, issues, unapplied };
       checkTranscript(c);
       checkVerdicts(c, value.plans);
       checkSources(c, value.plans);
@@ -117,17 +103,14 @@ export class Guard {
       const candidate = await buildCandidate(c);
       const finalized = finalizeCandidate(c, candidate);
       if (!finalized.ok) return this.#reject(finalized.issues);
-      // Any completed validation resets — an empty application included, so a
-      // keep-only window is a success, not a skipped pass (ISSUE-057 defect 1).
-      this.#breaker.recordSuccess();
-      return { ok: true, application: finalized.application, breaker: this.state() };
+      return { ok: true, application: finalized.application,
+        ...(unapplied.length === 0 ? {} : { unapplied }) };
     } catch (error) {
       // A ledger I/O fault is transient storage trouble, not a plan defect: it
-      // is classified distinctly and never counts on the breaker streak, so a
-      // storage blip cannot quiet the judge (ISSUE-313). The breaker state is
-      // returned unchanged; the caller may retry once storage recovers.
+      // is classified distinctly so a storage blip is never read as a malformed
+      // plan (ISSUE-313). The caller may retry once storage recovers.
       if (error instanceof LedgerError) {
-        return { ok: false, issues: [this.#issue("ledger-io", error.message)], breaker: this.state() };
+        return { ok: false, issues: [this.#issue("ledger-io", error.message)] };
       }
       report("invalid-plan", error instanceof Error ? error.message : "Validation failed on malformed input");
       return this.#reject(issues);

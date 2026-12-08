@@ -3,7 +3,7 @@ import { answeredCallIds, writtenBetween } from "../prune/dedupe/superseded-by-r
 import type { ProofKind, Removal, RulePlan } from "../rules/types.js";
 import type { LineRange } from "../types/identity.js";
 import type { TranscriptNode, ToolResultNode } from "../types/transcript.js";
-import { hitSpellings } from "../units/invalidation.js";
+import { hitSpellings, writtenAfterRead } from "../units/invalidation.js";
 import { UnitTracker } from "../units/tracker.js";
 import type { ProcessingUnit } from "../units/types.js";
 import { writePathSpellings } from "../units/writes.js";
@@ -21,11 +21,12 @@ import { reporter } from "./context.js";
  * - the op names a unit the snapshot holds, computed here with the tracker's own
  *   bar (a unit the snapshot has is the only thing a proof can burn);
  * - its removal is exactly that unit's own span, one source and one range;
- * - `stale-read` proves a write to one of the read's HIT path spellings *after*
- *   it in transcript order (a write before the read is not proof: the read is
- *   the newer bytes). Path identity is the invalidation lane's own reading
- *   (ISSUE-339): `hitSpellings` on the read, `writePathSpellings` on the write,
- *   matched by spelling intersection — the same shared functions the rule uses;
+ * - `stale-read` re-derives a write to one of the read's HIT path spellings
+ *   *after* it in transcript order. No shipped rule plans this kind any more
+ *   (ADR-0123, 2026-12-08: a later write never replaces a read by proof); the
+ *   re-derivation stays so a stored plan from an older host is validated by the
+ *   same reading rather than trusted, and so the invalidation lane keeps one
+ *   definition of "this read's file changed";
  * - `superseded-read` proves a later read of the same non-empty target key
  *   holding the exact same bytes over the removed range (the comparison
  *   `prune/level1-families.ts` uses, restructured, never its plumbing);
@@ -56,20 +57,6 @@ import { reporter } from "./context.js";
  * proof removes nothing (ADR-0006): the failure mode is always "keep the bytes".
  */
 export function checkProofs(c: CheckContext, plans: readonly RulePlan[]): void {
-  // A proof burn applies by checkpoint-revert, and an entry application is
-  // mode "entry" — the one mode that may not carry a revert payload
-  // (guard/types.ts). Fence the lane to non-entry events so an injected proof
-  // plan is a coded refusal here, never a hash-mismatch crash at ledger
-  // prepare (ISSUE-307).
-  if (c.value.input.kind === "entry") {
-    for (const plan of plans) {
-      plan.operations.forEach((op, index) => {
-        if (op.kind !== "proof") return;
-        reporter(c, plan.ruleId, index)("invalid-plan", "A proof plan applies only on a non-entry event");
-      });
-    }
-    return;
-  }
   const units = paidUnits(c);
   // Every node the batch removes, read off the plans' own removals. A removal's
   // source names the node its bytes belong to, so this is the set the batch
@@ -160,7 +147,7 @@ function provesBytes(
   }
   if (node.evidence.kind !== "read") return false;
   switch (kind) {
-    case "stale-read": return writtenAfter(c, node, index);
+    case "stale-read": return writtenAfterRead(node, index, c.value.snapshot.nodes);
     case "superseded-read": return rereadLater(c, node, unit, index, removedNodeIds);
     case "superseded-by-reread": return fullReadLater(c, node, index, removedNodeIds);
   }
@@ -176,26 +163,6 @@ const PROOF_REFUSALS: Readonly<Record<ProofKind, string>> = {
   "superseded-by-reread": "No later whole-file read of this path makes this snapshot an older copy",
   "call-echo": "No live request and exact argument echo prove this result adds nothing to its call",
 };
-
-/**
- * A write after the read on one of the read's own hit path spellings. Transcript
- * order is the clock: a write that lands earlier is already reflected in the
- * read's bytes, so it proves nothing about them. A miss read holds no file
- * bytes, so no write can stale it (ISSUE-339: the invalidation lane's hit rule).
- */
-function writtenAfter(c: CheckContext, node: ToolResultNode, index: number): boolean {
-  const paths = new Set(hitSpellings(node));
-  if (paths.size === 0) return false;
-  const nodes = c.value.snapshot.nodes;
-  for (let at = index + 1; at < nodes.length; at++) {
-    const later = nodes[at];
-    if (later === undefined || later.kind !== "tool-result") continue;
-    // writePathSpellings yields nothing for a non-write or a failed write
-    // (ISSUE-328): the guard re-derives the same exclusion the rule reads.
-    for (const key of writePathSpellings(later)) if (paths.has(key)) return true;
-  }
-  return false;
-}
 
 /**
  * A later read of the same non-empty target key holding exactly the removed
@@ -252,6 +219,8 @@ function fullReadLater(
 ): boolean {
   const target = node.evidence.target;
   if (target === null || target.key.length === 0) return false;
+  // ADR-0123 decision 3: the subject's spellings, not one key (ISSUE-1290).
+  const readSpellings = hitSpellings(node);
   const nodes = c.value.snapshot.nodes;
   // One answered set per witness walk, not per candidate: the snapshot does not
   // change mid-check, and the set is never cached across checks (ISSUE-382).
@@ -261,7 +230,9 @@ function fullReadLater(
     if (later === undefined || later.kind !== "tool-result" || later.evidence.kind !== "read") continue;
     if (!isWholeFileRead(later, target.key)) continue;
     if (removedNodeIds.has(later.id)) continue;
-    if (writtenBetween(nodes, index, at, target.key, answered)) continue;
+    // A stale witness proves nothing (ADR-0123 decision 3).
+    if (writtenAfterRead(later, at, nodes)) continue;
+    if (writtenBetween(nodes, index, at, readSpellings, answered)) continue;
     return true;
   }
   return false;
@@ -340,10 +311,10 @@ function checkReceipt(
   unit: ProcessingUnit, report: Report,
 ): void {
   if (note.path !== (unit.path ?? unit.nodeId)) {
-    report("invalid-note", "A proof receipt names a path other than its unit's", unit.nodeId);
+    report("invalid-note", "A proof tombstone names a path other than its unit's", unit.nodeId);
   }
   if (!sameLines(note.ranges, receiptRanges(unit))) {
-    report("invalid-note", "A proof receipt names ranges other than the burned span", unit.nodeId);
+    report("invalid-note", "A proof tombstone names ranges other than the burned span", unit.nodeId);
   }
 }
 

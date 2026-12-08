@@ -1,11 +1,10 @@
 /**
- * The host's resolved route for the mount's asks (ADR-0028: two ask moments —
- * the entry checkpoint and the bulk prune).
+ * The host's resolved route for the mount's ask (ADR-0028: one ask moment, the
+ * bulk prune).
  *
- * Both surviving asks go to the same place: the provider/model pair the live
- * session's own request header states. The entry ask and the prune table ask
- * read it before they compose their request; a mount with no route refuses with
- * `not-configured` instead of guessing a model.
+ * The ask goes to the provider/model pair the live session's own request header
+ * states. The prune table ask reads it before it composes its request; a mount
+ * with no route refuses with `not-configured` instead of guessing a model.
  *
  * This module has no runtime import of the mount: it reads the host session
  * structurally (`requestHeader`), so the type cycle stays type-only and erased.
@@ -31,7 +30,7 @@ export class JudgeRouteError extends Error {
   readonly field: JudgeRouteField;
 
   constructor(field: JudgeRouteField) {
-    super(`the judge route's ${field} is not a string`);
+    super(`the ask's ${field} is not a string`);
     this.name = 'JudgeRouteError';
     this.field = field;
   }

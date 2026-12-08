@@ -25,8 +25,11 @@
 import type { Episode } from "../episodes/types.js";
 import type { PrunePlanGrammar } from "../config.js";
 import type { NodeId, UnitId } from "../types/identity.js";
-import type { ToolResultNode, TranscriptNode } from "../types/transcript.js";
+import type {
+  AssistantReasoningNode, ToolCallArgumentsNode, ToolResultNode, TranscriptNode,
+} from "../types/transcript.js";
 import type { ProcessingUnit } from "../units/types.js";
+import { holdsFileBytes, writtenAfterRead } from "../units/invalidation.js";
 import { byteLengthOf } from "../util/bytes.js";
 import type { WireStamp } from "../verdicts/wire.js";
 import type { PruneCallFacts } from "./anchor.js";
@@ -53,6 +56,15 @@ export interface PrunePassInput {
    * tool results intends, and exactly the class-2-only pass before this field.
    */
   readonly transcriptNodes?: readonly TranscriptNode[];
+  /**
+   * The snapshot's scope nodes (ADR-0079): the tool-call arguments and
+   * assistant reasoning nodes the two scope units were cut from. The row
+   * builder needs each unit's own node to quote its bytes and to print a
+   * reasoning row's `(turn T step S)`; without it a scope row is still asked but
+   * its anchor reads `missing-node`. Omitted means the caller holds no scope
+   * node, which is the tool-result-only pass.
+   */
+  readonly scopeNodes?: readonly TranscriptNode[];
   readonly episodes: readonly Episode[];
   /** What the mount knows per node; see `./anchor.ts`. */
   readonly callFacts?: ReadonlyMap<NodeId, PruneCallFacts>;
@@ -66,12 +78,14 @@ export interface PrunePassInput {
    */
   readonly classes: DedupeClasses;
   /**
-   * Unit ids a SETTLED entry keep already settled (ISSUE-073): the unit a
-   * result checkpoint answered `keepall` for and applied. Omitted or empty
-   * excludes nothing. The caller supplies it post-invalidation — a unit a later
-   * write invalidated is not settled any more and must not be here.
+   * Unit ids an earlier pass already JUDGED and withheld (ADR-0079 decision 8).
+   * A withheld unit's bytes stay, so its verdict settles the ask for that
+   * content: the row builder excludes the id instead of re-asking it at every
+   * crossing. A changed body mints a new id along with its new bytes, so it is
+   * asked again. Omitted or empty excludes nothing, which is exactly the
+   * shipped tool-result-only pass.
    */
-  readonly settled?: ReadonlySet<UnitId>;
+  readonly withheldUnitIds?: ReadonlySet<UnitId>;
   /**
    * The answer grammar this pass's tables state. Absent is `nokeepall`, the
    * shipped default (ADR-0056): each row carries its `[L line(s)]`, the closing
@@ -128,24 +142,41 @@ export interface PrunePassPlan {
    */
   readonly cancellations: readonly PlanCancellation[];
   /**
-   * The units this pass withholds from its ask because a settled entry keep
-   * already decided them (ISSUE-073), in transcript order. Always a subset of
-   * `l1.kept`; empty when the caller passed no settled set.
+   * The units this pass tables but never applies: the two scope kinds whose
+   * verdicts are judged and withheld on dsh (ADR-0079). Every one of them is a
+   * row of the ask (unless an earlier pass already judged it) and none of them
+   * can enter `l1`, the dedupe, `contents` or `cancellations`. `mergePass` reads
+   * this set to divert their answers to `PrunePassApplication.withheld`.
    */
-  readonly settledWithheld: readonly UnitId[];
+  readonly askOnly: ReadonlySet<UnitId>;
+  /**
+   * The ask-only units an earlier pass already judged, in transcript order. The
+   * rows for these ids are excluded because their bytes stand unchanged; a
+   * changed body mints a new id and is asked again. Empty when the caller
+   * passed no `withheldUnitIds`.
+   */
+  readonly alreadyWithheld: readonly UnitId[];
 }
 
 /**
- * Plans one record-only pass. L1 runs over the units first, then the
- * superseded-read dedupe over L1's kept units (ADR-0037). The ask covers L1's kept
- * list minus two exclusions: the units the dedupe proved superseded — a byte
- * proof outranks a verdict, so asking about one would spend ask tokens and
- * invite a contradiction — and the units a SETTLED entry keep already settled
- * (ISSUE-073). Every other unit still in memory is re-asked, including units an
- * earlier pass kept, because asking is the only way to learn it is now unneeded
- * (Ruling 8: L2 asks everything still in memory). The settled set is the
- * caller's: a unit whose entry ask failed open, was refused or was never asked
- * is not in it and stays listable. No content class is held back (ADR-0020).
+ * Plans one record-only pass. L1 runs over the REMOVABLE units first, then the
+ * superseded-read dedupe over L1's kept removable units (ADR-0037). The ask
+ * covers L1's kept list minus two exclusions: the units the dedupe proved
+ * superseded — a byte proof outranks a verdict, so asking about one would spend
+ * ask tokens and invite a contradiction — and the units a SETTLED keep already
+ * settled (ISSUE-073). Every other unit still in memory is re-asked, including
+ * units an earlier pass kept, because asking is the only way to learn it is now
+ * unneeded (Ruling 8: L2 asks everything still in memory). The settled set is
+ * the caller's: a unit whose keep failed open, was refused or was never asked is
+ * not in it and stays listable. No content class is held back (ADR-0020).
+ *
+ * ADR-0079 splits the input first. The two scope kinds (`apply: "withheld"`)
+ * join the row list only: they are never removal subjects, so L1, the dedupe,
+ * `locateContents`, the union gate, `contents` and `cancellations` run over the
+ * removable units alone. They remain in `units`, and `askOnly` names them for
+ * the merge. A `withheldUnitIds` id from an earlier pass is left out of the
+ * rows because its bytes stand; its changed-body successor carries a new id and
+ * is asked.
  */
 export function planPrunePass(input: PrunePassInput): PrunePassPlan {
   const { round } = input;
@@ -159,13 +190,22 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
     seen.add(unit.id);
     units.push(unit);
   }
-  const l1 = planLevel1Prune({ units, nodes: input.nodes, episodes: input.episodes });
+  // ADR-0079: a scope unit is tableable but never removable. Every byte-proof
+  // lane below — L1, the dedupe, the content locate and the union gate — runs
+  // over the REMOVABLE units only. A scope unit reaching one of them would
+  // either be planned as a removal dsh cannot write, or be read as a declared
+  // content class able to cancel a real removal. The row list below is the one
+  // lane both kinds share.
+  const removable = units.filter(unit => unit.apply !== "withheld");
+  const askOnly = new Set<UnitId>();
+  for (const unit of units) if (unit.apply === "withheld") askOnly.add(unit.id);
+  const l1 = planLevel1Prune({ units: removable, nodes: input.nodes, episodes: input.episodes });
   // The dedupe runs inside this pass and before any ask row is built (ADR-0037
-  // decision 1). It sees only L1's KEPT units, so a unit an L1 family already
-  // proved is never planned twice and one unit never carries two removals. It
-  // runs over every kept unit regardless of the settled set: a settled keep is a
-  // verdict about value, and a duplicate is a byte fact about a newer copy
-  // (ADR-0037 decision 7).
+  // decision 1). It sees only L1's KEPT removable units, so a unit an L1 family
+  // already proved is never planned twice and one unit never carries two
+  // removals. It runs over every kept unit regardless of the settled set: a
+  // settled keep is a verdict about value, and a duplicate is a byte fact about
+  // a newer copy (ADR-0037 decision 7).
   //
   // Its WITNESS set is L1's removed NODES (ISSUE-174): a node this pass deletes
   // is not a copy that survives, so a burn may not cite it. Without this the
@@ -179,7 +219,7 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
     if (unit !== undefined) l1RemovedNodes.add(unit.nodeId);
   }
   const rawDedupe = planDedupe({
-    units: units.filter(unit => keptUnits.has(unit.id)),
+    units: removable.filter(unit => keptUnits.has(unit.id)),
     // The dedupe's witness may be a message (class 1's request), so it reads the
     // caller's full snapshot when one was supplied. `nodes` alone is exactly the
     // class-2-only reading the pass had before call echoes existed.
@@ -196,7 +236,7 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
   // any content class the plan would erase; rule 2 voids a proof whose named
   // survivor the plan removes. Both only ever cancel, so nothing is repaired and
   // nothing is invented.
-  const copies = locateContents(units, input.nodes);
+  const copies = locateContents(removable, input.nodes);
   const unionCancellations = gateRemovals(copies, [
     ...l1Claims(l1.removals),
     ...dedupeClaims(rawDedupe),
@@ -215,26 +255,61 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
   }
 
   const items: PruneAskItem[] = [];
-  const settled = input.settled;
-  const withheld: UnitId[] = [];
-  for (const unitId of l1Plan.kept) {
+  const judgedWithheld = input.withheldUnitIds;
+  // The scope node each scope unit quotes (ADR-0079). Keyed by node id so a
+  // mixed transcript still resolves each unit to its own bytes; a unit whose
+  // node the caller did not supply is still asked, with a `missing-node` anchor.
+  const scopeNodeById = new Map<NodeId, ToolCallArgumentsNode | AssistantReasoningNode>();
+  for (const node of input.scopeNodes ?? []) {
+    if ((node.kind === "tool-call-arguments" || node.kind === "assistant-reasoning")
+      && !scopeNodeById.has(node.id)) {
+      scopeNodeById.set(node.id, node);
+    }
+  }
+  const alreadyWithheld: UnitId[] = [];
+  const keptIds = new Set(l1Plan.kept);
+  // The transcript the change marker is read against: the same node list the
+  // dedupe sees, so a row and a proof never disagree about which write landed
+  // (ADR-0123 decision 2).
+  const transcript = input.transcriptNodes ?? input.nodes;
+  const transcriptIndex = new Map<NodeId, number>();
+  transcript.forEach((node, at) => { if (!transcriptIndex.has(node.id)) transcriptIndex.set(node.id, at); });
+  const changedRead = (unit: ProcessingUnit): boolean => {
+    const at = transcriptIndex.get(unit.nodeId);
+    const node = at === undefined ? undefined : transcript[at];
+    if (at === undefined || node === undefined || node.kind !== "tool-result") return false;
+    return holdsFileBytes(node) && writtenAfterRead(node, at, transcript);
+  };
+  // One pass over the transcript-ordered unit list: a removable unit is a row
+  // when L1 kept it and the dedupe did not decide it; a scope unit is a row
+  // unless an earlier pass already judged it. Ordering and numbering therefore
+  // stay the caller's unit order for both kinds.
+  for (const unit of units) {
+    if (unit.apply === "withheld") {
+      if (judgedWithheld !== undefined && judgedWithheld.has(unit.id)) {
+        alreadyWithheld.push(unit.id);
+        continue;
+      }
+      const node = scopeNodeById.get(unit.nodeId);
+      const facts = input.callFacts?.get(unit.nodeId);
+      items.push({
+        unit,
+        ...(node === undefined ? {} : { node }),
+        ...(facts === undefined ? {} : { callFacts: facts }),
+      });
+      continue;
+    }
+    if (!keptIds.has(unit.id)) continue;
     // A unit the dedupe proved superseded is removed by the same revert, so it
-    // is not withheld by a settled keep and never reaches a table.
-    if (deduped.has(unitId)) continue;
-    // A settled keep is final (ISSUE-073): the entry checkpoint already decided
-    // this unit, so a later table never lists it again. Only the ask is
-    // withheld — L1's byte proofs run over every unit regardless.
-    if (settled !== undefined && settled.has(unitId)) { withheld.push(unitId); continue; }
-    const unit = byId.get(unitId);
-    // L1's kept list is drawn from these units, so this cannot miss; skipping
-    // would drop a unit from the ask, which is the one thing the ask must not do.
-    if (unit === undefined) continue;
+    // never reaches a table.
+    if (deduped.has(unit.id)) continue;
     const node = nodes.get(unit.nodeId);
     const facts = input.callFacts?.get(unit.nodeId);
     items.push({
       unit,
       ...(node === undefined ? {} : { node }),
       ...(facts === undefined ? {} : { callFacts: facts }),
+      ...(changedRead(unit) ? { changedSinceRead: true } : {}),
     });
   }
   const askRows = buildPruneAskRows(items);
@@ -244,7 +319,8 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
   }
   return {
     round, grammar: input.grammar ?? "nokeepall",
-    l1: l1Plan, dedupe, askRows, stamps, units, settledWithheld: withheld,
+    l1: l1Plan, dedupe, askRows, stamps, units,
+    askOnly, alreadyWithheld,
     contents: contentIdentities(copies),
     cancellations: planCancellations(unionCancellations),
     tables: buildAskTables(askRows),

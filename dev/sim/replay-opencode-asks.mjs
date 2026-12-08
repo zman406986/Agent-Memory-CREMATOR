@@ -51,7 +51,7 @@
  *
  * Old removals are computed from the journal's parsed verdicts: `forgetall`
  * removes the whole unit, a literal `keepall` keeps. The corrected ask is
- * `entryBatchAskMessage(rows, "jsonl-20-nokeepall", firstTrigger)` with the
+ * `bulkTableAskMessage(rows, firstTrigger)` with the
  * 70 percent line on round 1 and 40 percent on every later ask. A partial
  * `keeplines` is addressable on a multi-line unit, is accepted, and is PRICED:
  * a dropped line frees its own text plus the newline that ended it, the
@@ -69,8 +69,9 @@
  * ONE request per moment and no re-ask: a terminal `action-not-in-grammar`
  * refusal keeps its row and is never retried. `stub` answers from a fixed rule
  * with no socket. `deepseek` reads `DEEPSEEK_API_KEY` in-process from the
- * `refs:` block of `~/.dsh/.credentials.yaml` (C:\Users\<user>\ or C:\Users\<user>\,
- * plus the running home), never prints or exports it, and requires
+ * `refs:` block of `~/.dsh/.credentials.yaml` (under `C:\Users\<user>\`, the
+ * second device uses the same shape, plus the running home), never prints or
+ * exports it, and requires
  * `--token-grant` and `--kill-ms`. Every offline gate is re-checked before the
  * key is read or a socket opened; any failure refuses the whole lane. The kill
  * timer is armed before the first read, and records are written after every
@@ -97,7 +98,7 @@ import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
-  byteRangeForLines, buildPruneAnchors, entryBatchAskMessage, lineCount,
+  bulkTableAskMessage, byteRangeForLines, buildPruneAnchors, jsonl20AnswerLinesOf, lineCount,
   readJsonl20NoKeepallAnswer, sha256Sync, toBytes,
 } from '@cremator/core';
 import { optionsOf, parseDevArgs } from '../shared/args.mjs';
@@ -108,7 +109,6 @@ const REPO_ROOT = path.resolve(HERE, '..', '..');
 const DEFAULT_ROOT = path.join(REPO_ROOT, 'scratchpad', 'launch', '2026-11-19-opencode-v2');
 const MODEL = 'deepseek-flash';
 const BASE = 'https://api.deepseek.com/v1';
-const CORRECTED_GRAMMAR = 'jsonl-20-nokeepall';
 
 /**
  * The ten moments. `run` is the lane directory, `seg` the segment directory,
@@ -265,9 +265,24 @@ export function anchorMatchesText(anchor, text) {
   return last.endsWith(tail) || stripEnvelopeClosers(last).endsWith(stripEnvelopeClosers(tail));
 }
 
+const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
+
+/** True for the object/array shapes the host serializes as JSON, never as `String(...)`. */
+function isStructuredValue(value) {
+  if (Array.isArray(value)) return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /**
  * The decoded result text inside an archived pre-ISSUE-511 envelope, mirroring
  * `opencodeUnitText` tag for tag (`packages/adapters/opencode/src/snapshot.ts`).
+ * The host's wire reads a `text` value with `String(value)` and rewrites an
+ * empty result only when the normalizer sees the part, which it skips for a
+ * provider-executed one (`@opencode/ai` 2.4.0 `dist/protocols/shared.js:225-233`,
+ * `dist/tool-history.js:62`; ISSUE-1088). An envelope written before that flag
+ * existed carries no `providerExecuted`, so it is normalized as before.
  * The archive is used ONLY as an identity key: `L` comes from the captured unit's
  * decoded text, never from the envelope's one physical line.
  */
@@ -275,16 +290,32 @@ export function envelopeResultText(envelope) {
   const result = isRecord(envelope) ? envelope.result : undefined;
   if (!isRecord(result)) return null;
   const value = result.value;
+  const normalized = envelope.providerExecuted !== true;
   if (result.type === 'text') {
-    return typeof value === 'string' ? value : (JSON.stringify(value) ?? '');
+    if (typeof value === 'string') {
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+    }
+    // ISSUE-1088: the host's `text` lowering is `String(value)`, never JSON.
+    return String(value);
   }
   if (result.type === 'json') return JSON.stringify(value) ?? '';
   if (result.type === 'error') {
-    if (typeof value === 'string') return value;
-    if (value !== null && typeof value === 'object') return JSON.stringify(value) ?? '';
-    return String(value);
+    if (typeof value === 'string') {
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+    }
+    // The host's own split (`archivedResultWireText`): a bare error value is its
+    // string form; an object or array is its JSON text.
+    return isStructuredValue(value) ? JSON.stringify(value) ?? '' : String(value);
   }
   if (result.type === 'content' && Array.isArray(value)) {
+    // The host's own emptiness test (tool-history.js:85-87): every entry that is
+    // not a text entry with empty text survives, and no survivor means the
+    // result is rewritten. A file entry survives, so a file-only array is not
+    // this case and keeps the join's empty text. A provider-executed part skips
+    // the rewrite, so its no-survivor result keeps the join's empty text.
+    const survives = value.some(entry =>
+      !(isRecord(entry) && entry.type === 'text' && entry.text === ''));
+    if (!survives) return normalized ? HOST_EMPTY_TOOL_OUTPUT : '';
     const texts = [];
     for (const entry of value) {
       if (isRecord(entry) && entry.type === 'text' && typeof entry.text === 'string' && entry.text !== '') {
@@ -392,7 +423,7 @@ export function assignRowLineCounts(rows, units, archivedTexts = new Map()) {
 
 /** The corrected ask: core's shipped three-piece `jsonl-20-nokeepall` message. */
 export function correctedAsk(rows, firstTrigger) {
-  return entryBatchAskMessage(rows, CORRECTED_GRAMMAR, firstTrigger);
+  return bulkTableAskMessage(rows, firstTrigger);
 }
 
 /**
@@ -459,8 +490,10 @@ export function stubAnswerText(rows) {
       lines.push(JSON.stringify({ [String(row.index)]: {
         keeplines: [[1, 1]], summary: 'None' } }));
     } else if (slot === 4) {
+      // ADR-0127: a span past a row's own L is a keep now, so the stub's
+      // refusal slot answers a pair no reading can take as a span (`bad-range`).
       lines.push(JSON.stringify({ [String(row.index)]: {
-        keeplines: [[1, 2]], summary: 'stub out of range' } }));
+        keeplines: [[2, 1]], summary: 'stub bad range' } }));
     } else {
       lines.push(JSON.stringify({ [String(row.index)]: {
         forgetall: true, summary: `stub forgot result ${row.index}` } }));
@@ -1137,11 +1170,12 @@ export function partialKeepFreedBytes(unitText, keptSpans) {
 export function normalizedWholeRangeIndexes(answerText, counts) {
   const marked = new Set();
   if (typeof answerText !== 'string') return marked;
-  for (const line of answerText.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
+  // The reader's own line units (ISSUE-803): blanks and the one trailing anchor
+  // dropped, and a line holding several joined objects split into its objects.
+  // A line this cannot parse simply carries no marker, as before.
+  for (const line of jsonl20AnswerLinesOf(answerText)) {
     let parsed;
-    try { parsed = JSON.parse(trimmed); } catch { continue; }
+    try { parsed = JSON.parse(line); } catch { continue; }
     if (!isRecord(parsed)) continue;
     for (const [key, value] of Object.entries(parsed)) {
       const index = Number(key);
@@ -1336,12 +1370,11 @@ export function keyFromCredentials(text) {
  * Loads `DEEPSEEK_API_KEY` in-process. Never returns the file's other content and
  * never prints or exports the key. With an explicit `home` only that home is
  * read, so a decoy test can prove the selection; the default checks the running
- * home and both device homes.
+ * home only.
  */
 export function loadKey(home = null) {
   const candidates = home === null
-    ? [path.join(os.homedir(), '.dsh', '.credentials.yaml'),
-      'C:\\Users\\<user>\\.dsh\\.credentials.yaml', 'C:\\Users\\<user>\\.dsh\\.credentials.yaml']
+    ? [path.join(os.homedir(), '.dsh', '.credentials.yaml')]
     : [path.join(home, '.dsh', '.credentials.yaml')];
   const seen = new Set();
   for (const file of candidates) {

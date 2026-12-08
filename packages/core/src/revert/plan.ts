@@ -66,7 +66,7 @@ export function planRevertApplication(input: RevertPlanInput): RevertPlan | null
     }
     const noteId = input.noteId(index);
     if (typeof noteId !== "string" || noteId.length === 0) {
-      throw new Error(`Receipt note id for index ${index} must be a non-empty string`);
+      throw new Error(`The id of the tombstone for index ${index} must be a non-empty string`);
     }
     appends.push({ afterNodeId: anchor, noteId });
     perNode.push({ nodeId: item.nodeId, noteId });

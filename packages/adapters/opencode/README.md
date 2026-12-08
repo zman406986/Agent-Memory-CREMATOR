@@ -1,27 +1,27 @@
 # cremator-opencode
 
-CREMATOR adapter for the [OpenCode](https://opencode.ai) 2.4.0 harness. Thin seam mapping, no
-policy: it maps OpenCode's request `Message[]` onto the public seams of `@cremator/core` and
-applies what the core guard approved. Every removal is recorded in the trash ledger under a
-recall id. CREMATOR never summarizes.
+CREMATOR adapter for the [OpenCode](https://opencode.ai) 2.4.0 harness. It maps OpenCode's request
+`Message[]` onto `@cremator/core` and applies approved removals at request time. Every removed unit
+is archived in the session trash ledger under a recall id and stays restorable byte-exact through
+`necromancy` until a Tier 2 fold or Tier 3 summary covers its range. CREMATOR never summarizes
+except bounded Tier 3 checkpoints in tiered mode.
 
-**Status: functional tests; live 2.2.5 runs exist but their evidence is withdrawn. The 36-record test runs 1i, 2a and 3b are withdrawn pending a clean rerun for key isolation, real-data safety, restore proof and lower-bound gaps (2026-11-11); the 1c vanilla control and the original 1c test arm are also not citable.** Every test
-in this package drives a duck-typed fake host: no OpenCode binary, no API key, no live call. Live
-2.2.5 runs are recorded in ISSUE-255 and ISSUE-256. No citable claim rests on them; a clean rerun is
-queued after the fixes. The package targets the installed
-`@opencode/cli` 2.4.0 family; the type-only devDependencies are `@opencode/plugin@2.4.0`,
-`@opencode/ai@2.4.0` and `@opencode/schema@2.4.0`. The 2.4.0 target is covered by the offline
-suite and typecheck; a live 2.4.0 run is pending. A version change is a new verification, not a
-drop-in test (ADR-0017 §4; ISSUE-192).
+The plugin never refuses a host by version: `cremator-opencode` targets OpenCode 2.4.0, `cremator-dsh`
+is tested against dsh `0.2.2-rc.1` and `0.2.3-alpha.3`, and behavior selects on probed capabilities
+with the dsh peer range left open (`>=0.0.0-0`).
+
+**Status: no test suite ships in this repository; live 2.4.0 verification pending.** Live 2.2.5
+runs and earlier 36-record runs (`1c`, `1i`, `2a`, `3b`) are withdrawn and not citable. The
+package targets `@opencode/cli` 2.4.0 (type-only devDependencies `@opencode/plugin@2.4.0`,
+`@opencode/ai@2.4.0`, `@opencode/schema@2.4.0`). All tiered ladder defaults (`100,000` / `40%` /
+`40%` / `20`) are configurable and remain unmeasured live on OpenCode.
 
 ## Live-run warning
 
-A live route writes to real host state. On 2026-11-11 pilot `1d` changed the real
-`~/.local/share/opencode/opencode.db` and its `-wal` (ISSUE-260); the cause was not established. Read
-`docs/guides/ref-live-testing.md` before any live run. Keep evidence under
-`scratchpad/launch/<yyyy-mm-dd>-<slug>/` — never a new Desktop folder, never committed. The live route
-needs the host's provider key; keep the key value out of argv, a config file, a log and evidence. The
-run uses a 200M-token soft cap; a run that exceeds it needs a recorded reason.
+A live route writes real host state (pilot `1d` altered `~/.local/share/opencode/opencode.db` and
+its `-wal`). Try a live route only on a host you can restore, keep the evidence outside this
+repository, and never commit it. Keep provider keys out of argv, config files, logs, and evidence.
+Runs carry a 200M-token soft cap.
 
 ## Install
 
@@ -29,173 +29,188 @@ run uses a 200M-token soft cap; a run that exceeds it needs a recorded reason.
 npm install cremator-opencode
 ```
 
-`@cremator/core` installs as a dependency. Requires Node
-`>=22.16.0 <23.0.0 || >=24.0.0`; the OpenCode API is duck-typed by the server
-part, never imported.
+Installs `@cremator/core`. Requires Node `>=22.16.0 <23.0.0 || >=24.0.0`. OpenCode's server API is
+duck-typed and never imported at runtime.
 
-## Mount
+## Quick start: tiered mode
 
-Add the package to the `plugins` list in `opencode.json`:
+Enable the three-tier request-time ladder in `opencode.json`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    { "package": "cremator-opencode",
-      "options": { "crematorStorageRoot": "C:/Users/<user>/.cremator/opencode" } }
+    {
+      "package": "cremator-opencode",
+      "options": { "crematorTieredCompaction": true }
+    }
   ]
 }
 ```
 
-The host loads the package's `./server` export, whose default is
-`{ id: "cremator-opencode", setup(context) }` (`dist/server.js`). The `./tui`
-and `./gui-experimental` exports add the `/cremate` menu entry. `setup`
-registers the context hook, the observation-only `execute.after` hook, the
-`necromancy` tool, the event consumer and the server-wide RPC the menu uses.
-For a local checkout, build it and use the package directory as a `file:///`
-`package` value instead.
+Setting `crematorTieredCompaction: true` turns on the three-tier ladder automatically:
 
-The options object carries the durable root and the test-only tool exclusion:
+- **Auto-defaults:** enables `crematorAskGrammar: "prune-two-option"` and
+  `crematorAskScope: "expanded"` (explicit option values still win).
+- **Tier 1 (prune):** expanded-scope prune at the configurable bar
+  (`pruneThresholdTokens`, shipped default `100000`); the `40%` model-window line
+  (`tierLineRatio`) is independent and does not clamp it.
+- **Tier 2 (fold):** deterministic chronological fold (no model call). A T1 pass that leaves usage
+  above the configurable post-pass line (`t2PostPassRatio`, shipped default `0.40`) queues it; it
+  runs only at the host's hijack point, where T1 runs first.
+- **Tier 3 (summary):** chained cached-fork summary through `session.generate` and the `generate`
+  hook; it runs when the queued fold cannot reach the line.
+- **Verbatim tail:** the newest `20` reasoning turns (`keepReasoningTurns: 20`) are never cut.
+- **Model window:** resolves the context window from OpenCode's model catalog when
+  `crematorContextWindowTokens` is unset; an explicit value stays authoritative.
+- **Request-time replay:** splices settled removals and active T2/T3 checkpoints across `context`,
+  `compaction`, and `generate` hooks with `compaction.auto` left on. Durable checkpoints and trigger
+  counters persist in `mount-state.json`, and stored compaction rows (`racoonsWindow`) stay off.
+
+**At OpenCode's compaction hook:** the plugin hands real messages back only when OpenCode asks at
+its own compaction limit (the blocking call). OpenCode also calls the hook early in the background
+by default; that call carries only part of the history, so the plugin runs the fold path there, and
+the tier-3 summary when the fold cannot be written, also when the tier-1 pass alone was enough. To
+get the no-fold result, set
+`compaction.background: false` in OpenCode's config. The plugin cannot read or change that setting.
+
+**Small context windows (<= 250,000 tokens):** the Tier 1 trigger is the configured `100,000`-token
+bar; the `40%` model-window line (`ceil(window * 0.40)`) is independent and does not clamp it.
+A model context window of **250,000 tokens or smaller** does not move the trigger to
+the 40% line, and a configured bar above the line is not clamped. No `tier-bar-unreachable` line
+is written for this state.
+
+**Single-tier default:** omitting `crematorTieredCompaction` (or setting `false`, `null`, or
+`{ "enabled": false }`) keeps single-tier behavior unchanged: ask off, scope `"results"`, and stored
+compaction rows used only when opting into single-tier `crematorAskScope: "expanded"`.
+
+## Mount and options
+
+OpenCode loads the `./server` export (`dist/server.js`, `{ id: "cremator-opencode", setup(context) }`).
+The `./tui` and `./gui-experimental` exports add the `/cremate` menu entry and display-only status
+surface (composer pill on desktop, toasts in terminal). For a local checkout, build first
+and set `package` to `file:///<path to the folder where the adapter is unpacked>`.
+
+OpenCode 2.4.0 calls `setup` once per location in one server process. Locations sharing a storage
+root join one process-wide mount (one ledger and ask lane per session); later locations with
+different options log `mount-shared` and the first mount's options win.
+
+| Option | Values | Default | Notes |
+| --- | --- | --- | --- |
+| `crematorTieredCompaction` | `boolean` or `{ enabled?, pruneThresholdTokens?, t2PostPassRatio?, tierLineRatio?, keepReasoningTurns? }` | Off (`false`) | `true` sets `100000` / `0.40` / `0.40` / `20`; no ordering requirement. The menus work in whole percents 10-99; T1/T2/T3 are independent and no tier is host-point capped. |
+| `crematorAskGrammar` | `"prune-two-option"` | Off (`"prune-two-option"` in tiered mode) | Enables the prune table ask (`jsonl-20-nokeepall` wire prompt) via `session.generate`. |
+| `crematorAskScope` | `"results"` \| `"expanded"` | `"results"` (`"expanded"` in tiered mode) | `"expanded"` also tables tool-call arguments and assistant reasoning. |
+| `crematorContextWindowTokens` | Positive integer or `null` | `null` | Authoritative window; when unset in tiered mode, resolved once per session from the host catalog. |
+| `crematorPruneThresholdTokens` | Positive integer or `null` | `null` (`100000` in tiered mode) | Token bar for automatic T1 prune crossings. |
+| `crematorDedupeClasses` | `{ supersededByReread?: boolean, callEcho?: boolean }` | All off | Optional dedupe passes; unknown class names are refused. |
+| `crematorAskTimeoutMs` | Non-negative integer (`0` = off, max `2147483647`) | `300000` | Per-ask deadline in ms; timeouts are terminal for their units. |
+| `crematorStorageRoot` | Absolute path | `~/.cremator/opencode` | Must be absolute; pass the full path, because `~` is not expanded. |
+| `crematorJournalFile` | Absolute path | Off | Appends one JSON record per line; write errors never change an outcome. |
+| `excludeTools` | `string[]` | Unset | Deletes listed tools from `context.tools` before the request (e.g. `["subagent"]`). |
+
+Example with explicit storage root and test-harness tool exclusion (replace `~` with the path of
+your home folder):
 
 ```json
 {
   "plugins": [
-    { "package": "cremator-opencode",
-      "options": { "crematorStorageRoot": "C:/Users/<user>/.cremator/opencode" } }
+    {
+      "package": "file:///<path to the folder where the adapter is unpacked>",
+      "options": {
+        "crematorStorageRoot": "~/.cremator/opencode",
+        "excludeTools": ["subagent"]
+      }
+    }
   ]
 }
 ```
 
-`crematorStorageRoot` must be absolute; see *Storage*. `crematorJournalFile` is an absolute path
-the mount appends one JSON record per line to; it is the JSON-config form of the function sink,
-optional, and a write failure never changes an outcome. `excludeTools` is the test-only tool
-exclusion described below.
+The exported `OPENCODE_TEST_EXCLUDE_TOOLS` constant (`["subagent"]`) provides the same exclusion
+from code.
 
-OpenCode 2.4.0 calls `setup` once per location in one server process. Every location shares the
-one process-wide mount for the configured durable root, so each session has one ledger and one
-ask lane; each location still registers its own tools and RPC, so a chat works whichever folder
-the server was started in. A location whose options differ from the first one's joins the mount
-and says so on its `mount-shared` journal line; the first mount's options win.
+## Hooks, events, and behavior
 
-### The `/cremate` command
+**Registered hooks and RPC:**
 
-The desktop and terminal parts register the menu entry; the mount registers no location-scoped
-command, because that entry belongs to the server's own folder and duplicated the parts' entry
-(ISSUE-607). Both parts call the server-wide `cremator-opencode` RPC, which every location
-registers and which runs the same table pass on demand, not gated by the depth latch. The mount
-saves the last assembled request per session, so `/cremate` works after a restart without a new
-message; a missing save still reports `no-session` (ADR-0076).
+- `session.hook("context")`: re-derives the snapshot from `messages`, runs the at-rest pass, replays
+  settled removals and (in tiered mode) active T2/T3 checkpoints, runs the prune/tier boundary, and
+  commits in place. Nothing staged leaves `messages` byte-identical.
+- `session.hook("compaction")` and `session.hook("generate")`: request-only replay of settled
+  removals and durable T2/T3 checkpoints (plus T3 prefix shaping on `generate`).
+  Sets compaction `result` only for a single-tier `racoonsWindow` record or a tiered-mode answer
+  (the fold, the summary, or the tier-1-sufficient native window).
+- `session.hook("experimental.idle")`: awaited idle seam for the turn-end ask fallback (falls back
+  to the `session.idle` event if the host lacks this hook).
+- `tool.hook("execute.after")`: observes tool name and call id only. CREMATOR never caps or rewrites
+  tool results, leaving OpenCode's `ToolOutput.truncate` (2,000 lines or 50 KiB) intact.
+- `tool.transform` and `rpc.register`: registers `necromancy` and the server-wide `cremate` RPC for
+  `/cremate` (on-demand table pass, not gated by the depth latch; restores `last-request.json` after
+  a restart).
 
-### Status surface
+**Subscribed host events (`event.subscribe`):** `session.idle` (turn-end observation, no model call
+when ask is off), `session.step.ended` (live token usage), `session.step.failed` (provider refusals
+such as `reasoning_content` withhold), `session.execution.interrupted` (ask cancellation),
+`session.compaction.started|delta|ended|failed` (compaction journaling; native `ended` resets tier
+checkpoints), `session.revert.staged` and `session.revert.committed` (drops stale turn fact;
+`committed` resets tier checkpoints), and `session.deleted` (drains in-flight work and closes/evicts
+the session ledger).
 
-The manual pass is observable on the host's RPC event channel (ADR-0073): `started`, `ended`,
-`failed`, and `applied` for first-time judged removals. A refusal is a named reason, not a silent
-`fired:false`. The desktop part contributes a composer pill showing context fill and the last
-applied pass, and its row runs the same `/cremate` RPC. The terminal part shows the lifecycle as
-toasts and puts the last pass in the command label. This is display-only: no background pass, no
-extra model call, and the terminal footer slot stays deferred (ADR-0062 D4).
+**Single-tier stored window record:** when `crematorTieredCompaction` is off and
+`crematorAskScope: "expanded"` is enabled, forgotten arguments and reasoning are written through one
+host `compaction` row (`metadata.racoonsWindow: "stored-removal"`). Tiered mode
+disables this lane and applies everything at request time.
 
-## What the mount does
+**Auto-compaction stays on:** the mount only edits `messages` (and optional `excludeTools` in
+`context.tools`). It never modifies `context.options` or disables `compaction.auto`.
 
-Per primary request, on `context.session.hook("context", ...)`, before the host converts the
-messages to the provider request (the host's compaction request uses its own `compaction` hook,
-which this adapter does not register):
+## The `necromancy` tool
 
-1. **observe** — re-derive the snapshot from the messages the host handed in (host message ids,
-   call ids for tool units, content position otherwise; ADR-0044);
-2. **at-rest** — one engine pass (`reason: 'step'`), which plans, validates and stages;
-3. **staged commit** — `commit()` splices the staged derivation onto the caller's own array,
-   exactly once. Nothing staged means the array is byte-identical and no write happens.
-
-On `session.idle` it journals one turn-end observation (`reason: 'turn-end'`) and **no model
-call**. The idle carries no array the host will send, so it runs no applying pass and commits
-nothing; the next context hook's step pass plans and commits from the array the host rebuilds.
-On `session.compaction.started|delta|ended|failed` it journals one
-`compacted` line per phase, with the phase's reason, cost, token count and text length; a host
-compaction is never read as a forced loss.
-
-### No result cap
-
-On `tool.hook("execute.after")` the mount journals the tool and call id only. The product never
-caps, shortens or rewrites a tool result (ADR-0048): a 200 KB result is left exactly as the tool
-produced it, with no marker, no recall id and no `metadata.truncated` from this adapter. The host's
-own `ToolOutput.truncate` then runs as it ships — head only, 2,000 lines or 50 KiB, whichever comes
-first, with the full text saved to a file — and whatever it stores is what later requests carry. A
-result under those limits is stored and sent whole.
-
-OpenCode rebuilds the request from persisted history before every model call, so a context-hook
-mutation is not durable. The adapter re-derives `(messages, ledger)` each request and keys
-idempotency by intent id; `rehydrateOnResume` is `false` and says so.
-
-### Auto-compaction stays on
-
-The pass reads and rewrites `messages` only. The one other write is the optional
-`excludeTools` deletion from `context.tools`; the mount never touches `context.options`, and this
-package writes no config. `compaction.auto` stays at its default `true` (ADR-0043).
-
-### Subagent tool off for a test harness
-
-2.4.0 offers the subagent tool as `subagent` (the built-in `opencode.tool.subagent`; the
-legacy name `task` is a display/permission alias the host normalizes). The host's `tool.use` policy stops a call at permission time but still offers the tool; to
-leave it out of the request, add the name to `excludeTools`:
-
-```json
-{
-  "plugins": [
-    { "package": "file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode",
-      "options": { "excludeTools": ["subagent"] } }
-  ]
-}
-```
-
-The adapter deletes each excluded name from `context.tools` before the host builds the request's
-tool list. The exported `OPENCODE_TEST_EXCLUDE_TOOLS` is `["subagent"]` for a harness that wants the
-same setting from code.
-
-## The necromancy tool
-
-`necromancy` takes a recall id and returns the bytes the ledger archived for that record, verbatim:
-a single-part record comes back as its archived bytes, a multi-part record as one entry per part
-(never a joined body). For a tool-result unit the archived bytes are the canonical JSON envelope
-`{"name":...,"input":...,"result":...}` the unit was recorded under, so the tool name and its
-arguments are part of the answer; for a text or reasoning part they are that part's exact text.
-The id is verified against the ledger's manifest-derived id; invalid UTF-8 throws instead of
-substituting. The necromancy tool is
-registered through `context.tool.transform` with the JSON Schema from the spec, so no schema
-library is imported. It carries `options.codemode: false`: 2.4.0 offers only tools with that exact
-flag as their own entries in a request's tool table, and folds every other registered tool into
-the code-mode catalog behind its `execute` tool.
+`necromancy` takes a recall id and returns the archived bytes verbatim: a single-part record returns
+its text directly; a multi-part record returns JSON with one entry per part (`text: null`, never
+joined). For a tool-result unit the archived bytes are the decoded tool-result wire text only (not a
+JSON envelope); for a text or reasoning part they are that part's exact text. Every restore verifies
+the manifest-derived id and per-part SHA-256 and throws on invalid UTF-8. The tool registers with
+`options.codemode: false` so OpenCode 2.4.0 exposes it directly in the request tool table.
 
 ## Capability flags
 
-Each flag is true only where a code path honours it, and false only where the refusal is named
-(ISSUE-010). The mount journals its declaration once per session.
+Each flag is `true` only where a code path honours it and `false` with a named reason:
 
-| Flag | Value | Backed by / refused because |
+| Flag | Value | Reason |
 | --- | --- | --- |
-| `mutateResult` | `false` | `execute.after` observes the tool and call id only; the product never caps or rewrites a result body (ADR-0048), so the host's own truncation runs as it ships. |
-| `rewriteHistory` | `false` | Nothing persisted is rewritten; a context hook mutation lives for one request. |
-| `revertHistory` | `true` in the mount, `false` from `createOpencodeCapabilities()` | Earned by `test/wire-revert.test.ts`: messages before the cut byte-identical, the named unit gone with its call, receipts present once after their anchor, a second run idempotent, every refusal class leaving the array untouched. The flag exists only beside the derivation that performs it. |
-| `atRest` | `true` | The step pass (`reason: 'step'`) plans at rest with no model call; `session.idle` only observes the turn end. |
-| `liveTokens` | `true` | `session.step.ended` usage; `inputTokens = input + cache.read + cache.write`, because the host's `input` is already net of cache and passing it raw would make the cached share exceed 1. `session.usage.updated` is a session roll-up and is not used. |
-| `log` | `true` | One ledger per session under the storage root. |
-| `appendRecords` | `false` | An appended record must be durable and host-accepted; a context-hook message is neither. A receipt renders a ledger record, it is not one. |
-| `rehydrateOnResume` | `false` | The applied-plan index is in-process; a restart re-applies nothing. |
+| `mutateResult` | `false` | `execute.after` observes only; tool results are never capped or rewritten. |
+| `rewriteHistory` | `false` | Stored host history is never edited; hook splices apply to the outgoing request only. |
+| `revertHistory` | `true` in mount (`false` in `createOpencodeCapabilities()`) | Paired with the derivation in `src/apply.ts`. |
+| `atRest` | `true` when ask is off; `false` with `crematorAskGrammar` or `crematorTieredCompaction` | Ask and Tier 3 call `session.generate` (the engine's at-rest pass still receives `atRest: true`). |
+| `liveTokens` | `true` | `session.step.ended` usage (`input + cache.read + cache.write`). |
+| `log` | `true` | One durable SQLite ledger per session under `crematorStorageRoot`. |
+| `appendRecords` | `false` | Receipts render ledger records; no durable host messages are appended. |
+| `rehydrateOnResume` | `false` | OpenCode still rebuilds its own stored conversation on restart; however, applied plans (`ledger.sqlite`), durable ask state and tier checkpoints (`mount-state.json`), and `last-request.json` DO restore on restart. |
+
+## All-sessions defaults
+
+The pill's settings menu carries an "All-sessions defaults" section: one setting per slider the menu
+shows — T1, T2 and T3 as whole percents 10-99 in steps of 1, plus the auto-cremate switch — with the
+same labels and token units as the session rows. They live in `<crematorStorageRoot>/defaults.json`,
+beside `sessions/`, and are written by the `policy.setDefaults` RPC. They are state, not an option:
+nothing is added to the option table above.
+
+They apply to every field a session has not set of its own. A session with no `policy.json` starts
+from them; a session that set T1 keeps its T1 and takes the defaults for T2 and T3; the menu's Reset
+returns the session to the defaults. They are per storage root, so two sessions on one mount read the
+same file. "Save current settings as all sessions default" copies what the open session shows into
+the record and confirms it (`Saved as all-sessions defaults.`); a refused write is named the way a
+refused settings save is (`tiered-off: ...`, `save-failed: ...`, or the field that was out of range).
 
 ## Storage
 
-One durable ledger per session (ADR-0013): `<crematorStorageRoot>/sessions/<sessionId>/ledger.sqlite`
-with its blob tree in the sibling `blobs/` directory. A recall id keeps working after a restart of
-the same session. The same directory holds `mount-state.json` (durable ask and install facts,
-ADR-0063) and `last-request.json` (the last assembled request, ADR-0076), so `/cremate` works right
-after a restart. `':memory:'` is for tests only; no configuration value selects it.
+Each session owns `<crematorStorageRoot>/sessions/<sessionId>/ledger.sqlite` with sibling `blobs/`,
+`mount-state.json` (durable ask state, install facts, and tier checkpoints/counters), and
+`last-request.json` (last assembled request for `/cremate`). `':memory:'` is for throwaway runs only.
 
-The default root is `~/.cremator/opencode` (`C:\Users\<user>\.cremator\opencode` on one owner
-device, `C:\Users\<user>\.cremator\opencode` on the other). The host's own data directory is never guessed and
-never written. A relative root and a per-session `{databasePath, blobRoot}` pair are typed
-refusals. A session whose id cannot be a directory name is refused the same way. If the ledger
-cannot open, the request proceeds with the messages untouched and journals
-`storage-unavailable`; the open is retried at the next hook.
+The default root is `~/.cremator/opencode`. OpenCode's own data directory is never guessed or
+written. Relative roots and unsafe session ids are refused; if the ledger cannot open, requests pass
+untouched and journal `storage-unavailable`.
 
 ## License
 

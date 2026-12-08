@@ -28,6 +28,13 @@ export interface PruneTableAttempt {
   readonly tableUnits: number;
   readonly attempt: number;
   readonly answered: number;
+  /**
+   * ADR-0127: answered rows whose `keeplines` ran past the row's own end, so the
+   * row is kept whole. Every one of them is also counted in `answered`, and the
+   * field is absent when no row was widened, so an older expected reading still
+   * matches.
+   */
+  readonly keptWhole?: number;
   /** One count per refusal code, the key order fixed by the code list. */
   readonly refusedByCode: Readonly<Record<PruneAnswerRefusalCode, number>>;
 }
@@ -66,12 +73,18 @@ export function summarizeTableAttempt(
     PRUNE_ANSWER_REFUSAL_CODES.map(code => [code, 0] as const),
   ) as Record<PruneAnswerRefusalCode, number>;
   let answered = 0;
+  let keptWhole = 0;
   for (const row of table) {
     const outcome = byIndex.get(row.index);
-    if (outcome?.status === "answered") answered += 1;
-    else refusedByCode[codeOf(outcome)] += 1;
+    if (outcome?.status === "answered") {
+      answered += 1;
+      if (outcome.keptWhole === true) keptWhole += 1;
+    } else refusedByCode[codeOf(outcome)] += 1;
   }
-  return { tableUnits: table.length, attempt, answered, refusedByCode };
+  return {
+    tableUnits: table.length, attempt, answered, refusedByCode,
+    ...(keptWhole > 0 ? { keptWhole } : {}),
+  };
 }
 
 /**
@@ -134,10 +147,10 @@ export function checkedTable(table: readonly PruneAskRow[]): void {
   const seen = new Set<number>();
   for (const row of table) {
     if (!Number.isSafeInteger(row.index) || row.index < 1) {
-      throw new RangeError("Every carry-over row index must be a positive safe integer.");
+      throw new RangeError("Every index in the next table must be a positive safe integer.");
     }
     if (seen.has(row.index)) {
-      throw new RangeError(`A carry-over table names index ${String(row.index)} twice.`);
+      throw new RangeError(`The next table names index ${String(row.index)} twice.`);
     }
     seen.add(row.index);
   }

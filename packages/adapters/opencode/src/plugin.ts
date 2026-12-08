@@ -33,7 +33,8 @@
  *     an unreadable reply is an `ask-error`, never a fire; a timeout is an
  *     `ask-error` too and is terminal for its units (the abandoned host call
  *     cannot be cancelled, so they keep their claim and no retry); a refused row
- *     is carried to one later table, and a terminal refusal spends no re-ask.
+ *     gets one correction turn that states why its answer could not be applied,
+ *     and a terminal refusal spends no re-ask.
  *     Fires follow the depth trigger with no per-session cap (ADR-0060). The
  *     asked set (the revision and unit claims) and an unapplied verdict are
  *     durable; a plugin reload restores them (ISSUE-409; ADR-0063).
@@ -109,11 +110,12 @@
  */
 
 import {
-  CharHeuristicTokenMeter, DEFAULT_CONFIG, Meter, PruneWindowTrigger, RacoonsEngine,
-  UnitTracker, applyPruneAnswers, createDefaultRules, descriptorIssue,
-  resolveContextWindowTokens, resolvePruneThresholdTokens,
+  CharHeuristicTokenMeter, DEFAULT_CONFIG, LedgerError, Meter, PruneWindowTrigger,
+  RacoonsEngine, UnitTracker, applyPruneAnswers, createDefaultRules,
+  postPassStopThresholdOf, resolveContextWindowTokens, resolvePruneThresholdTokens,
+  skipThresholdOf, sha256Sync, toBytes,
 } from '@cremator/core';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
   renameSync, statSync, unlinkSync, writeFileSync,
@@ -123,50 +125,99 @@ import type {
   ApplicationPort, ApplyReceipt, CapabilityFlags, Clock, DedupeClasses, Ledger,
   LedgerSourceReader,
   MeterReading, NodeId, PruneAnswerRow, PruneAskRow, PrunePassApplication, PrunePassPlan,
-  PruneRemoval, RequestPrefix, SessionSnapshot, ToolResultNode, UnitId, WireAnswer,
+  PruneCorrectionReason, PruneRemoval, PruneWithheldVerdict, ProcessingUnit, RecallId,
+  RequestPrefix, SessionSnapshot, TieredCompactionConfig, ToolResultNode, UnitId, WireAnswer,
 } from '@cremator/core';
 import {
   deriveOpencodeRevert, opencodeBankedRemovalOf, opencodeLiveResults, opencodeRetentionOf,
 } from './apply.js';
 import type { OpencodeAppliedPlan, OpencodeAppliedPlanIndex } from './apply.js';
 import {
-  buildOpencodeAskBatch, buildOpencodePassPlan, isSeenUnit, readOpencodeAskAnswer,
-  OPENCODE_ASK_FLOOR_BYTES, OPENCODE_ASK_GRAMMAR, OPENCODE_ASK_PROMPT_GRAMMAR,
+  askCorrectionPromptOf, buildOpencodeAskBatch, buildOpencodePassPlan, isSeenUnit,
+  readOpencodeAskAnswer, OPENCODE_ASK_FLOOR_BYTES, OPENCODE_ASK_GRAMMAR,
+  OPENCODE_ASK_PROMPT_GRAMMAR,
 } from './ask.js';
-import type { OpencodeAskBatch, OpencodeAskGrammar } from './ask.js';
+import type { OpencodeAskBatch, OpencodeAskGrammar, OpencodeAskScope } from './ask.js';
 import { createOpencodeCapabilities } from './capabilities.js';
+import {
+  capTokensFromHostPoint, hostPointTokensOf, resolveHostCompactionConfig,
+} from './host-point.js';
 import type {
-  OpencodeAfterToolInput, OpencodeCompactionContext, OpencodeGenerateInput, OpencodeGenerateOutput,
+  OpencodeAfterToolInput, OpencodeCompactInput, OpencodeCompactOutput, OpencodeCompactionContext,
+  OpencodeContentPart, OpencodeGenerateInput, OpencodeGenerateOutput,
   OpencodeHostEvent, OpencodeIdleHookInput, OpencodeMessage, OpencodePluginContext,
   OpencodePluginDefinition, OpencodeRpcEvents, OpencodeSessionContext, OpencodeTextPart,
-  OpencodeToolDefinition,
+  OpencodeToolContext, OpencodeToolDefinition,
 } from './host.js';
 import {
   costOf, estimateRequestSplit, estimateRequestTokens, generateUsageRow, isAskStepRequest,
   requestKindOf, requestPrefixOf, stepEndedRow, usageObservation,
 } from './meter.js';
-import type { OpencodeUsageRow } from './meter.js';
+import type { OpencodeStepUsageRow, OpencodeUsageRow } from './meter.js';
 import { createOpencodePort, opencodeAppliedPlansFromLedger } from './port.js';
 import type {
   OpencodeApplyRefusal, OpencodeCommitKind, OpencodePortOptions, OpencodePortSnapshotOptions,
 } from './port.js';
 import {
-  readDurableAskState, readDurableInstall, readDurableReceipts, removeDurableReceipt,
-  writeDurableInstall, writeDurableReceipt, writeDurableAskState,
+  clearDurableLadderState, clearDurableTierState,
+  readDurableAskState, readDurableCremated, readDurableInstall,
+  readDurableReceipts, readDurableTierState,
+  removeDurableReceipt, writeDurableAskAndTierState, writeDurableInstall, writeDurableReceipt,
+  writeDurableAskState, writeDurableCremated, writeDurableTierState,
 } from './mount-state.js';
-import type { DurableAskState, DurableAskVerdict } from './mount-state.js';
+import type {
+  DurableAskState, DurableAskVerdict, DurableCremated, DurableKeptUnit,
+  DurableTierSpanRecord, DurableTierState,
+} from './mount-state.js';
 import {
   readRequestSnapshot, requestSnapshotPath, writeRequestSnapshot,
 } from './request-snapshot.js';
-import { OPENCODE_RECORD_PREFIX, opencodeToolNodeId } from './snapshot.js';
+import { OPENCODE_RECORD_PREFIX, OPENCODE_NODE_PREFIX, opencodeMessageKey,
+  opencodeReasoningNodeId, opencodeToolNodeId } from './snapshot.js';
+import {
+  resolveOpencodeTieredCompaction, tierFoldMessageId, tierSummaryMessageId,
+} from './tier-config.js';
+import type { OpencodeTieredCompactionInput } from './tier-config.js';
+import { foldOpencodeMessages, nextSummaryPart, planOpencodeTierCut } from './tier-cut-fold.js';
+import { estimateMessagesTokens, evaluateAndApplyTierBoundary } from './tier-ladder.js';
+import {
+  mergePolicyDraft, overridesOf, policyView, withDefaults,
+} from './tier-policy.js';
+import type {
+  OpencodePolicyMount, OpencodePolicyView, OpencodeSessionPolicy,
+} from './tier-policy.js';
+import {
+  OpencodePolicyDefaultsStore, OpencodeSessionPolicyStore, sessionPolicyTarget,
+} from './session-policy-store.js';
+import type { TierBoundaryOutcome } from './tier-ladder.js';
+import {
+  buildT3PrefixFromLastMessages, matchAndApplyT3GenerateHook, runOpencodeT3Summary,
+} from './tier-summary.js';
+import type { OpencodeT3InFlight } from './tier-summary.js';
+import {
+  emptyTierState, messageContentHash, recordT2Fold, recordT3Summary, replayTierState,
+  stableMessageId,
+} from './tier-state.js';
+import { applyWindowUnitRemovals, OPENCODE_ARGUMENTS_RECEIPT_FIELD } from './scope-apply.js';
+import { askWindowRecord, claimOwnWindowRecord, newWindowRecordAskState,
+  preparePendingWindowUnits, readBackWindowRecord } from './window-state.js';
+import type { PendingWindowUnit, WindowRecordAskState, WindowRecordClaim,
+  WindowRecordLanding } from './window-state.js';
+import { windowFallbackUnitFields, windowLandedUnits } from './window-line.js';
+import { buildStoredRemovalWindow, insertReasoningReceipts } from './window.js';
 import { OpencodeStorageError, openLedger, resolveStorage, sessionStorage } from './storage.js';
 import type { OpencodeStorageOptions, StorageSelection, StorageTarget } from './storage.js';
-import { OPENCODE_RECALL_TOOL_NAME, createOpencodeTool } from './tools.js';
+import {
+  OPENCODE_RECALL_TOOL_NAME, createOpencodeTool, recallCoverageNotice,
+} from './tools.js';
 import {
   CREMATE_RPC_DEFINITION, CREMATE_RPC_EVENT_APPLIED, CREMATE_RPC_EVENT_ENDED,
   CREMATE_RPC_EVENT_FAILED, CREMATE_RPC_EVENT_STARTED, CREMATE_RPC_FIELD_BYTES,
   CREMATE_RPC_FIELD_FIRED, CREMATE_RPC_FIELD_REASON, CREMATE_RPC_FIELD_REMOVALS,
   CREMATE_RPC_FIELD_ROWS, CREMATE_RPC_FIELD_SESSION_ID, CREMATE_RPC_FIELD_TRIGGER,
+  CREMATE_RPC_METHOD_POLICY_GET, CREMATE_RPC_METHOD_POLICY_SET,
+  CREMATE_RPC_METHOD_POLICY_SET_DEFAULTS,
+  CREMATE_RPC_METHOD_T2, MANUAL_T1_LABEL, MANUAL_T2_LABEL,
   CREMATE_RPC_TRIGGER_MANUAL,
 } from './cremate-rpc.js';
 
@@ -199,19 +250,22 @@ export const OPENCODE_TEST_EXCLUDE_TOOLS: readonly string[] = Object.freeze([OPE
 export const OPENCODE_ASK_RETRY = 'next revision at most once';
 
 /**
- * What a refused row retries (ADR-0050 decision 3; PRD §6.2/§6.5). A readable
- * table that refuses a row carries that row's unit to one later table; a second
- * refusal is final. A row answered keep or remove is not a refusal and never
- * spends this retry. A terminal `action-not-in-grammar` refusal — a literal
- * `keepall`, which the prompt does not offer — spends no re-ask at all: a second
- * identical question cannot change the reading (ADR-0053 §3).
+ * What a refused row retries (ADR-0022 §6; ADR-0119 decision 2; ISSUE-1272). A
+ * readable table that refuses a row puts it to the model once more, in core's own
+ * correction message, which names the row and states why its previous answer
+ * could not be applied; a second refusal is final. A row answered keep or remove
+ * is not a refusal and never spends this retry. A terminal `action-not-in-grammar`
+ * refusal — a literal `keepall`, which the prompt does not offer — spends no
+ * re-ask at all: a second identical question cannot change the reading (ADR-0053
+ * §3).
  */
 export const OPENCODE_ASK_REFUSED_RETRY =
-  'one later table; a second refusal is final; an action the prompt does not offer is terminal';
+  'one correction turn that states the refusal; a second refusal is final; '
+  + 'an action the prompt does not offer is terminal';
 
 /**
  * The ask's own deadline (ISSUE-300 item 12). The dsh mount bounds its stream
- * ask at `DEFAULT_ASK_TIMEOUT_MS` (120,000 ms); this host's
+ * ask at `DEFAULT_ASK_TIMEOUT_MS` (300,000 ms); this host's
  * `session.generate` takes no `AbortSignal` (`host.ts` `OpencodeGenerateInput`
  * is `{sessionID, prompt}`), so the mount races the promise against this
  * deadline and journals a timeout as an ask error, never a fire. The
@@ -221,7 +275,7 @@ export const OPENCODE_ASK_REFUSED_RETRY =
  * request for a different array still runs beside the abandoned call; only a
  * generate for those claimed units is refused (ISSUE-410).
  */
-export const OPENCODE_ASK_TIMEOUT_MS = 120_000;
+export const OPENCODE_ASK_TIMEOUT_MS = 300_000;
 
 /**
  * The largest delay a platform timer accepts (`2^31-1` ms). A larger delay is
@@ -291,11 +345,17 @@ export type OpencodeJournalKind =
   // journal can tell a missing `/cremate` menu entry from a failed registration.
   | 'command-registration'
   | 'cremate'
+  // ADR-0122: a person pressed a manual item in the popover. The row names the
+  // item and what the press did: ordered a fold, or wrote the one it reached.
+  | 'cremate-command'
   // ADR-0076: the array the last request shipped was saved beside the ledger,
   // a save failed by name, or a fresh process restored a save for `/cremate`.
   | 'request-saved'
   | 'request-save-error'
   | 'request-restored'
+  // ISSUE-924: a history rewrite (compaction end or committed revert) dropped
+  // the held array and its save so a manual pass cannot table stale bytes.
+  | 'request-dropped'
   | 'ask'
   | 'ask-error'
   | 'ask-apply'
@@ -311,8 +371,8 @@ export type OpencodeJournalKind =
   // off; the lane stopped waiting, settled unanswered, and named the outcome.
   | 'ask-close'
   // ISSUE-447: the ask lane read the durable ledger before paying the host and
-  // refused the send by name (ledger-unavailable / recovery-pending /
-  // breaker-open) because the apply could not use a table.
+  // refused the send by name (ledger-unavailable / recovery-pending) because
+  // the apply could not use a table.
   | 'ask-standdown'
   // The durable ledger file decided fresh install vs restart, and a durable
   // state that holds no event for this session is named `fork: 'unidentified'`.
@@ -322,6 +382,10 @@ export type OpencodeJournalKind =
   // ISSUE-521 item 3: a banked removal that kept lines was not re-applied as a
   // whole-unit removal, because that would remove the lines the request kept.
   | 'forget-banked-partial'
+  // ISSUE-638 follow-up: the same rule on the proof lanes. An L1/dedupe proof
+  // is whole-unit by construction, so a unit whose last banked state is a
+  // keeplines partial is skipped whole and named here instead.
+  | 'l1-banked-partial'
   // ISSUE-422: a `session.compaction.*` event arrived while an ask or its
   // deferred apply was running, so the depth latch's re-arm was deferred to the
   // end of that window instead of re-arming mid-flight (ADR-0050's backstop).
@@ -365,7 +429,100 @@ export type OpencodeJournalKind =
   // ADR-0074: the request-only lane could not do its work (a refused hook
   // registration, a plan/merge/engine throw). The request still ships and the
   // normal path keeps every stored verdict.
-  | 'request-only-error';
+  | 'request-only-error'
+  // ADR-0088 (ISSUE-719): a judged scope verdict the pending lane settled on
+  // its own — today only the reasoning kind under a `reasoning_content`
+  // refusal, which banks no pending unit and names `reasoning-route-required`.
+  | 'window-withheld'
+  // ADR-0089 (ISSUE-722): the mount asked the host for one compaction record
+  // (`window-planned`, the way the claim was made is named on the line) or the
+  // host refused the ask (`window-refused`: a compaction already pending in
+  // the session's inbox, or the seam call throwing). Both lines name the
+  // record id the ask carried. The compaction hook refuses our own record by
+  // name on the same kind (ISSUE-723, ISSUE-724): `session-model-unknown`
+  // (ISSUE-754 — an unknown model is not a difference; no standdown),
+  // `compaction-model-differs`, `unit-changed`, `no-longer-visible`, an empty
+  // unit list (`no-pending-units`), or an error thrown inside the mount.
+  // ISSUE-836: the landing read-back refuses a record the entry no longer
+  // holds the same way (`record-moved`), naming the record whose row was read
+  // and the one the entry holds now.
+  | 'window-planned'
+  | 'window-refused'
+  // ADR-0089 decision 6 (ISSUE-725): the record landed — the host's `ended`
+  // read back our row `completed` with the native window. `window-applied`
+  // names a window with removals, `window-unchanged` the array unchanged
+  // (the row's `metadata.racoonsWindow`, design §4). No `compacted` line is
+  // written for the record, and the depth latch is not re-armed (ADR-0088
+  // decision 9): the record is a pass, not a forced loss.
+  | 'window-applied'
+  | 'window-unchanged'
+  // ADR-0089 decision 6 (ISSUE-725): the host failed our record
+  // (`session.compaction.failed` carrying the record's id as `inputID`). The
+  // units stay pending; the ask state clears, so a later ask carries them
+  // only when a new pending unit arrives or the session's model changes
+  // (design §2 item 9). No `compacted` line is written for the failure.
+  | 'window-failed'
+  // ADR-0089 decision 2 / design §6 cases 1, 2 and 4 (ISSUE-726, ISSUE-727):
+  // no record can carry these pending units on this request — the mount has no
+  // compaction seam (`case` absent or `no-seam`), the compaction model differed
+  // and the session stands down (`compaction-model-differs`), or the record
+  // failed and no ask is due (`window-failed`). Every pending unit applies on
+  // the request at its address. One line per request the fallback ran on,
+  // naming its case, what it removed and what it refused.
+  | 'window-unavailable'
+  // ADR-0089 decision 7 / design §6 case 3 (ISSUE-727): a landed unit's
+  // original bytes stood at their address in a request array — the host did
+  // not replay the record's window (a model switch or a host change). The
+  // bytes leave that request; on a primary request the unit also returns to
+  // pending (`returnedToPending`), and a new record is asked for at the next
+  // firing only if the model changed. One line per request where the case was
+  // seen, naming the units it caught.
+  | 'window-not-replayed'
+  // ISSUE-776: the record ask's window build placed the units' removals and
+  // receipts onto the record the host is running (the steer lane). The
+  // landing line (`window-applied`) can lie outside a run's window — the
+  // `ended` event may never reach the mount before the run ends — so this
+  // line carries the same per-unit fields the landing would, at the one
+  // moment the numbers are all in hand. One line per record, at its build.
+  | 'window-steer-applied'
+  // ISSUE-735: at session open the host's `session.get` named a `parentID`.
+  // ADR-0095 (design §4, §5): the tiered ladder's own lines — a durable tier
+  // replay the anchors refused, the `generate` hook's replay of a T3 prefix, a
+  // live T3 prompt the host generate request did not carry, the first window
+  // resolution, and the T2/T3 splice outcomes.
+  | 'tier-replay-refused'
+  // ISSUE-932: an anchor-moved refusal cleared the durable records as a cold
+  // boundary, so the ladder resumes instead of refusing every later request.
+  | 'tier-cold-boundary'
+  | 'tier-replay'
+  | 'tier-deferred'
+  | 't3-sentinel-miss'
+  | 'tier-window-resolved'
+  | 't2-folded'
+  | 't2-fold-skipped'
+  // ADR-0103: a queued tier 2 answered the host's `compaction` hook with the
+  // dry-priced fold (or named why the hook was left alone). `tier-hijack` is the
+  // one line per served queue; `tier-hijack-fallback` names an unknown window
+  // or reading once per session.
+  | 'tier-hijack'
+  | 'tier-hijack-fallback'
+  // ADR-0100: the forced tier-1 pass the queued tier 2 runs first at the
+  // hijack. One line per pass with its reason (`hijack-forced`), outcome, the
+  // tokens its apply removed and the post-pass reading the dry fold uses.
+  | 'tier-hijack-t1'
+  | 't3-summarized'
+  | 't3-summary-skipped'
+  | 't3-compact-ask'
+  // ADR-0095 (design §2): the ladder's escalation line is `tierLineRatio` of
+  // the window, and the bar stands at or above it. A reading under the bar can
+  // never reach the line, so the ladder stands down for this window; the line
+  // names the mismatch once per window instead of leaving a silent ladder.
+  | 'tier-bar-unreachable'
+  // ISSUE-735: at session open the host's `session.get` named a `parentID`.
+  // One line per fork open: the parent it named, how many of the parent's
+  // landed units the fork took over (moved, never re-prepared), and a named
+  // reason when the seam failed or the parent is not open on this mount.
+  | 'fork-open';
 
 export interface OpencodeJournalRecord {
   readonly kind: OpencodeJournalKind;
@@ -434,6 +591,96 @@ export function opencodeRequestOnlyEventId(
   return rewrites === 0 ? base : `${base}#${String(rewrites + 1)}`;
 }
 
+/** The tool-call part carrying one call id, or undefined. */
+function opencodeCallPart(
+  messages: readonly OpencodeMessage[], callId: string,
+): OpencodeContentPart | undefined {
+  for (const message of messages) {
+    for (const part of message.content) {
+      if (part.type === 'tool-call' && part['id'] === callId) return part;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The gate `fallback-by-address` (design §9; ISSUE-726). Verifies a request
+ * the fallback ran on, against the array the hook received: every pending
+ * unit's bytes are gone at its one address, and every call no pending unit
+ * addresses keeps its input — the later-call rule that fails when the check is
+ * made a content search (the perturb: a same-text call in a later position is
+ * swept with the removed bytes). The address lookup reads identities only.
+ * `null` is OK; a string names the gate, the call, and why.
+ */
+export function fallbackByAddressGate(
+  before: readonly OpencodeMessage[], after: readonly OpencodeMessage[],
+  pending: readonly PendingWindowUnit[], sessionId: string,
+): string | null {
+  const addressedCallIds = new Set<string>();
+  for (const unit of pending) {
+    if (unit.kind === 'tool-call-arguments' && unit.address.kind === 'tool-call-arguments') {
+      addressedCallIds.add(unit.address.callId);
+      const callId = unit.address.callId;
+      const was = opencodeCallPart(before, callId);
+      const now = opencodeCallPart(after, callId);
+      if (now === undefined) continue; // the address is gone: the bytes went with it
+      if (was !== undefined && JSON.stringify(now['input']) === JSON.stringify(was['input'])) {
+        return `fallback-by-address: the bytes still stand at call ${callId}`;
+      }
+      const input = now['input'];
+      if (input === null || typeof input !== 'object'
+        || !(OPENCODE_ARGUMENTS_RECEIPT_FIELD in (input as Record<string, unknown>))) {
+        return `fallback-by-address: call ${callId} carries neither the bytes nor the receipt marker`;
+      }
+    } else if (unit.kind === 'assistant-reasoning'
+      && unit.address.kind === 'assistant-reasoning') {
+      // The message is resolved by its node id, never by content; the texts the
+      // address banked are read at the address's ordinals in `before`, and the
+      // message in `after` must carry none of them.
+      const resolve = (messages: readonly OpencodeMessage[]): OpencodeMessage | undefined => {
+        for (let index = 0; index < messages.length; index += 1) {
+          const candidate = messages[index];
+          if (candidate === undefined || candidate.role !== 'assistant') continue;
+          if (opencodeReasoningNodeId(sessionId,
+            opencodeMessageKey(candidate, index)) === unit.nodeId) return candidate;
+        }
+        return undefined;
+      };
+      const was = resolve(before);
+      const now = resolve(after);
+      if (now === undefined) continue; // the message is gone: the bytes went with it
+      const texts: string[] = [];
+      if (was !== undefined && unit.address.kind === 'assistant-reasoning') {
+        for (const ordinal of unit.address.blockOrdinals) {
+          const part = was.content[ordinal];
+          if (part !== undefined && part.type === 'reasoning' && typeof part['text'] === 'string') {
+            texts.push(part['text']);
+          }
+        }
+      }
+      for (const part of now.content) {
+        if (part.type === 'reasoning' && texts.includes(part['text'] as string)) {
+          return 'fallback-by-address: the reasoning stands at its addressed message';
+        }
+      }
+    }
+  }
+  // The later-call rule: a call no pending unit addresses keeps its input
+  // byte for byte, wherever the same text may also stand.
+  for (const message of after) {
+    for (const part of message.content) {
+      if (part.type !== 'tool-call' || typeof part['id'] !== 'string') continue;
+      if (addressedCallIds.has(part['id'])) continue;
+      const was = opencodeCallPart(before, part['id']);
+      if (was === undefined) continue;
+      if (JSON.stringify(part['input']) !== JSON.stringify(was['input'])) {
+        return `fallback-by-address: the later call ${part['id']} lost its arguments`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * How many plans the ledger has already applied at this exact base revision,
  * read through the public `Ledger` seam. A restarted process counts the same
@@ -454,7 +701,7 @@ export function opencodeRequestOnlyEventId(
  * O(passes) per call and O(passes²) over a segment, and it runs once per request
  * boundary plus once per ask apply — never per removal.
  *
- * Measured on `dev/bench/opencode-ledger-scale.mjs` at the 105-task length
+ * Measured at the 105-task length
  * (1,050 requests = 105 × 10, from the lane's measured 95 consecutive pairs
  * over 10 tasks), with one stored verdict re-applied per request: 1,049
  * applied rows, 5,245 ledger events, and a worst whole-ledger walk of 5,241
@@ -498,35 +745,59 @@ async function ledgerHasAnyEvent(ledger: Ledger, sessionId: string): Promise<boo
   }
 }
 
+/**
+ * The recall lookup one session answers with (ISSUE-735): its own ledger
+ * first — the mount's source index answering a miss from an unchanged file
+ * (ISSUE-522; dsh `recallFromSource`) — then, when the session is a fork whose
+ * parent is open on this mount, the parent's ledger, read-only. A parent miss
+ * surfaces as the `not-found` it is; every other own-ledger error still throws
+ * untouched. This is the exact path a `necromancy` call reads, and the lookup
+ * the `fork-recall-exact` gate runs over.
+ */
+export function opencodeRecallThroughFork(
+  entry: Pick<OpencodeSessionEntry, 'ledger' | 'forkParentLedger' | 'port'>,
+): (id: Parameters<Ledger['recall']>[0]) => ReturnType<Ledger['recall']> {
+  return async (id) => {
+    const reader = entry.port.recallReader?.() ?? null;
+    try {
+      return reader === null ? await entry.ledger.recall(id)
+        : await entry.ledger.recall(id, { reader });
+    } catch (error) {
+      if (entry.forkParentLedger !== null
+        && error instanceof LedgerError && error.code === 'not-found') {
+        return entry.forkParentLedger.recall(id);
+      }
+      throw error;
+    }
+  };
+}
+
 export type OpencodeAskStanddownReason =
-  'ledger-unavailable' | 'recovery-pending' | 'breaker-open';
+  'ledger-unavailable' | 'recovery-pending';
 
 /**
  * The durable-health gate the prune apply would apply anyway (ISSUE-447), read
  * before the host is paid. Core answers `recovery-pending` before planning when
- * a prepared intent has no applied/abandoned row, and refuses a disabled
- * breaker; paying for an ask whose table the apply cannot accept repeats on
- * every new revision. `null` means the lane may ask. A read failure is the
- * `ledger-unavailable` standdown, never a throw: the lane does nothing now and
- * a later crossing reads again (fail-open).
+ * a prepared intent has no applied/abandoned row; paying for an ask whose table
+ * the apply cannot accept repeats on every new revision. `null` means the lane
+ * may ask. A read failure is the `ledger-unavailable` standdown, never a throw:
+ * the lane does nothing now and a later crossing reads again (fail-open).
  */
 export async function opencodeAskStanddown(
   ledger: Ledger, sessionId: string,
 ): Promise<OpencodeAskStanddownReason | null> {
   try {
-    let disabled = false;
     const prepared = new Set<string>();
     const finished = new Set<string>();
     for await (const { event } of ledger.events(sessionId)) {
-      if (event.kind === 'validation') disabled = event.breaker.disabled;
-      else if (event.kind === 'prepared') prepared.add(event.intentId);
+      if (event.kind === 'prepared') prepared.add(event.intentId);
       else if (event.kind === 'abandoned') finished.add(event.intentId);
       else if (event.kind === 'applied') finished.add(event.receipt.intentId);
     }
     for (const intentId of prepared) {
       if (!finished.has(intentId)) return 'recovery-pending';
     }
-    return disabled ? 'breaker-open' : null;
+    return null;
   } catch {
     return 'ledger-unavailable';
   }
@@ -536,6 +807,48 @@ export async function opencodeAskStanddown(
 export interface OpencodeRequestEstimate {
   readonly revision: string;
   readonly inputTokens: number;
+}
+
+/** The wire-row fields this adapter forwards to the tier ladder. */
+export interface OpencodeTierWireFields {
+  /** The meter's raw input count, unchanged: the journal keeps the row's number. */
+  readonly wireTokens: number | null;
+  /** Forwarded only when the row describes a revision other than the live one. */
+  readonly wireRowStale?: boolean;
+}
+
+/**
+ * ADR-0095 and the ladder's stale-row contract: the meter's last row is usable
+ * only when its revision is the one the ladder stamped as `liveRevision`, the
+ * revision behind the stored local baseline and ratio. A row from an earlier
+ * request, or one that survived a reset that cleared `liveRevision`, is stale:
+ * the ladder must keep its local reading and its stored ratio. A row that
+ * exposes no revision is not guessed stale; its flag is left absent.
+ */
+export function wireRowIsStale(
+  rowRevision: string | null | undefined,
+  liveRevision: string | null,
+): boolean | undefined {
+  if (rowRevision === null || rowRevision === undefined) return undefined;
+  return rowRevision !== liveRevision;
+}
+
+/**
+ * The two wire fields one ladder boundary takes, computed from the meter's last
+ * row and the tier state. The raw count is forwarded unchanged for the journal;
+ * the stale flag is present only when the row's revision differs from the live
+ * revision used for the local baseline and ratio.
+ */
+export function tierWireFields(
+  latest: { readonly revision?: string | null; readonly inputTokens: number } | null,
+  liveRevision: string | null,
+): OpencodeTierWireFields {
+  if (latest === null) return { wireTokens: null };
+  const stale = wireRowIsStale(latest.revision, liveRevision);
+  return {
+    wireTokens: latest.inputTokens,
+    ...(stale === true ? { wireRowStale: true } : {}),
+  };
 }
 
 /**
@@ -550,6 +863,95 @@ export interface OpencodeRequestEstimate {
  * keeps the unapplied verdicts (ISSUE-409; ADR-0063).
  */
 export type OpencodeAskVerdicts = Map<UnitId, WireAnswer>;
+
+/**
+ * ISSUE-1170: one landed action's raw contribution to the dock counter's
+ * durable carrier. Each `t1`/`t2`/`t3` component is raw bytes that tier
+ * removed; `removals` is the raw message count a T2/T3 record shadowed.
+ * Replacement bytes are never added here: the display lane owns that
+ * subtraction, and a superseded prior record is already inside the corrected
+ * raw shadowed sum.
+ */
+export interface CrematedByteDelta {
+  readonly t1?: number;
+  readonly t2?: number;
+  readonly t3?: number;
+  readonly removals?: number;
+}
+
+/** The raw carrier block a session with no usable stored block starts from. */
+export function emptyCrematedBlock(sessionId: string): DurableCremated {
+  return { sessionId, t1: 0, t2: 0, t3: 0, removals: 0, atMs: 0 };
+}
+
+/** A missing, negative or non-integer count contributes nothing. */
+function crematedCount(value: number | undefined): number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/** True when a landed action added at least one raw byte or removal. */
+export function hasCrematedDelta(delta: CrematedByteDelta): boolean {
+  return crematedCount(delta.t1) > 0 || crematedCount(delta.t2) > 0
+    || crematedCount(delta.t3) > 0 || crematedCount(delta.removals) > 0;
+}
+
+/**
+ * The raw bytes one landed T1 pass removed from the context. The carrier shape
+ * has no generated component: receipt/generated bytes are never subtracted
+ * here, and T1's raw removed bytes stand alone.
+ */
+export function t1CrematedDelta(removedBytes: number): CrematedByteDelta {
+  return { t1: crematedCount(removedBytes) };
+}
+
+/**
+ * The raw carrier contribution of a landed T2 fold or T3 summary record: its
+ * `shadowedByteCount` on that tier's component and its `removalCount` on
+ * `removals`. A refused or absent record contributes nothing, and a record
+ * written before the byte facts existed contributes nothing either — absent
+ * is unknown, never zero bytes. `replacementByteCount` and
+ * `supersededReplacementBytes` stay out: the display lane subtracts the
+ * replacement, and the superseded prior record is already part of the
+ * corrected shadowed sum.
+ */
+export function landedCrematedDelta(
+  tier: 't2' | 't3',
+  record: DurableTierSpanRecord | null | undefined,
+): CrematedByteDelta {
+  if (record === null || record === undefined) return {};
+  const delta: { t2?: number; t3?: number; removals?: number } = {};
+  if (record.shadowedByteCount !== undefined) {
+    if (tier === 't2') delta.t2 = record.shadowedByteCount;
+    else delta.t3 = record.shadowedByteCount;
+  }
+  if (record.removalCount !== undefined) delta.removals = record.removalCount;
+  return delta;
+}
+
+/**
+ * The full running carrier block after one ledger delta: raw sums added to
+ * this session's own prior block, or to zeros when the prior block is missing
+ * or names another session (a fork never inherits a parent's counts). The
+ * writer takes this full block, so the caller keeps it as its in-memory
+ * running block. No component is derived from the live fold chain.
+ */
+export function nextCrematedBlock(
+  prior: DurableCremated | null,
+  sessionId: string,
+  delta: CrematedByteDelta,
+  atMs: number,
+): DurableCremated {
+  const base = prior !== null && prior.sessionId === sessionId
+    ? prior : emptyCrematedBlock(sessionId);
+  return {
+    sessionId,
+    t1: base.t1 + crematedCount(delta.t1),
+    t2: base.t2 + crematedCount(delta.t2),
+    t3: base.t3 + crematedCount(delta.t3),
+    removals: base.removals + crematedCount(delta.removals),
+    atMs: Math.max(base.atMs, crematedCount(atMs)),
+  };
+}
 
 export interface OpencodeSessionEntry {
   readonly sessionId: string;
@@ -570,6 +972,63 @@ export interface OpencodeSessionEntry {
   /** The session's depth latch (ADR-0050); disabled when no bar/window is set. */
   readonly pruneTrigger: PruneWindowTrigger;
   /**
+   * ADR-0095 (design §2): the session's window for the ladder's stop lines.
+   * Starts as the configured window and is resolved once from the host's model
+   * catalog when the configured value is absent; the mount constant itself is
+   * never changed.
+   */
+  windowTokens: number | null;
+  /**
+   * ADR-0095 (design §2): true once the session-scoped `window-unresolved`
+   * line was written. A resolution the host catalog answers `null` for is
+   * retried on every later hook (an early empty catalog may fill in), but the
+   * line stays one per session.
+   */
+  windowUnresolvedJournalled: boolean;
+  /**
+   * ADR-0095 (design §2): true once the `tier-bar-unreachable` line was
+   * written for this session's current window. The condition is a
+   * configuration mismatch, not a per-turn fact, so one line per window says
+   * it; a mid-session model switch to a different window clears the latch so
+   * that window is judged on its own numbers.
+   */
+  tierBarUnreachableJournalled: boolean;
+  /**
+   * ADR-0095 (design §6): the durable tier state — the T2 fold, the T3
+   * summaries, the trigger snapshot, the wire/local scale and the shipped
+   * revision a wire reading belongs to. Restored at open for a restart of this
+   * session's own state; a fork starts empty. Never read while the ladder is
+   * off.
+   */
+  tiers: DurableTierState;
+  /**
+   * ISSUE-1170: the dock counter's raw carrier for this session. Read at open
+   * after the fork and native-compaction clears (zeros when absent or another
+   * session's block), then advanced by `addCrematedBytes` after each landed
+   * action. Never derived from the live fold chain.
+   */
+  cremated: DurableCremated;
+  /**
+   * ADR-0095: the live T3 `session.generate` request, non-null while the
+   * ladder's summary call runs. The `generate` hook reads it to place the
+   * prefix, `feedStepEnded` classifies its step row, and the idle lanes refuse
+   * while it holds.
+   */
+  t3InFlight: OpencodeT3InFlight | null;
+  /**
+   * ADR-0095: the revision of the array the last transform shipped. The ladder
+   * compares it with `tiers.liveRevision` to know whether `entry.meter.latest()`
+   * measures the current surface.
+   */
+  lastShippedRevision: string | null;
+  /**
+   * ADR-0095 (design §4.3): the local estimate of the array the last transform
+   * shipped, taken when it shipped. The next request's wire reading divides by
+   * this — the exact array the host meter measured — never by an estimate of
+   * an array built later.
+   */
+  lastShippedLocalEstimate: number | null;
+  /**
    * The provider/model the window and bar above were derived from (ISSUE-432).
    * Null until a context hook names one. A later hook naming a different model
    * journals `model-change`, so a value that did not follow the switch is
@@ -583,6 +1042,11 @@ export interface OpencodeSessionEntry {
    * classes are off; the shipped default is every class off, exactly dsh's.
    */
   readonly dedupeClasses: DedupeClasses;
+  /**
+   * Which snapshot kinds the ask tables (`OpencodeAskScope`), read once at
+   * mount from `crematorAskScope` (ISSUE-718). Absent means `"results"`.
+   */
+  readonly askScope?: OpencodeAskScope;
   /** True when this mount opened the ledger (and must close it at dispose). */
   readonly ownedLedger: boolean;
   /**
@@ -618,24 +1082,31 @@ export interface OpencodeSessionEntry {
    * own request. The bound itself is unchanged (owner standing rule 7).
    */
   droppedEstimates: number;
+  /**
+   * True when the last host usage row describes a request the host has since
+   * rewritten (a compaction end, ISSUE-928). The single-tier depth reading
+   * ignores that row until a fresh one reconciles; the tiered ladder already
+   * ignores it through `liveRevision`.
+   */
+  meterRowStale: boolean;
   /** Assistant message ids already fed to the meter: one message is one request. */
   readonly usageSeen: Set<string>;
   /**
    * The ask state (bench-only). `askedUnitIds` is the permanent claim: a unit
-   * answered `forgetall`, a unit whose one refusal retry was refused again, and
-   * a unit with an ask in flight. A unit answered keep is removed from it, so a
-   * later revision tables the unit again; `askedRevisions` is the re-entry guard
-   * that stops a second ask on the same revision however the claim moved.
+   * answered `forgetall` and a unit with an ask in flight. A unit answered keep
+   * is removed from it, and so is a unit whose one correction turn refused it,
+   * so a later pass tables the unit again; `askedRevisions` is the re-entry
+   * guard that stops a second ask on the same revision however the claim moved.
    */
   readonly askedUnitIds: Set<UnitId>;
   readonly askedRevisions: Set<string>;
   /** Units that have already spent their one retry after a failed ask. */
   readonly retriedUnitIds: Set<UnitId>;
   /**
-   * Units whose row this session refused and whose one re-ask has not been
-   * tabled yet. The unit is released from `askedUnitIds` when it enters this
-   * set, so the next revision tables it once; a second refusal moves it back to
-   * the permanent claim, and a keep answer clears it.
+   * Units whose row this session's one correction turn refused. The unit is
+   * released from `askedUnitIds` when it enters this set, so the next pass
+   * tables the row again because it still holds no decision; an answer clears
+   * it. The mark records the refused pass's last reading, never a claim.
    */
   readonly refusedRetriedUnitIds: Set<UnitId>;
   /**
@@ -659,11 +1130,34 @@ export interface OpencodeSessionEntry {
    */
   readonly durableAskVerdicts: Map<UnitId, DurableAskVerdict>;
   /**
+   * The units a T1 pass kept whole (ADR-0101; ISSUE-990), keyed by unit id.
+   * The T2 fold carries their live content, a later applied removal deletes the
+   * row it names, and a native compaction end or a committed revert clears the
+   * map with the tier reset. Read at open from the ask record; empty on a fork
+   * and on a file written before the field existed.
+   */
+  readonly keptUnits: Map<UnitId, DurableKeptUnit>;
+  /**
    * Publish the current ask identity to the mount's durable state. A no-op for
    * a `':memory:'` session. Called before a paid ask leaves, after a verdict is
    * stored, and after an apply or drop settles one (ISSUE-409).
    */
   readonly persistAskState: () => void;
+  /**
+   * ADR-0095 (design §4, §6): write this session's tier state immediately
+   * after a successful splice. A no-op for a `':memory:'` session and for a
+   * mount with the ladder off; a failed write is journalled (`mount-state-error`,
+   * fact `tiers`) and the in-memory splice stands.
+   */
+  readonly persistTierState: () => void;
+  /**
+   * ISSUE-1170: add one landed action's raw bytes to the carrier. The in-memory
+   * running block stays in sync even when the write fails, so the next
+   * successful carrier write carries the bytes then; a failed write is
+   * journalled (`mount-state-error`, fact `cremated`) as drift, never claimed.
+   * A no-op for a `':memory:'` session.
+   */
+  readonly addCrematedBytes: (delta: CrematedByteDelta) => void;
   /**
    * Drop one receipt from this session's durable state once the ledger's own
    * `applied` row is durable (ISSUE-495; the dsh adapter's ISSUE-436
@@ -694,6 +1188,13 @@ export interface OpencodeSessionEntry {
    * one turn never asks twice even when the step pass changed the revision.
    */
   stepAskFired: boolean;
+  /**
+   * ISSUE-1173: a queue armed by this step's tier observation, or by a step
+   * ask that fired, is eligible at the host-compaction hook. A queue that was
+   * already durable before this step (at rest, or restored by a restart) is
+   * not. In-memory only: the durable trigger keeps `t2Queued`, not why.
+   */
+  queueArmedThisStep: boolean;
   /**
    * True while one ask's `generate` call is in flight. A host whose generate
    * request re-enters this hook, or an idle that races a step ask, must not
@@ -794,6 +1295,13 @@ export interface OpencodeSessionEntry {
    */
   deferredFailures: number;
   /**
+   * The deferred apply belongs to a manual `/cremate` pass (ISSUE-1000's
+   * OpenCode half). In tiered mode the pass that completes that apply reports
+ * as a T1 pass (`noteT1Completed`), so its post-pass reading tests the T2
+   * line; an idle fire leaves this false and keeps the plain baseline.
+   */
+  deferredT1Pass: boolean;
+  /**
    * The last turn ordinal `session.idle` said was complete, recorded from the
    * idle's own observed snapshot. The next transform passes it to the port, so
    * a same-turn rebuild can plan a closed episode; the snapshot takes
@@ -831,6 +1339,14 @@ export interface OpencodeSessionEntry {
    * any apply can record their receipts against the rewritten array.
    */
   compactionGeneration: number;
+  /**
+   * ISSUE-807: `compactionGeneration` counted only when the event is the
+   * host's own compaction. The product's own record (ADR-0088, ADR-0089
+   * decision 6) also fires `started` and `ended`, and its landing does not
+   * rewrite the array a stored verdict names, so it does not count here. The
+   * stale rule compares this one; everything else keeps the old counter.
+   */
+  hostCompactionGeneration: number;
   /** The generation the last claim was made under; compared after the reply. */
   askGeneration: number;
   /**
@@ -844,6 +1360,11 @@ export interface OpencodeSessionEntry {
   /** True when a compaction landed inside those windows and owes its re-arm. */
   compactionRearmDeferred: boolean;
   /**
+   * ADR-0103: the undetectable-hijack fallback was journaled for this session,
+   * so a later compaction with no window or no reading does not repeat the line.
+   */
+  tierHijackFallbackJournaled: boolean;
+  /**
    * ADR-0074: resolves when the request-only apply currently driving the shared
    * engine and port settles; `null` when none runs. The normal transform waits
    * for it before its own observe, so a request-only stage and a rebuilt
@@ -851,6 +1372,79 @@ export interface OpencodeSessionEntry {
    * second request while it is set.
    */
   requestOnlyGate: Promise<void> | null;
+  /**
+   * ISSUE-1021: true while this session's own `compaction` hook call is in
+   * progress. The host publishes `session.compaction.started` BEFORE it calls
+   * the hook, and the event subscriber can run on the hook fiber's first
+   * await; that one event is this call's own compaction, not a later one, so
+   * the stale rule must not see its bump.
+   */
+  compactionHookInFlight: boolean;
+  /**
+   * ISSUE-1021: true once the own `started` event of the current hook call was
+   * consumed. Only one start can be the call's own; a second `started` while
+   * the same call runs is a later compaction and still moves the generation.
+   */
+  compactionHookOwnStartSeen: boolean;
+  /**
+   * ADR-0088 (ISSUE-719): the units banked and still awaiting a record, oldest
+   * first. The record ask carries every unit of the session into one record
+   * (design §2 item 3); the pre-ask address check closes what no longer stands
+   * at its address. A unit with a stored verdict is reconstructed from it on a
+   * restart (ISSUE-1071); a unit the case-3 catch returned, whose verdict the
+   * landing deleted, is restored from the durable ask record instead
+   * (ISSUE-1101).
+   */
+  windowPending: PendingWindowUnit[];
+  /**
+   * ADR-0089 (ISSUE-722): the record ask's state — whether the host holds our
+   * admitted record, the id it was asked under, the asked flag the next
+   * `compaction` hook firing claims, and the model the last ask went out
+   * under. One record at a time; in memory only for now.
+   */
+  readonly windowAsk: WindowRecordAskState;
+  /**
+   * ADR-0089 decision 6 (ISSUE-725): the units whose record landed — the
+   * host's `ended` read back their row `completed` with the native window.
+   * They left the pending list, their stored verdicts settled with the landing
+   * (a landed unit is never banked again, ISSUE-753), and the fallback lane
+   * reads them by address (design §6 case 3). ISSUE-1080: the list also rides
+   * the durable ask record, so a restart restores it beside the claim that
+   * suppresses the unit's re-tabling; the cases below keep the two in step.
+   */
+  windowLanded: PendingWindowUnit[];
+  /**
+   * ISSUE-735: the open parent's ledger a fork reads a recall miss from. Set
+   * once at open, only when the host's `session.get` named a `parentID` and
+   * that parent is open on this mount; the fork only ever calls `recall` on
+   * it — never a write, never a copy — and a session with no open parent keeps
+   * `null`, reading its one ledger only.
+   */
+  readonly forkParentLedger: Ledger | null;
+  /**
+   * ISSUE-755: the receipt line byte length each applied unit left in the
+   * record's window, captured at the build that placed the receipts. The
+   * landed line reports it per unit; a unit banked after that build states no
+   * number. Replaced wholesale at every build; in memory only, like
+   * `windowPending`.
+   */
+  windowReceiptBytes: Map<UnitId, number>;
+  /**
+   * ADR-0089 decision 7 / design §6 case 4 (ISSUE-727): set while the
+   * session's record lane is under a `window-failed` — the pending units apply
+   * on the requests from the failure on, and a new record is asked for only
+   * when a new pending unit arrives or the session's model changes (design §2
+   * item 9). A landing ends the lane: the units left pending for `windowLanded`
+   * and case 3 reads them there.
+   */
+  windowFailed: boolean;
+  /**
+   * ISSUE-848 (ADR-0088): the host's `session.step.failed` event sets this
+   * when a refusal's error text names `reasoning_content` — the record route
+   * is closed. Readers name a reasoning unit `reasoning-route-required`, bank
+   * no new reasoning unit, and records carry arguments only.
+   */
+  reasoningRouteRefused: boolean;
 }
 
 /** One pass apply's inputs: the session, the post-at-rest array and its window. */
@@ -904,6 +1498,15 @@ export interface OpencodeAskApplyInput {
    * holds the index itself (a test, a rig) may pass it here instead.
    */
   readonly appliedPlans?: OpencodeAppliedPlanIndex;
+  /**
+   * ADR-0100: the forced tier-1 pass at the compaction hook may be handed a
+   * prefix of the transcript. A stored verdict whose unit this array cannot
+   * address (absent, or not yet shipped by a request) is then skipped and kept
+   * — absence from a prefix is not proof the unit is gone — exactly as the
+   * request-only apply treats it. The request-time apply leaves this off: there
+   * the array is the whole request, so absence settles the unit.
+   */
+  readonly keepAbsentVerdicts?: boolean;
   readonly journal: (kind: OpencodeJournalKind, fields: Record<string, unknown>) => void;
   /**
    * ADR-0073: told once, after the `ask-apply` rows, when this apply landed a
@@ -916,6 +1519,18 @@ export interface OpencodeAskApplyInput {
   readonly onApplied?: (applied: {
     readonly removals: number; readonly bytes: number;
   }) => void;
+  /**
+   * ADR-0088 (ISSUE-719): the judged scope verdicts this pass withheld, read
+   * off the merged document right after the verdicts land. The mount banks
+   * each whole-unit `forgetall` on the two kinds as a pending unit in the
+   * ledger (the storage step of the stored-removal route); the record ask is a
+   * later ticket's work. A throw is journaled and never fails the apply.
+   */
+  readonly onWithheld?: (outcome: {
+    readonly withheld: readonly PruneWithheldVerdict[];
+    readonly answers: ReadonlyMap<UnitId, WireAnswer>;
+    readonly units: readonly { readonly id: UnitId; readonly nodeId: NodeId }[];
+  }) => void | Promise<void>;
 }
 
 /**
@@ -1013,6 +1628,12 @@ export async function applyOpencodeAskVerdicts(
     ...(entry.dedupeClasses === undefined ? {} : { classes: entry.dedupeClasses }),
   });
   if (plan === null) {
+    /**
+     * ISSUE-1007: a prefix array with no unit is not proof the stored verdicts
+     * name a gone array. The forced tier-1 pass sets this flag so a verdict the
+     * prefix cannot address stays stored for the next rebuilt request.
+     */
+    if (input.keepAbsentVerdicts === true) return false;
     // Every unit left the array: no stored verdict can name one any more. The
     // claim and retry records go with each verdict, or a restored unit would
     // stay permanently claimed with nothing left to apply (ISSUE-300 item 8).
@@ -1088,6 +1709,13 @@ export async function applyOpencodeAskVerdicts(
      */
     if (unit === undefined || row === undefined
       || (!bankedUnitIds.has(unitId) && !isSeenUnit(unit, entry.seenNodeIds))) {
+      /**
+       * ADR-0100: a prefix array cannot address every unit, and absence from a
+       * prefix is not proof the unit is gone. The forced tier-1 pass keeps such
+       * a verdict and its claim for the next rebuilt request instead of
+       * settling it here.
+       */
+      if (input.keepAbsentVerdicts === true) continue;
       entry.askVerdicts.delete(unitId);
       /**
        * The array no longer carries the unit, so the current verdict cannot be
@@ -1112,40 +1740,25 @@ export async function applyOpencodeAskVerdicts(
       continue;
     }
     /**
-     * The verdict's own descriptor. A stored summary the wire parser would
-     * refuse is terminal here (ISSUE-269): the reader never stores one, so this
-     * is a legacy in-memory row, and keeping it would refuse the same row on
-     * every rebuilt request. It is dropped before the merge, and named. A
-     * `keeplines` carriage names its summary in `keeplinesSummary`; the wire
-     * parser caps it at the same receipt limit.
+     * A descriptor has no length rule (owner ruling 2026-12-08, ADR-0124), so no
+     * stored summary is refused or dropped here for its length. It still rides
+     * `keeplinesSummary` on a `keeplines` answer and `verdict.summary` on a
+     * `forgetall`; the tombstone carries it whole.
      */
     const summary = answer.verdict.action === 'keeplines'
       ? answer.keeplinesSummary ?? ''
       : answer.verdict.action === 'forgetall' ? answer.verdict.summary ?? '' : '';
-    if (descriptorIssue(summary) !== null) {
-      entry.askVerdicts.delete(unitId);
-      journal('ask-error', {
-        sessionId: entry.sessionId, revision: snapshot.revision, origin: 'step',
-        stage: 'descriptor', unitId, nodeId: unit.nodeId, code: 'summary-too-long',
-        message: 'a stored ask summary runs past the receipt descriptor limit; the row '
-          + 'is dropped and the unit keeps',
-      });
-      continue;
-    }
     const banked = opencodeBankedRemovalOf(unit.nodeId, appliedPlans,
       messages, entry.sessionId, nodeIds);
     if (!banked) {
       const retention = opencodeRetentionOf(unit.nodeId, live);
       if (retention !== null) {
         entry.askVerdicts.delete(unitId);
-        const detail = retention.code === 'recall-answer-retained'
-          ? "the unit is the necromancy tool's own answer; the product never removes its "
-            + 'restore payload'
-          : retention.code === 'error-result-retained'
-            ? 'the unit is an error or a cancelled-tool result; the product never removes '
-              + 'a failure statement'
-            : "the unit's exact result text is contained in the live result "
-              + `${String(retention.containedInNodeId)}`;
+        const detail = retention.code === 'error-result-retained'
+          ? 'the unit is an error or a cancelled-tool result; the product never removes '
+            + 'a failure statement'
+          : "the unit's exact result text is contained in the live result "
+            + `${String(retention.containedInNodeId)}`;
         journal('ask-retained', {
           sessionId: entry.sessionId, revision: snapshot.revision,
           unitId, nodeId: unit.nodeId, code: retention.code,
@@ -1212,6 +1825,40 @@ export async function applyOpencodeAskVerdicts(
     });
   }
   releaseCancelledUnits(entry, document.cancellations ?? []);
+  // ADR-0088 (ISSUE-719): the judged scope verdicts start the stored-removal
+  // route here, before the no-removals return — a pass whose only decisions
+  // are withheld scope answers still banks its pending units.
+  if (input.onWithheld !== undefined && (document.withheld?.length ?? 0) > 0) {
+    try {
+      await input.onWithheld({
+        withheld: document.withheld ?? [],
+        /**
+         * ISSUE-1071: the answers the merged document was built from, the
+         * stored verdicts included. A deferred or restart apply has no answers
+         * of its own, and the withheld rows it re-emits come from `wanted`;
+         * banking each row under its own answer's label keeps the replayed
+         * intent identical to the one the earlier process prepared.
+         */
+        answers: wanted,
+        units: plan.units,
+      });
+    } catch (error) {
+      journal('ask-error', { sessionId: entry.sessionId, origin: 'step',
+        stage: 'window-pending', message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  /**
+   * ISSUE-1004: a `forgetall` on a call-arguments unit is banked as withheld,
+   * never as a `document.removals` row, so the loop below never deletes its
+   * keep. Delete it here, at the verdict that prunes the unit, and publish the
+   * deletion with the rest of the ask state.
+   */
+  let withheldKeepDeleted = false;
+  for (const verdict of document.withheld ?? []) {
+    if (verdict.kind !== 'tool-call-arguments' || verdict.action !== 'forgetall') continue;
+    withheldKeepDeleted = entry.keptUnits.delete(verdict.unitId) || withheldKeepDeleted;
+  }
+  if (withheldKeepDeleted) entry.persistAskState();
   if (document.removals.length === 0) {
     // ISSUE-409: the drops this pass made (retention, unseen, legacy rows) are
     // durable, so a restart does not retry a verdict the guard already settled.
@@ -1247,10 +1894,10 @@ export async function applyOpencodeAskVerdicts(
   /**
    * A guard refusal the same content causes on every rebuilt request is terminal
    * (ISSUE-269): drop the offending verdict so the next transform does not retry
-   * a removal the guard can never accept. The path this build produces is
-   * `descriptor-too-long`; the reader tolerates up to 30 words while the wire
-   * and the guard cap the receipt descriptor at 25, so a 26-30-word summary is
-   * stored, refused here by the guard, and this drop settles it.
+   * a removal the guard can never accept. The guard no longer refuses a
+   * descriptor for its length (owner ruling 2026-12-08, ADR-0124), so the path
+   * this drop was written for does not occur; the filter stays for any other
+   * guard refusal a retired plan could still carry.
    */
   if (result.validation !== null && !result.validation.ok) {
     const refusedNodes = new Set<NodeId>();
@@ -1277,6 +1924,10 @@ export async function applyOpencodeAskVerdicts(
      * rewrite exactly as this process does on every rebuilt request.
      */
     for (const removal of document.removals) {
+      // ADR-0101 decision 4 / ISSUE-990: a unit this apply actually dropped
+      // stops being kept, whatever shape its verdict had. A partial `keeplines`
+      // rewrites the result too, so the keep's live content is gone as well.
+      entry.keptUnits.delete(removal.unitId);
       if (entry.askVerdicts.get(removal.unitId)?.verdict.action === 'keeplines') continue;
       entry.durableAskVerdicts.delete(removal.unitId);
     }
@@ -1385,8 +2036,12 @@ export interface OpencodeSettledApplyInput {
   readonly messages: readonly OpencodeMessage[];
   /** The snapshot of `messages` the caller observed; the port holds the same array. */
   readonly snapshot: SessionSnapshot;
-  /** The window the engine's prune application is priced against; a positive integer. */
-  readonly window: number;
+  /**
+   * The window the engine's prune application is priced against; a positive
+   * integer, or `null` when the host reported none (ADR-0130). The removals are
+   * already decided, so an unknown window prices nothing and the pass applies.
+   */
+  readonly window: number | null;
   /** The pass round the plan is stamped with; never advances `entry.passRound`. */
   readonly round?: number;
   /** An explicit node exclusion; absent means every unit on the array is eligible. */
@@ -1406,14 +2061,72 @@ export interface OpencodeSettledApplyOutcome {
   readonly cancelled: number;
   /**
    * True when a host compaction made the stored verdicts stale (ISSUE-423):
-   * they were not applied here, and the normal request drops them by name.
+   * they were not applied here, and the normal request drops them by name. An
+   * applied partial removal is never stale (ISSUE-814): it is applied here.
    */
   readonly staleVerdicts: boolean;
+  /**
+   * ISSUE-808: the ledger row's intent id this apply went through, so the
+   * `request-only` line names it the way `ask-apply` lines do; null when the
+   * apply never reached the engine.
+   */
+  readonly intentId: string | null;
   readonly eventId: string | null;
   readonly revision: string;
   readonly status?: string;
   readonly committed?: boolean;
   readonly reason?: OpencodeRequestOnlyReason;
+  /**
+   * The removals the merged document carried, by lane (ISSUE-638): L1 proofs,
+   * dedupe proofs, and judged (`l2`) ask rows. Present once a document was
+   * built; a proof-only `generate` document reports `l1`/`dedupe` counts and
+   * `ask: 0`.
+   */
+  readonly origins?: {
+    readonly l1: number; readonly dedupe: number; readonly ask: number;
+  };
+  /**
+   * The port's own refusal for this apply, when it answered one. The journal
+   * row carries its code and detail (ISSUE-638), so a request-only refusal
+   * names `node-missing` and the node instead of a bare `host-error`.
+   */
+  readonly refusal?: OpencodeApplyRefusal;
+}
+
+/**
+ * The stored verdicts the stale rule leaves alone (ISSUE-814; ISSUE-509): the
+ * units the ledger records as removed in PART. A removal that kept lines is
+ * re-applied only by its retained verdict — a banked row comes back as a
+ * whole-unit `forgetall` and would take the lines the removal kept
+ * (ISSUE-521 item 3) — so a host compaction must not stand that verdict down,
+ * or the whole body is back on the next request. It stays, and the line-level
+ * removal keeps applying. That is right after a real compaction too: the
+ * message may be gone, and then the re-apply finds no unit and does nothing,
+ * or still there, and then the removal must keep applying — a removal the
+ * ledger records is absent from the next request. Whole-unit verdicts are not
+ * spared: the ledger re-applies a whole unit itself, so none is lost. Read off
+ * the applied-plan index the mount already keeps; nothing is added to it.
+ * ISSUE-837 (a): the partial node set is the caller's, because the request-only
+ * lane walks the same index and already holds it as `partialBanked`; passing it
+ * in keeps that index walk from running twice.
+ */
+function appliedPartialVerdictUnitIds(
+  entry: OpencodeSessionEntry, partialNodes: ReadonlySet<string>,
+): ReadonlySet<UnitId> {
+  const unitIds = new Set<UnitId>();
+  for (const [unitId, verdict] of entry.durableAskVerdicts) {
+    if (partialNodes.has(verdict.nodeId)) unitIds.add(unitId);
+  }
+  return unitIds;
+}
+
+/** ISSUE-837 (a): the node ids the applied-plan index records as removed in part. */
+function appliedPartialNodeIds(entry: OpencodeSessionEntry): ReadonlySet<string> {
+  const partialNodes = new Set<string>();
+  for (const plan of entry.appliedPlans.values()) {
+    for (const nodeId of plan.partial ?? []) partialNodes.add(nodeId);
+  }
+  return partialNodes;
 }
 
 /**
@@ -1462,15 +2175,22 @@ export async function applyOpencodeSettledRemovals(
    * verdicts name an array the host rewrote. They are not applied here — the
    * normal path drops them — and the request-only path must not turn one into a
    * banked removal the rewrite was meant to retire. The ledger's banked rows are
-   * already durable and still apply.
+   * already durable and still apply. An applied partial removal is the
+   * exception (ISSUE-814): its verdict is applied here too, whatever
+   * `staleVerdicts` says, because nothing else re-emits the lines it kept.
    */
   const staleVerdicts = entry.askVerdicts.size > 0 && entry.verdictGeneration !== null
-    && entry.verdictGeneration !== entry.compactionGeneration;
+    && entry.verdictGeneration !== entry.hostCompactionGeneration;
   const empty = (fields: Partial<OpencodeSettledApplyOutcome>): OpencodeSettledApplyOutcome => ({
-    applied: false, removals: 0, skipped: 0, cancelled: 0, eventId: null,
+    applied: false, removals: 0, skipped: 0, cancelled: 0, eventId: null, intentId: null,
     revision: snapshot.revision, staleVerdicts, ...fields,
   });
-  if (!Number.isSafeInteger(window) || window <= 0) return empty({ reason: 'no-window' });
+  // ADR-0130: an unknown window is no refusal here — "you dont need a window to
+  // run a pass". A named window must still be a real bound; `null` is the
+  // unknown-window pass and the engine event carries it through to the guard.
+  if (window !== null && (!Number.isSafeInteger(window) || window <= 0)) {
+    return empty({ reason: 'no-window' });
+  }
   const excluded = input.excludeNodeIds;
   const round = input.round ?? Math.max(1, entry.passRound);
   let plan: PrunePassPlan | null;
@@ -1505,8 +2225,23 @@ export async function applyOpencodeSettledRemovals(
    * applied row names the node id, which is the key `partial` holds.
    */
   const partialBanked = new Set<string>();
-  for (const plan of entry.appliedPlans.values()) {
-    for (const nodeId of plan.partial ?? []) partialBanked.add(nodeId);
+  /**
+   * The last applied row that named each unit, as "removed only in part". An
+   * earlier keeplines row is superseded by a later whole-unit row: the unit is
+   * already gone, so a stale partial record must not block a proof for it. The
+   * applied-plan map iterates in ledger order (seeded rows) and commit order
+   * (live rows), so the last write wins.
+   */
+  const partialLast = new Map<string, boolean>();
+  for (const applied of entry.appliedPlans.values()) {
+    const partial = new Set(applied.partial ?? []);
+    for (const nodeId of applied.partial ?? []) partialBanked.add(nodeId);
+    for (const nodeId of applied.forgotten ?? []) {
+      partialLast.set(nodeId, partial.has(nodeId));
+    }
+  }
+  for (const nodeId of partialBanked) {
+    if (!partialLast.has(nodeId)) partialLast.set(nodeId, true);
   }
   const bankedUnitIds = new Set<UnitId>();
   for (const row of plan.askRows) {
@@ -1523,13 +2258,17 @@ export async function applyOpencodeSettledRemovals(
     }
   }
   /**
-   * A read-only copy of the stored verdicts (skipped when a host compaction made
-   * them stale). The banked rows join it as a whole-unit `forgetall` with a
-   * blank summary; nothing here is ever deleted from `entry.askVerdicts`,
-   * whatever this array does or does not carry.
+   * A read-only copy of the stored verdicts. When a host compaction made them
+   * stale, only an applied partial removal stays in it (ISSUE-814, ISSUE-509):
+   * its verdict alone re-emits the lines it kept, and a request-only request is
+   * a request the removal must be absent from. The banked rows join it as a
+   * whole-unit `forgetall` with a blank summary; nothing here is ever deleted
+   * from `entry.askVerdicts`, whatever this array does or does not carry.
    */
-  const wanted = new Map<UnitId, WireAnswer>(
-    staleVerdicts ? [] : [...entry.askVerdicts]);
+  const spared = staleVerdicts ? appliedPartialVerdictUnitIds(entry, partialBanked) : null;
+  const wanted = new Map<UnitId, WireAnswer>(spared === null
+    ? [...entry.askVerdicts]
+    : [...entry.askVerdicts].filter(([unitId]) => spared.has(unitId)));
   for (const unitId of bankedUnitIds) {
     if (wanted.has(unitId)) continue;
     wanted.set(unitId, { verdict: { unitId, action: 'forgetall', summary: '',
@@ -1557,7 +2296,6 @@ export async function applyOpencodeSettledRemovals(
     const summary = answer.verdict.action === 'keeplines'
       ? answer.keeplinesSummary ?? ''
       : answer.verdict.summary ?? '';
-    if (descriptorIssue(summary) !== null) { skipped += 1; continue; }
     if (!bankedUnitIds.has(unitId) && opencodeRetentionOf(unit.nodeId, live) !== null) {
       skipped += 1;
       continue;
@@ -1572,20 +2310,60 @@ export async function applyOpencodeSettledRemovals(
     rows.push([String(row.index), { forgetall: summary }]);
     indices.push(row.index);
   }
-  if (rows.length === 0) return empty({ skipped, reason: 'nothing-applied' });
   /**
-   * Only judged removals ride a request-only document. L1 and the dedupe are
-   * proofs recomputed over the array they ran on; a compaction prefix can prove
-   * one the full request would not, and a request-only apply that landed such a
-   * proof would bank it in `appliedPlans` — the full request would then
-   * re-apply a removal it never decided. The plan's units, rows, stamps and
-   * content identities stay: the merge and its survivor gate read them.
+   * What rides this document (ADR-0074 decision 4). A `generate` request is
+   * built from the host's whole stored conversation plus the ask prompt, so the
+   * L1 and dedupe proofs it recomputes are the ones the main lane decided on
+   * the same content: a committed L1 removal must stay in effect on the rebuilt
+   * ask body, or the removed unit's bytes are re-sent and the prefix cache
+   * misses (ISSUE-638).
+   *
+   * A compaction request is a different array: a prefix can prove a removal the
+   * full request would not, and a proof landed here would be banked in
+   * `appliedPlans`, so the full request would re-apply a removal it never
+   * decided. The strip therefore stays for compaction.
+   *
+   * A proof is whole-unit by definition, so it must not take a unit whose last
+   * banked state is a keeplines partial: the proof would remove the lines that
+   * removal kept. The ask-row path names such a unit `forget-banked-partial`;
+   * the proof lanes are filtered by the same node-id state and named
+   * `l1-banked-partial`. Without that filter the generate keep would re-open
+   * the hole the ask-row refusal closes.
    */
-  const settlePlan: PrunePassPlan = plan.l1.removals.length === 0
-    && plan.dedupe.removals.length === 0
-    ? plan
-    : { ...plan, l1: { ...plan.l1, removals: [] },
-      dedupe: { ...plan.dedupe, removals: [] } };
+  const proofSkip = (
+    removal: { readonly unitId: UnitId }, lane: 'l1' | 'dedupe',
+  ): boolean => {
+    const nodeId = unitBy.get(removal.unitId)?.nodeId;
+    if (nodeId === undefined || partialLast.get(nodeId) !== true) return false;
+    journal('l1-banked-partial', { sessionId: entry.sessionId, unitId: removal.unitId,
+      nodeId, requestKind: input.kind, lane,
+      reason: 'this unit was removed only in part by a prior pass; a whole-unit proof '
+        + 'would remove the lines that removal kept, so the unit stays whole' });
+    return true;
+  };
+  let settlePlan: PrunePassPlan;
+  if (input.kind === 'generate') {
+    const l1 = plan.l1.removals.filter(removal => !proofSkip(removal, 'l1'));
+    const dedupe = plan.dedupe.removals.filter(removal => !proofSkip(removal, 'dedupe'));
+    settlePlan = l1.length === plan.l1.removals.length
+      && dedupe.length === plan.dedupe.removals.length
+      ? plan
+      : { ...plan, l1: { ...plan.l1, removals: l1 },
+        dedupe: { ...plan.dedupe, removals: dedupe } };
+  } else {
+    settlePlan = plan.l1.removals.length === 0 && plan.dedupe.removals.length === 0
+      ? plan
+      : { ...plan, l1: { ...plan.l1, removals: [] },
+        dedupe: { ...plan.dedupe, removals: [] } };
+  }
+  const proofOnly = settlePlan.l1.removals.length === 0
+    && settlePlan.dedupe.removals.length === 0;
+  // An ask-row document with no judged row and no proof has nothing to apply.
+  // A proof-only `generate` document does: the engine carries the L1/dedupe
+  // removals alone, and `nothing-applied` would re-send their bytes.
+  if (rows.length === 0 && proofOnly) {
+    return empty({ skipped, reason: 'nothing-applied' });
+  }
   let document: PrunePassApplication;
   try {
     document = applyPruneAnswers(settlePlan,
@@ -1599,8 +2377,18 @@ export async function applyOpencodeSettledRemovals(
   const eventId = opencodeRequestOnlyEventId(
     entry.sessionId, input.kind, snapshot.revision, rewrites);
   const cancelled = document.cancellations?.length ?? 0;
+  /**
+   * What the merged document carried, by lane. One field on the row
+   * (ISSUE-638), so a reader sees an L1 proof ride a generate request without
+   * reconstructing it from `removals`.
+   */
+  const origins = {
+    l1: document.removals.filter(removal => removal.origin === 'l1').length,
+    dedupe: document.removals.filter(removal => removal.origin === 'dedupe').length,
+    ask: document.removals.filter(removal => removal.origin === 'l2').length,
+  };
   if (document.removals.length === 0) {
-    return empty({ skipped, cancelled, eventId, reason: 'cancelled' });
+    return empty({ skipped, cancelled, eventId, origins, reason: 'cancelled' });
   }
   let result: Awaited<ReturnType<OpencodeSessionEntry['engine']['process']>>;
   try {
@@ -1611,16 +2399,23 @@ export async function applyOpencodeSettledRemovals(
     journal('request-only-error', { sessionId: entry.sessionId, requestKind: input.kind,
       stage: 'engine', eventId,
       message: error instanceof Error ? error.message : String(error) });
-    return empty({ skipped, cancelled, eventId, reason: 'engine-error' });
+    return empty({ skipped, cancelled, eventId, origins, reason: 'engine-error' });
   }
   const committed = result.committed === true || entry.port.commit();
   const applied = committed && result.status === 'applied' && result.receipt !== null;
   // ISSUE-495: an applied row is durable, so the crash-window receipt has no
   // reader left. The same collection the normal apply makes.
   if (result.status === 'applied') entry.collectSettledReceipt(result.intentId);
+  // ISSUE-638: a refusal is this port's own name for the plan it rejected
+  // (`node-missing` names the node). The request-only row and the engine's
+  // `abandoned` event carry it; a port factory that does not expose one leaves
+  // both reason-only, as before.
+  const refusal = entry.port.refusal?.() ?? null;
   return {
     applied, removals: document.removals.length, skipped, cancelled, eventId,
+    intentId: result.intentId, origins,
     revision: snapshot.revision, staleVerdicts, status: result.status, committed,
+    ...(refusal === null ? {} : { refusal }),
   };
 }
 
@@ -1673,12 +2468,24 @@ export interface OpencodeMountOptions {
   readonly contextWindowTokens?: number | null;
   readonly pruneThresholdTokens?: number | null;
   /**
+   * The tiered ladder (ADR-0095; `crematorTieredCompaction`). `true` is the
+   * shipped ladder (`DEFAULT_TIERED_COMPACTION`); an object merges field by
+   * field; absent, `false`, `null` and `{enabled: false}` are OFF, so every
+   * existing mount stays byte for byte. Turning it on auto-resolves
+   * `askGrammar`, `askScope` and the prune bar once (an explicit value wins)
+   * and disables the `session.compact` record lane.
+   */
+  readonly tieredCompaction?: OpencodeTieredCompactionInput;
+  /**
    * The context window the host declares for a model (ISSUE-432), read from
    * 2.4.0's `context.model` catalog by `createOpencodePlugin`. It is used only
    * to name the window a mid-session switch would need; the configured window
-   * above is never overridden.
+   * above is never overridden. A `list`-only catalog (real 2.4.0) answers
+   * asynchronously, so the seam may return a promise; callers await it.
    */
-  readonly resolveModelWindow?: (ref: OpencodeModelRef) => number | null;
+  readonly resolveModelWindow?: (
+    ref: OpencodeModelRef,
+  ) => number | null | Promise<number | null>;
   /**
    * The superseded-read dedupe classes (ADR-0037), passed straight to the pass
    * planner. Absent means every class is off (dsh's shipped default); the lane
@@ -1694,6 +2501,12 @@ export interface OpencodeMountOptions {
    */
   readonly askGrammar?: OpencodeAskGrammar;
   /**
+   * Which snapshot kinds the ask tables (`OpencodeAskScope`, ISSUE-718). Absent
+   * means `"results"`: tool results only, byte for byte the pre-scope pass. A
+   * host config spells it `crematorAskScope`.
+   */
+  readonly askScope?: OpencodeAskScope;
+  /**
    * The host seam the ask calls: 2.4.0's `session.generate`. Required when
    * `askGrammar` is set; `createOpencodePlugin` supplies the host's own method
    * after checking it exists.
@@ -1702,8 +2515,35 @@ export interface OpencodeMountOptions {
     input: OpencodeGenerateInput,
   ) => Promise<OpencodeGenerateOutput>;
   /**
+   * The host seam the record ask calls: 2.4.0's `session.compact` (ADR-0089
+   * decision 1). `createOpencodePlugin` supplies the host's own method when it
+   * exists; absent, no record is asked and the pending units stay for the
+   * request-only fallback (design §6 case 1 names that lane).
+   */
+  readonly sessionCompact?: (
+    input: OpencodeCompactInput,
+  ) => Promise<OpencodeCompactOutput>;
+  /**
+   * The host seam the record claim reads the running row through: 2.4.0's
+   * `session.context` (ADR-0089 decision 3). `createOpencodePlugin` supplies
+   * the host's own method when it exists; absent, the asked flag is the only
+   * claim and a firing without it claims nothing.
+   */
+  readonly sessionContext?: (
+    input: { readonly sessionID: string },
+  ) => Promise<unknown>;
+  /**
+   * The host seam the fork lane reads the parent id through: 2.4.0's
+   * `session.get` (ISSUE-735). `createOpencodePlugin` supplies the host's own
+   * method when it exists; absent, no session is a fork and every recall reads
+   * one ledger.
+   */
+  readonly sessionGet?: (
+    input: { readonly sessionID: string },
+  ) => Promise<unknown>;
+  /**
    * The ask's deadline, in milliseconds. Defaults to the dsh mount's own
-   * `DEFAULT_ASK_TIMEOUT_MS` (120,000). `0` keeps the deadline off for the ask:
+   * `DEFAULT_ASK_TIMEOUT_MS` (300,000). `0` keeps the deadline off for the ask:
    * no timer is built and the lane waits for the host while the mount lives;
    * `close()` stops that wait through the mount's close signal and journals
    * `ask-close`, so teardown never hangs on it (ISSUE-425). A negative,
@@ -1769,7 +2609,14 @@ export interface OpencodeMountPort extends ApplicationPort {
 export type OpencodeCremateReason =
   | 'closing' | 'no-session' | 'no-array' | 'ask-off' | 'ask-in-flight'
   | 'ask-standdown' | 'no-rows' | 'claimed-unit' | 'error'
-  | 'request-unreadable' | 'table' | 'no-fire' | 'claimed-revision';
+  | 'request-unreadable' | 'table' | 'no-fire' | 'claimed-revision'
+  // ISSUE-926: the paid ask ran but no reply was stored — a timeout, an
+  // interrupt, a throw, an unreadable reply, or a compaction mid-flight.
+  | 'ask-failed'
+  // ISSUE-927: another manual pass for this session still holds the lane.
+  | 'busy'
+  // ADR-0122: the manual tier-2 item orders the fold; these name its answers.
+  | 'ordered' | 'tiered-off' | 'no-window';
 
 /** What one manual pass answers (ADR-0073 decision 2). */
 export interface OpencodeCremateResult {
@@ -1798,9 +2645,11 @@ export interface OpencodeMount {
    * ADR-0074: one `compaction` or `generate` request firing. Applies removals
    * this session already settled to the outgoing array, and nothing else: no
    * depth reading, no table, no model call, no meter/latch/idle/ask-state
-   * movement, and never the host's compaction `result`. A request for a session
-   * this mount has not seen, or one that arrives while another lane holds the
-   * shared port, is journalled and skipped whole.
+   * movement. The `compaction` kind claims the record the mount asked for
+   * first and sets `result` for that one record, always (ADR-0089 decisions 3
+   * and 4); every other compaction's `result` is never set. A request for a
+   * session this mount has not seen, or one that arrives while another lane
+   * holds the shared port, is journalled and skipped whole.
    */
   requestOnly(
     kind: OpencodeRequestOnlyKind, input: OpencodeSessionContext,
@@ -1832,6 +2681,21 @@ export interface OpencodeMount {
    * completed pass (ADR-0050 decision 3).
    */
   cremate(sessionId: string): Promise<OpencodeCremateResult>;
+  /** ADR-0122: the popover's `T2 cremate now` item; orders the next fold. */
+  cremateT2(sessionId: string): Promise<OpencodeCremateResult>;
+  /**
+   * ISSUE-1192 / ADR-0110: one session's tier policy, read and written by the
+   * pill. `policySet` validates, stores, applies to the live trigger, and
+   * answers the effective values; a refusal carries its reason.
+   */
+  policyGet(sessionId: string): OpencodePolicyView;
+  policySet(sessionId: string, draft: unknown): OpencodePolicyView;
+  /**
+   * ADR-0115: the all-sessions defaults. `policySetDefaults` writes a draft of
+   * the fields it names, or this session's effective values with
+   * `{ fromSession: true }`, then re-applies every live session on the mount.
+   */
+  policySetDefaults(sessionId: string, draft: unknown): OpencodePolicyView;
   /**
    * ADR-0073: bind the host RPC registration's event channel, the value
    * `rpc.register` returns. `null` unbinds it. A mount a test drives directly
@@ -1994,7 +2858,8 @@ export function readMountRootHolders(root: string): MountRootHolder[] {
  * process, or one this build cannot read, is not a holder: nothing waits on a
  * record, so this is tidiness and it never fails a join. A live mount's record
  * is written by rename onto its final name, never edited in place, so a record
- * at that name is always complete.
+ * at that name is always complete. A live pid keeps its record at any age
+ * (ISSUE-1085: the 60-second age sweep was an invented cap and is deleted).
  */
 function sweepCrashedMountRecords(dir: string): void {
   let names: string[];
@@ -2188,10 +3053,22 @@ function askGrammarOf(value: unknown): OpencodeAskGrammar | null {
 }
 
 /**
+ * The ask scope a host config may name, or null when the option is absent or
+ * empty. Any other value is refused by name, like `askGrammarOf`: a typo must
+ * never silently widen the table the model is asked about (ISSUE-718).
+ */
+function askScopeOf(value: unknown): OpencodeAskScope | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === 'results' || value === 'expanded') return value;
+  throw new TypeError(`cremator: crematorAskScope is ${JSON.stringify(value)}; `
+    + 'the only scopes this build mounts are "results" and "expanded"');
+}
+
+/**
  * The ask deadline a host config may name, or undefined when the option is
  * absent. A present value that is not a JS number is refused by name, like
  * `askGrammarOf` and `dedupeClassesOf`: `"crematorAskTimeoutMs": "60000"` in a
- * JSON config must never silently fall back to the 120 s default (ISSUE-446).
+ * JSON config must never silently fall back to the 300 s default (ISSUE-446).
  * A number is returned as-is; the mount's own range checks decide whether it
  * is usable (ISSUE-425).
  */
@@ -2204,17 +3081,27 @@ function askTimeoutMsOf(value: unknown): number | undefined {
   return value;
 }
 
-/** Read the config tuple's options: storage root, the ask, the exclusion, the journal. */
+/** Read the config tuple's options: storage root, the ask and its scope, the exclusion, the journal. */
 export function mountOptionsFromHost(options: unknown): OpencodeMountOptions {
   if (!isRecord(options)) return {};
   const root = options['crematorStorageRoot'];
   const journalFile = options['crematorJournalFile'];
   const excluded = options['excludeTools'];
   const asked = askGrammarOf(options['crematorAskGrammar']);
+  const askScope = askScopeOf(options['crematorAskScope']);
   const contextWindowTokens = options['crematorContextWindowTokens'];
   const pruneThresholdTokens = options['crematorPruneThresholdTokens'];
   const dedupeClasses = dedupeClassesOf(options['crematorDedupeClasses']);
   const askTimeoutMs = askTimeoutMsOf(options['crematorAskTimeoutMs']);
+  /**
+   * ADR-0095: the ladder's host key is validated here too, so a malformed
+   * object is refused by name at the config boundary like every other option.
+   * The resolved config (or `false` for an explicit OFF) is what the mount
+   * reads; absent leaves the key out and the ladder off.
+   */
+  const tieredRaw = options['crematorTieredCompaction'];
+  const tieredCompaction = tieredRaw === undefined ? undefined
+    : resolveOpencodeTieredCompaction(tieredRaw) ?? false;
   const names = Array.isArray(excluded)
     ? excluded.filter((name): name is string => typeof name === 'string' && name.length > 0)
     : undefined;
@@ -2224,12 +3111,14 @@ export function mountOptionsFromHost(options: unknown): OpencodeMountOptions {
     ...(typeof journalFile === 'string' && journalFile.length > 0 ? { journalFile } : {}),
     ...(names === undefined ? {} : { excludeTools: names }),
     ...(asked === null ? {} : { askGrammar: asked }),
+    ...(askScope === null ? {} : { askScope }),
     ...(contextWindowTokens === undefined || contextWindowTokens === null
       ? {} : { contextWindowTokens: contextWindowTokens as number }),
     ...(pruneThresholdTokens === undefined || pruneThresholdTokens === null
       ? {} : { pruneThresholdTokens: pruneThresholdTokens as number }),
     ...(dedupeClasses === null ? {} : { dedupeClasses }),
     ...(askTimeoutMs === undefined ? {} : { askTimeoutMs }),
+    ...(tieredCompaction === undefined ? {} : { tieredCompaction }),
   };
 }
 
@@ -2294,33 +3183,124 @@ function sameModelRef(left: OpencodeModelRef, right: OpencodeModelRef): boolean 
 }
 
 /**
+ * The model key the record ask's trigger compares (ADR-0089 decision 1: a
+ * record is asked for when the session's model changes): the observed stamp as
+ * one string, or `null` when the hook named none. The host skips a record's
+ * window on another model, so a switch needs a new record.
+ */
+function modelKeyOf(ref: OpencodeModelRef | null): string | null {
+  if (ref === null || (ref.provider === null && ref.model === null)) return null;
+  return `${ref.provider ?? ''}|${ref.model ?? ''}|${ref.variant ?? ''}`;
+}
+
+/**
+ * One record id per ask (ADR-0089 decision 1: "a new id"). The host refuses an
+ * id already used and returns the same id while it is pending, so the id must
+ * be unique for the session's life: a per-process counter plus one random UUID
+ * keeps a restart from colliding with an id an earlier process asked with.
+ */
+let windowRecordSeq = 0;
+function mintRecordId(): string {
+  return `msg_racoons_window_${String(++windowRecordSeq)}_${randomUUID()}`;
+}
+
+/**
+ * The disposed answer a tool gives after cleanup (ISSUE-420): a plain tool
+ * result, so a stale recall never throws outward and never touches state.
+ */
+const disposedToolResult = Object.freeze({
+  content: 'cremator: this mount has been disposed; no ledger is open',
+});
+
+/**
  * Build the mount runtime. Separated from the plugin factory so a test can drive
  * the context hook, the idle event and the tool observer directly, with the real
  * engine and the real ledger, and read the journal as plain objects.
  */
 export function createOpencodeMount(options: OpencodeMountOptions = {}): OpencodeMount {
   /**
+   * ADR-0095 (design §2, §3): the ladder is resolved ONCE, here, before any
+   * seam is selected. Its auto-defaults apply only where the caller named
+   * nothing: an explicit grammar, scope or bar always wins. OFF keeps every
+   * existing mount byte for byte.
+   */
+  const tiered = resolveOpencodeTieredCompaction(options.tieredCompaction);
+  /**
+   * ADR-0106 decision 6: the OpenCode cap is config only. The host's own
+   * `compaction.buffer` is read once per mount in the host's precedence
+   * (`OPENCODE_CONFIG`, the project config at the activation's location, then
+   * the global config); the point and the cap are recomputed against every
+   * window this mount later resolves, so no stale cap survives a model switch.
+   * No CREMATOR adapter option names this, and an absent or unusable buffer
+   * keeps the 66.66% default. `compaction.auto === false` does not turn the cap
+   * off: the host will not compact on its own, and the ladder still needs a
+   * reachable line (the `host-point.ts` comment names the rule).
+   */
+  const hostCompaction = resolveHostCompactionConfig({
+    directory: options.workspaceRoot ?? null,
+    env: process.env,
+  });
+  /**
+   * The cap in tokens for one window: the earlier of the resolved host point
+   * and the 66.66% default, clamped to `(0, W]`. A null window (unresolved
+   * catalog) has no cap; a resolved window always does.
+   */
+  const hostPointForWindow = (windowTokens: number | null): number | null =>
+    windowTokens === null ? null
+      : capTokensFromHostPoint(windowTokens,
+        hostPointTokensOf(windowTokens, hostCompaction.buffer));
+  /**
    * Validate the grammar here too, not only through `mountOptionsFromHost`: a
    * programmatic caller (a test, a rig, a JS host) can pass any string, and an
    * unknown grammar must never mount and then silently table nothing.
    */
-  const checkedGrammar = askGrammarOf(options.askGrammar);
+  const explicitGrammar = askGrammarOf(options.askGrammar);
+  const checkedGrammar = explicitGrammar === null && tiered !== null
+    ? OPENCODE_ASK_GRAMMAR : explicitGrammar;
   const askGrammar = checkedGrammar === null ? undefined : checkedGrammar;
+  // The same refusal for a programmatic caller that bypasses
+  // `mountOptionsFromHost`: an unknown scope must never mount reading "results"
+  // while the caller meant the expanded pass (ISSUE-718). A tiered mount
+  // defaults to the expanded table, because the ladder reads the scope kinds.
+  const askScope = askScopeOf(options.askScope)
+    ?? (tiered === null ? undefined : 'expanded');
   if (askGrammar !== undefined && typeof options.askGenerate !== 'function') {
     // Loud at construction: an ask this mount cannot send is a bug, not a
     // silently recorded absence.
     throw new TypeError('cremator: askGrammar needs the host session.generate seam; '
       + 'no askGenerate was supplied');
   }
+  /**
+   * The record ask's seam (ADR-0089 decision 1). Absent is a named lane, not a
+   * bug: the pending units stay for the request-only fallback (design §6
+   * case 1), so nothing is thrown here. The tiered ladder turns the record lane
+   * off whole (design §3): `applyWindowFallbackOnRequest` then reads
+   * `laneCase = 'no-seam'`, so T1 argument and reasoning units are genuinely
+   * request-only on every request.
+   */
+  const sessionCompact = tiered !== null || typeof options.sessionCompact !== 'function'
+    ? undefined : options.sessionCompact;
+  // The record claim's row-read seam (ADR-0089 decision 3). Absent leaves the
+  // asked flag the only claim; a firing without it claims nothing.
+  const sessionContext = typeof options.sessionContext === 'function'
+    ? options.sessionContext : undefined;
+  // The fork lane's parent-id seam (ISSUE-735). Absent, no session is a fork:
+  // every open is parentless and every recall reads one ledger.
+  const sessionGet = typeof options.sessionGet === 'function'
+    ? options.sessionGet : undefined;
   // The product's depth trigger (ADR-0050). Both numbers are optional; with
   // neither, the bench-only ask keeps its per-revision cadence. A bar without a
   // window still mounts (ADR-0078 / ISSUE-617): core says the bar arms the latch
-  // on its own (`packages/core/src/prune/window-trigger.ts:6-9`, `:141-154`), and
-  // only the 75% skip line reads the window (`:166-168`). The condition is
+  // on its own (`packages/core/src/prune/window-trigger.ts`, `enabled` and
+  // `threshold`), and only the two stop lines (70% of the window, and a post-pass
+  // reading over 55%) read the window (`skipThresholdOf`, `postPassStopThresholdOf`).
+  // The condition is
   // journalled by name below, and automatic passes stay off while no window
   // resolves; nothing guesses one.
   const contextWindowTokens = resolveContextWindowTokens(options.contextWindowTokens ?? null);
-  const pruneThresholdTokens = resolvePruneThresholdTokens(options.pruneThresholdTokens ?? null);
+  const pruneThresholdTokens = resolvePruneThresholdTokens(
+    options.pruneThresholdTokens
+      ?? (tiered === null ? null : tiered.pruneThresholdTokens));
   /**
    * A depth trigger with no ask lane schedules nothing: this adapter's only
    * table is the ask. That is a named inert state, not a mount-integrity
@@ -2361,7 +3341,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     ?? (options.journalFile === undefined ? () => {} : createFileJournalSink(options.journalFile));
   const journal = (kind: OpencodeJournalKind, fields: Record<string, unknown>): void => {
     try {
-      emit(Object.freeze({ kind, atMs: clock.nowMs(), ...fields }));
+      // The record kind always wins: a line may carry its own `kind` field
+      // (the banking's withheld line names the unit's kind), and a field must
+      // never rename the record the reader keys on.
+      emit(Object.freeze({ ...fields, kind, atMs: clock.nowMs() }));
     } catch { /* a journal sink must never change an outcome */ }
   };
   /**
@@ -2374,7 +3357,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * provider/model this mount does not know at construction, so no value can be
    * read from it here; the manual pass keeps answering `no-window`.
    */
-  if (pruneThresholdTokens !== null && contextWindowTokens === null) {
+  if (pruneThresholdTokens !== null && contextWindowTokens === null
+    && !(tiered !== null && options.resolveModelWindow !== undefined)) {
+    // ADR-0095: a tiered mount resolves its window once from the host catalog
+    // at the first context hook, so the mount-time warning would be misleading
+    // when that seam is bound; the ladder journals the resolution instead.
     journal('window-unresolved', {
       scope: 'mount', provider: null, model: null,
       reason: options.resolveModelWindow === undefined
@@ -2449,6 +3436,13 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     : Math.max(1, readMountRootHolders(registryKey).length);
   const sessions = new Map<string, OpencodeSessionEntry>();
   /**
+   * ADR-0111: sessions whose current host compaction the `started` event named
+   * `manual`. The compaction hook carries no reason; this set keeps the answer
+   * even when the manual compaction arrives before the session's first mount
+   * entry. `ended`/`failed` clear it.
+   */
+  const manualCompactions = new Set<string>();
+  /**
    * First opens still in flight per session id (ISSUE-521 item 5, the dsh
    * `openingSessions` map). A concurrent first-use caller awaits the same
    * promise instead of building a second engine/port/ledger.
@@ -2477,6 +3471,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * test drives directly, never set one; every emission is then a no-op.
    */
   let rpcEmit: OpencodeRpcEvents['emit'] | null = null;
+  /**
+   * The session ids with a manual pass running (ISSUE-927). Set before the
+   * command lane's first await, cleared in its `finally`; a second caller for
+   * one session is refused `busy` without a lifecycle event.
+   */
+  const cremateInFlight = new Set<string>();
   /**
    * Publish one pass lifecycle event. Observation only: a throwing or
    * rejecting channel never changes the pass outcome, and the mount never
@@ -2828,31 +3828,6 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const installGeneration = installRefused
       ? (priorInstall?.generation ?? null) : forked || priorInstall === null
         ? 1 : priorInstall.generation + 1;
-    if (target.kind === 'durable' && !installRefused) {
-      /**
-       * The open reads no host surface (opencode's open is driven by a hook
-       * that carries messages later), so the inherited set a first mount can
-       * prove here is empty; a restart keeps the set its first mount recorded.
-       * The set gates no eligibility (ADR-0069 decision 2), so "not yet known"
-       * loses nothing.
-       */
-      const inherited = forked || priorInstall === null
-        ? [] : [...priorInstall.preInstallNodeIds];
-      // A refused read is never written over: the record this process could not
-      // read may name the fork parent, and replacing it with this child's id
-      // would make the next mount restore the parent's ask state (ISSUE-521
-      // item 7). The identity is retried at the session's next open.
-      const written = writeDurableInstall(target, {
-        generation: installGeneration ?? 1,
-        installedAtMs: priorInstall?.installedAtMs ?? clock.nowMs(),
-        preInstallNodeIds: inherited,
-        sessionId,
-      });
-      if (!written.ok) {
-        journal('mount-state-error', { sessionId, fact: 'install',
-          message: written.message ?? 'unknown write failure' });
-      }
-    }
     journal('install', { sessionId, state: installState,
       generation: installGeneration ?? 1, mountedAtMs: clock.nowMs(),
       ...(forkFrom === null ? {} : { fork: 'identified', parentSessionId: forkFrom }),
@@ -2890,7 +3865,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       ? readDurableReceipts(target, message => {
         receiptsRefused = true;
         journal('mount-state-error', { sessionId, fact: 'receipts', message });
-      })
+      }, message => journal('mount-state-error', { sessionId, fact: 'receipts', message }))
       : [];
     /**
      * ISSUE-495 (the dsh adapter's ISSUE-436 collection, ported): a receipt whose
@@ -2912,9 +3887,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * receipt is closed once with a named abandoned outcome. This runs at open,
      * never per event, so a row a pass writes mid-flight is not a crash orphan.
      *
-     * ISSUE-485: a refused or malformed receipts read is not "no receipt". The
+     * ISSUE-485 / ISSUE-906: a refused receipts read is not "no receipt". The
      * empty list it returns would abandon every prepared row permanently, so
-     * the judgement is skipped for this open and the skip is named.
+     * the judgement is skipped for this open and the skip is named. A single
+     * malformed row is no longer a refusal: it is named and skipped by the
+     * reader, so the valid rows below are still judged.
      */
     if (target.kind === 'durable') {
       if (receiptsRefused) {
@@ -3016,12 +3993,29 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * therefore states the 70 percent share and asks its own units.
      */
     const seededAsk = askGrammar === undefined || forked ? null : durableAsk;
+    /**
+     * ISSUE-931: a fork's copied ask and tier facts must be cleared before the
+     * child's own identity is stamped. This flag records that every clear that
+     * had something to do succeeded; while it is false the stamp is withheld,
+     * so a crash or a failed clear between the two leaves the PARENT's identity
+     * in place and the next open still reads a fork.
+     */
+    let forkFactsCleared = true;
     if (forked && durableAsk !== null) {
       const cleared = writeDurableAskState(target, {
         revisions: [], askedUnitIds: [], retriedUnitIds: [], refusedRetriedUnitIds: [],
         verdicts: [], deferredApply: false, deferredFailures: 0, askFires: 0,
+        // ISSUE-990 / ADR-0101 decision 6: a fork starts empty, because the
+        // parent's transcript is a copy and not this child's judgment.
+        keptUnits: [],
+        // ISSUE-1080: the parent's landed window units are not this child's
+        // either; its own landed state starts empty. ISSUE-1101: the same for
+        // the caught pending units.
+        windowLanded: [],
+        windowPending: [],
       });
       if (!cleared.ok) {
+        forkFactsCleared = false;
         journal('mount-state-error', { sessionId, fact: 'ask',
           message: cleared.message ?? 'unknown write failure' });
       } else {
@@ -3043,6 +4037,17 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
          * answered (ISSUE-509).
          */
         askFires: durableAsk.askFires,
+        /**
+         * ISSUE-990: a keep is not a claim either. Ask-off means no later T1
+         * pass will drop it, so the fold keeps carrying the content across this
+         * mount and a restart, like the share selector.
+         */
+        keptUnits: durableAsk.keptUnits,
+        // ISSUE-1080: the landed window units are a claim of the lane the
+        // mount just erased, so they are erased with it. ISSUE-1101: the
+        // caught pending units are the same lane's.
+        windowLanded: [],
+        windowPending: [],
       });
       if (!cleared.ok) {
         // ISSUE-483: a failed clear has its own line; claiming the drop would
@@ -3068,23 +4073,260 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       restoredVerdicts.map(verdict => [verdict.unitId as UnitId, verdict] as const));
     const restoredSeen = new Set<NodeId>(
       restoredVerdicts.map(verdict => verdict.nodeId as NodeId));
+    /**
+     * ISSUE-735: at session open the mount asks the host's `session.get` seam
+     * whether this session is a fork (`parentID`), once. A parent that is open
+     * on this mount lends the fork its ledger for recall — the fork calls
+     * `recall` on it, never a write, never a copy — and its landed units move
+     * to the fork's landed list: moved, never re-prepared (the ISSUE-754
+     * finding — the apply's `fresh` filter excludes landed ids, so a
+     * taken-over unit banks no second copy). A session with no seam, no
+     * parent, or a parent that is not open here keeps `null` and reads its one
+     * ledger only, exactly as before.
+     */
+    let forkParentLedger: Ledger | null = null;
+    let adoptedLanded: PendingWindowUnit[] = [];
+    if (sessionGet !== undefined) {
+      let parentId: string | null = null;
+      let seamError: string | null = null;
+      try {
+        const info = await sessionGet({ sessionID: sessionId });
+        if (isRecord(info)) {
+          const named = info['parentID'];
+          if (typeof named === 'string' && named.length > 0 && named !== sessionId) {
+            parentId = named;
+          }
+        }
+      } catch (error) {
+        seamError = error instanceof Error ? error.message : String(error);
+      }
+      if (parentId !== null) {
+        const parent = sessions.get(parentId);
+        if (parent === undefined) {
+          journal('fork-open', { sessionId, parentSessionId: parentId, adopted: 0,
+            reason: 'parent-not-open' });
+        } else {
+          forkParentLedger = parent.ledger;
+          adoptedLanded = [...parent.windowLanded];
+          journal('fork-open', { sessionId, parentSessionId: parentId,
+            adopted: adoptedLanded.length,
+            unitIds: adoptedLanded.map(unit => unit.unitId) });
+        }
+      } else if (seamError !== null) {
+        journal('fork-open', { sessionId, parentSessionId: null, adopted: 0,
+          reason: 'session-get-error', message: seamError });
+      }
+    }
     if (restoredVerdicts.length > 0) {
       journal('ask-state-resumed', { sessionId,
         revisions: seededAsk?.revisions.length ?? 0,
         claims: seededAsk?.askedUnitIds.length ?? 0,
         verdicts: restoredVerdicts.length });
     }
+    /**
+     * ISSUE-814: a compaction that landed while no process was mounted left
+     * no event for this process to count, so the restored verdicts below
+     * would apply against the array it rewrote. The host's rows are the one
+     * record of it: when verdicts were restored and the session read exists,
+     * they are read once here. A `completed` compaction row that is not ours
+     * (no `metadata.racoonsWindow`, ADR-0088) starts the host-compaction
+     * counter at 1, and the stale rule drops the restored verdicts by name
+     * at the first request. A read that throws or answers a non-array saw
+     * nothing: the verdicts stand, as before.
+     * The cost: the rows cannot tell a compaction older than the verdict
+     * from a newer one, so a session with an old host compaction asks again
+     * at reload for whole units — the safe side. An applied partial
+     * keep-lines removal stays applied: the stale rule spares it (ISSUE-509).
+     * A precise version needs a durable field, and the durable state has
+     * none.
+     * ISSUE-889: the check is not the verdicts' alone. A durable tier record
+     * holding a fold or summary anchors the ladder to the raw surface just as
+     * a restored verdict does, and a compaction that moved that surface while
+     * no process was mounted leaves it stale with zero verdicts restored. The
+     * record is read once here so both gates see it; the restore below reuses
+     * this read.
+     */
+    const durableTiersAtOpen: DurableTierState | null = forked || target.kind !== 'durable'
+      ? null
+      : readDurableTierState(target, message => journal('mount-state-error',
+        { sessionId, fact: 'tiers', message }));
+    const tierRecordsAtOpen = durableTiersAtOpen !== null
+      && (durableTiersAtOpen.fold !== null || durableTiersAtOpen.summaries.length > 0);
+    let unseenHostCompaction = false;
+    if ((restoredVerdicts.length > 0 || (tiered !== null && tierRecordsAtOpen))
+      && sessionContext !== undefined) {
+      try {
+        const rows = await sessionContext({ sessionID: sessionId });
+        if (Array.isArray(rows)) {
+          unseenHostCompaction = rows.some(row => {
+            if (row === null || typeof row !== 'object') return false;
+            const record = row as Record<string, unknown>;
+            if (record['type'] !== 'compaction' || record['status'] !== 'completed') return false;
+            const metadata = record['metadata'];
+            return !(metadata !== null && typeof metadata === 'object'
+              && (metadata as Record<string, unknown>)['racoonsWindow'] !== undefined);
+          });
+        }
+      } catch {
+        // A read that failed saw nothing: the verdicts stand.
+      }
+    }
+    /**
+     * ADR-0095 (design §2, §6): the ladder's durable state for this session.
+     * State that names THIS session is a restart, so its fold and summaries
+     * are restored; a fork holds a parent's copy and starts empty. A record
+     * this build cannot parse reads as absent and is named (the same rule as
+     * the ask identity, ISSUE-521 item 2).
+     */
+    if (forked && target.kind === 'durable') {
+      /**
+       * ISSUE-887 (fork lane): a fork's durable record is a copy of its
+       * parent's tiers. It is never restored here, but leaving it on disk
+       * would let a later restart of this child read it as THIS session's own
+       * state and resurrect the parent's fold and summaries. Drop it at the
+       * fork's open; a failed clear is named and the open goes on.
+       */
+      const cleared = clearDurableTierState(target);
+      if (!cleared.ok) {
+        forkFactsCleared = false;
+        journal('mount-state-error', { sessionId, fact: 'tiers',
+          message: cleared.message ?? 'unknown write failure' });
+      }
+    }
+    /**
+     * ISSUE-887 (liveness): a real native host compaction that landed while
+     * this process was down moved the raw history with no event for us to
+     * count. A restored pre-compaction record would leave every later request
+     * refusing `tier-anchor-moved`, so the ladder starts fresh below and the
+     * stale durable fact is dropped; a later restart cannot resurrect it.
+     *
+     * ISSUE-1178 / ADR-0107 decision 4: only the ladder is dropped here. The
+     * `cremated` carrier is the cumulative Freed source for this session and
+     * survives a host compaction. A fork is the only branch that zeros it.
+     */
+    const hostCompactionMovedTiers = unseenHostCompaction;
+    if (hostCompactionMovedTiers && target.kind === 'durable') {
+      const cleared = clearDurableLadderState(target);
+      if (!cleared.ok) {
+        journal('mount-state-error', { sessionId, fact: 'tiers',
+          message: cleared.message ?? 'unknown write failure' });
+      }
+      /**
+       * ISSUE-1004 / ADR-0101 decision 5: the compaction cleared the folded
+       * surface the keeps resolved into, so they clear with the tier reset.
+       * The ask record is rewritten here because `persistAskState` does not
+       * exist yet; every other ask fact rides the durable copy unchanged.
+       */
+      if (seededAsk !== null && seededAsk.keptUnits.length > 0) {
+        const keepsCleared = writeDurableAskState(target, {
+          ...seededAsk, keptUnits: [],
+        });
+        if (!keepsCleared.ok) {
+          journal('mount-state-error', { sessionId, fact: 'ask',
+            message: keepsCleared.message ?? 'unknown write failure' });
+        }
+      }
+    }
+    /**
+     * ISSUE-931: the install identity is stamped only now, after every fork
+     * clear that had something to do has run. Written early (as it was), a
+     * crash or a failed clear between the stamp and the asks left the parent's
+     * ask and tier facts under the CHILD's identity, so the child's next open
+     * read a restart and restored the parent's claims and ladder. While
+     * `forkFactsCleared` is false the stamp is withheld on purpose: the old
+     * record still names the parent, the next open is still a fork, and the
+     * clears are retried there.
+     */
+    if (target.kind === 'durable' && !installRefused) {
+      if (!forkFactsCleared) {
+        journal('mount-state-error', { sessionId, fact: 'install',
+          message: 'the inherited ask or tier facts could not be cleared; the child identity is '
+            + 'withheld so the next open still reads a fork' });
+      } else {
+        /**
+         * The open reads no host surface (opencode's open is driven by a hook
+         * that carries messages later), so the inherited set a first mount can
+         * prove here is empty; a restart keeps the set its first mount recorded.
+         * The set gates no eligibility (ADR-0069 decision 2), so "not yet known"
+         * loses nothing.
+         */
+        const inherited = forked || priorInstall === null
+          ? [] : [...priorInstall.preInstallNodeIds];
+        // A refused read is never written over: the record this process could
+        // not read may name the fork parent, and replacing it with this child's
+        // id would make the next mount restore the parent's ask state (ISSUE-521
+        // item 7). The identity is retried at the session's next open.
+        const written = writeDurableInstall(target, {
+          generation: installGeneration ?? 1,
+          installedAtMs: priorInstall?.installedAtMs ?? clock.nowMs(),
+          preInstallNodeIds: inherited,
+          sessionId,
+        });
+        if (!written.ok) {
+          journal('mount-state-error', { sessionId, fact: 'install',
+            message: written.message ?? 'unknown write failure' });
+        }
+      }
+    }
+    // ISSUE-889: the record the open-time compaction check already read; a
+    // detected host compaction drops it whole.
+    const restoredTiers: DurableTierState | null = hostCompactionMovedTiers
+      ? null : durableTiersAtOpen;
+    const initialTiers: DurableTierState = hostCompactionMovedTiers
+      ? emptyTierState() : restoredTiers ?? emptyTierState();
+    /**
+     * ISSUE-1170: the raw carrier this session already carries, read only
+     * after the fork clear above — a fork begins at zeros and never re-adds a
+     * parent's counts. A host compaction this open discovered cleared only the
+     * ladder (ISSUE-1178), so the block restores. A missing, refused or foreign
+     * block reads as zeros for this session.
+     */
+    const restoredCremated: DurableCremated | null = forked || target.kind !== 'durable'
+      ? null
+      : readDurableCremated(target, sessionId, message => journal(
+        'mount-state-error', { sessionId, fact: 'cremated', message }));
+    const initialCremated: DurableCremated = restoredCremated
+      ?? emptyCrematedBlock(sessionId);
+    const pruneTrigger = tiered === null
+      ? new PruneWindowTrigger(contextWindowTokens, pruneThresholdTokens)
+      : new PruneWindowTrigger(contextWindowTokens, pruneThresholdTokens, tiered);
+    if (restoredTiers !== null) {
+      // A malformed snapshot starts the latch fresh and is named, never thrown
+      // into the open (design §2).
+      try {
+        pruneTrigger.restore(restoredTiers.trigger);
+      } catch (error) {
+        journal('mount-state-error', { sessionId, fact: 'trigger',
+          message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    /**
+     * ADR-0106 decision 2: the cap is derived from the current window and the
+     * host config, never restored with the snapshot, so the first observation
+     * of this session already has it. A non-tiered mount ignores it.
+     */
+    pruneTrigger.setHostPointTokens(hostPointForWindow(contextWindowTokens));
     const entry: OpencodeSessionEntry = {
       sessionId, ledger, port,
       appliedPlans: port.appliedPlanIndex?.()
         ?? new Map(seededAppliedPlans.map(plan => [plan.intentId, plan] as const)),
       engine, meter,
-      pruneTrigger: new PruneWindowTrigger(contextWindowTokens, pruneThresholdTokens),
+      pruneTrigger,
+      windowTokens: contextWindowTokens,
+      windowUnresolvedJournalled: false,
+      tierBarUnreachableJournalled: false,
+      tiers: initialTiers,
+      cremated: initialCremated,
+      t3InFlight: null,
+      lastShippedRevision: null,
+      lastShippedLocalEstimate: null,
       parametersDerivedFrom: null, observedModel: null,
       dedupeClasses: dedupeClasses ?? {},
+      ...(askScope === undefined ? {} : { askScope }),
       ownedLedger: options.openLedger === undefined,
       lastMessages: null, requestPath: requestSnapshotPath(target),
       savedRequestRevision: null, pendingEstimates: [], droppedEstimates: 0,
+      meterRowStale: false,
       usageSeen: new Set<string>(),
       askedUnitIds: new Set<UnitId>(
         (seededAsk?.askedUnitIds ?? []) as readonly UnitId[]),
@@ -3096,6 +4338,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       askVerdicts: new Map<UnitId, WireAnswer>(
         restoredVerdicts.map(verdict => [verdict.unitId as UnitId, verdict.answer] as const)),
       durableAskVerdicts,
+      keptUnits: new Map<UnitId, DurableKeptUnit>(
+        (hostCompactionMovedTiers ? [] : seededAsk?.keptUnits ?? [])
+          .map(row => [row.unitId as UnitId, row] as const)),
       persistAskState: () => {
         if (target.kind !== 'durable') return;
         // A verdict an apply or a guard settled is no longer owed, and the
@@ -3107,21 +4352,96 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         for (const unitId of entry.durableAskVerdicts.keys()) {
           if (!entry.askVerdicts.has(unitId)) entry.durableAskVerdicts.delete(unitId);
         }
-        const written = writeDurableAskState(target, {
-          revisions: [...entry.askedRevisions],
-          askedUnitIds: [...entry.askedUnitIds],
-          retriedUnitIds: [...entry.retriedUnitIds],
-          refusedRetriedUnitIds: [...entry.refusedRetriedUnitIds],
-          verdicts: [...entry.durableAskVerdicts.values()],
-          deferredApply: entry.deferredApply,
-          deferredFailures: entry.deferredFailures,
-          // ISSUE-509: the first/later share line is a durable fact. A resumed
-          // segment states 40 percent once one ask has left and been read.
-          askFires: entry.askFires,
-        } satisfies DurableAskState);
+        const written = tiered === null
+          ? writeDurableAskState(target, {
+            revisions: [...entry.askedRevisions],
+            askedUnitIds: [...entry.askedUnitIds],
+            retriedUnitIds: [...entry.retriedUnitIds],
+            refusedRetriedUnitIds: [...entry.refusedRetriedUnitIds],
+            verdicts: [...entry.durableAskVerdicts.values()],
+            deferredApply: entry.deferredApply,
+            deferredFailures: entry.deferredFailures,
+            // ISSUE-509: the first/later share line is a durable fact. A resumed
+            // segment states 40 percent once one ask has left and been read.
+            askFires: entry.askFires,
+            // ISSUE-990: the keeps ride the same record; a restart's fold
+            // carries the same content.
+            keptUnits: [...entry.keptUnits.values()],
+            // ISSUE-1080: the landed window units ride it too, so a restart
+            // can re-apply the removal their claim suppresses (case 3).
+            windowLanded: [...entry.windowLanded],
+            // ISSUE-1101: the caught units whose verdict the landing deleted
+            // ride it as well, so a restart between the catch and the next
+            // landing asks for them again instead of leaving them claimed and
+            // in neither list. A unit that still has a verdict is left out:
+            // the ISSUE-1071 replay re-banks it from that verdict.
+            windowPending: [...entry.windowPending]
+              .filter(unit => !entry.askVerdicts.has(unit.unitId)),
+          } satisfies DurableAskState)
+          // ADR-0095 (design §4, §6): in tiered mode the ask identity and the
+          // tier state go in ONE read + one atomic rename under one lock, so
+          // Windows never sees two renames for one pass. ISSUE-928 keeps the
+          // latch's own write separate in single-tier mode (`persistTierState`).
+          : writeDurableAskAndTierState(target, {
+            revisions: [...entry.askedRevisions],
+            askedUnitIds: [...entry.askedUnitIds],
+            retriedUnitIds: [...entry.retriedUnitIds],
+            refusedRetriedUnitIds: [...entry.refusedRetriedUnitIds],
+            verdicts: [...entry.durableAskVerdicts.values()],
+            deferredApply: entry.deferredApply,
+            deferredFailures: entry.deferredFailures,
+            askFires: entry.askFires,
+            keptUnits: [...entry.keptUnits.values()],
+            windowLanded: [...entry.windowLanded],
+            windowPending: [...entry.windowPending]
+              .filter(unit => !entry.askVerdicts.has(unit.unitId)),
+          } satisfies DurableAskState, entry.tiers);
         if (!written.ok) {
           journal('mount-state-error', { sessionId, fact: 'ask',
             message: written.message ?? 'unknown write failure' });
+        }
+      },
+      persistTierState: () => {
+        // ISSUE-928: the latch is durable state in every mode, so a single-tier
+        // restart restores it too. Only a memory target has nowhere to write.
+        if (target.kind !== 'durable') return;
+        const written = writeDurableTierState(target, entry.tiers);
+        if (!written.ok) {
+          journal('mount-state-error', { sessionId, fact: 'tiers',
+            message: written.message ?? 'unknown write failure' });
+        }
+      },
+      addCrematedBytes: (delta) => {
+        if (!hasCrematedDelta(delta)) return;
+        const next = nextCrematedBlock(entry.cremated, sessionId, delta, clock.nowMs());
+        /**
+         * Keep the running block in sync even when the write below fails: the
+         * writer takes the full block, so a later successful write carries
+         * these bytes then. `writeDurableCremated` max-merges with the stored
+         * block, so a stale in-memory block can never move a stored sum down.
+         */
+        entry.cremated = next;
+        if (target.kind !== 'durable') return;
+        const written = writeDurableCremated(target, next);
+        if (!written.ok) {
+          /**
+           * ISSUE-1170 ordering residual: for a T2/T3 call the tier record
+           * write ran first and this carrier write did not land. Name the
+           * drift here rather than claim the bytes were carried; the next
+           * successful carrier write carries the full running sums.
+           */
+          journal('mount-state-error', {
+            sessionId, fact: 'cremated',
+            drift: delta.t1 !== undefined && delta.t2 === undefined
+              && delta.t3 === undefined
+              ? 'the T1 pass landed; the carrier block did not'
+              : 'the tier record landed; the carrier block did not',
+            message: written.message ?? 'unknown write failure',
+            ...(delta.t1 === undefined ? {} : { t1: delta.t1 }),
+            ...(delta.t2 === undefined ? {} : { t2: delta.t2 }),
+            ...(delta.t3 === undefined ? {} : { t3: delta.t3 }),
+            ...(delta.removals === undefined ? {} : { removals: delta.removals }),
+          });
         }
       },
       collectSettledReceipt: (intentId) => {
@@ -3134,19 +4454,53 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       },
       seenNodeIds: restoredSeen, pendingSeenNodeIds: new Set<NodeId>(),
       installState,
-      compactionGeneration: 0, askGeneration: 0, verdictGeneration: null,
+      compactionGeneration: 0, hostCompactionGeneration: unseenHostCompaction ? 1 : 0,
+      askGeneration: 0,
+      /**
+       * ISSUE-814: verdicts restored from durable state are stamped with the
+       * host-compaction generation of this mount (0, where the counter
+       * starts), so the stale rule can compare. A host compaction this
+       * process observes moves the counter off 0, and the next transform
+       * drops them; with none observed they stand and apply as before. `null`
+       * exempted them from the rule for good. The counter is per process, so
+       * a compaction whose events never reached this process is read off the
+       * host's rows at open (above), and that starts the counter at 1.
+       */
+      verdictGeneration: restoredVerdicts.length > 0 ? 0 : null,
       applyInFlight: false, compactionRearmDeferred: false,
+      tierHijackFallbackJournaled: false,
       requestOnlyGate: null,
-      stepAskFired: false, askInFlight: false, abandonedAsks: 0, abandonedAsksConsumed: 0,
+      compactionHookInFlight: false, compactionHookOwnStartSeen: false,
+      // ISSUE-1101: a unit the case-3 catch returned to pending has no
+      // verdict left to reconstruct it, so the caught list itself is durable.
+      // The claim that suppresses its re-tabling stands beside it.
+      windowPending: [...(seededAsk?.windowPending ?? [])],
+      windowAsk: newWindowRecordAskState(),
+      // ISSUE-1080: a landed unit's removal survives the process boundary with
+      // its claim. The durable ask record carries the landed list; a fork's
+      // copied record is cleared above, and it takes the open parent's memory
+      // list instead (ISSUE-735), exactly as before.
+      windowLanded: [...(seededAsk?.windowLanded ?? []), ...adoptedLanded],
+      forkParentLedger,
+      windowReceiptBytes: new Map(), windowFailed: false,
+      reasoningRouteRefused: false,
+      stepAskFired: false, queueArmedThisStep: false,
+      askInFlight: false, abandonedAsks: 0, abandonedAsksConsumed: 0,
       askInterrupts: new Set(), askStepRowsSeen: false,
       abandonedAskPromptDigests: new Set<string>(),
       askFires: seededAsk?.askFires ?? 0, passRound: 0, passRemovalsApplied: false,
       deferredApply: (seededAsk?.deferredApply ?? false) || restoredVerdicts.length > 0,
-      deferredFailures: seededAsk?.deferredFailures ?? 0,
+      deferredFailures: seededAsk?.deferredFailures ?? 0, deferredT1Pass: false,
       completedThroughTurnOrdinal: null,
       applyingClosedEpisodeNodes: null,
       lastPrefix: null,
     };
+    // A configured window is known at open: judge the bar against the ladder's
+    // escalation line now rather than waiting for the first model-naming hook.
+    // ISSUE-1192 / ADR-0110: apply the stored per-session policy before the
+    // entry is visible. An absent record keeps today's mount behavior.
+    applyPolicy(entry);
+    maybeJournalTierBarUnreachable(entry);
     mountedEntry = entry;
     sessions.set(sessionId, entry);
     return entry;
@@ -3160,6 +4514,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   function feedStepEnded(sessionId: string, data: Readonly<Record<string, unknown>>): void {
     const row = stepEndedRow(data);
     if (row === null) return;
+    feedStepRow(sessionId, data, row);
+  }
+
+  /**
+   * Consume one step row: advance the pending estimate under the same ask/T3
+   * classification `feedStepEnded` uses, then reconcile the row when it states
+   * tokens. Shared by `session.step.ended` and `session.step.failed`
+   * (ISSUE-920): the host sends no `ended` event for a failed step, so the
+   * failed row must consume its own estimate or every later row pairs with the
+   * request that failed.
+   */
+  function feedStepRow(
+    sessionId: string, data: Readonly<Record<string, unknown>>, row: OpencodeStepUsageRow,
+  ): void {
     /**
      * A step row for the bench-only ask is not the main request the mount
      * measured: consuming a pending estimate for it would pair the next main
@@ -3177,14 +4545,29 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      */
     const requestKind = requestKindOf(data);
     const entry = sessions.get(sessionId);
+    /**
+     * ADR-0095 (design §3): the ladder's own T3 `session.generate` row is not
+     * the main request either. While `t3InFlight` holds, an unstated row is the
+     * T3 request's row: it is marked seen, journalled as unmeasured, never
+     * shifts a main `pendingEstimates` entry and never reconciles `entry.meter`.
+     */
+    const t3Row = requestKind === 'unstated' && entry !== undefined
+      && entry.t3InFlight !== null;
     if (isAskStepRequest(data)
-      || (requestKind === 'unstated' && entry !== undefined && entry.askInFlight)) {
+      || (requestKind === 'unstated' && entry !== undefined && entry.askInFlight)
+      || t3Row) {
       if (entry !== undefined) {
-        entry.askStepRowsSeen = true;
+        /**
+         * ISSUE-935: a T3 generate row is the ladder's own row, not an ask
+         * row. Marking it seen would open the ISSUE-396 abandoned-ask branch
+         * on a host that never declares ask step rows, so the next unstated
+         * main row would be discarded as an abandoned ask's late row.
+         */
+        if (!t3Row) entry.askStepRowsSeen = true;
         if (!entry.usageSeen.has(row.messageId)) entry.usageSeen.add(row.messageId);
       }
-      journal('usage-missing', { sessionId, messageId: row.messageId, reason: 'ask-request',
-        requestKind });
+      journal('usage-missing', { sessionId, messageId: row.messageId,
+        reason: t3Row ? 't3-request' : 'ask-request', requestKind });
       return;
     }
     if (entry !== undefined && entry.abandonedAsks > 0 && entry.askStepRowsSeen
@@ -3225,6 +4608,17 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         requestKind });
       return;
     }
+    /**
+     * ISSUE-909: a row that states zero input tokens is not a reading of this
+     * request's depth. Fed to the meter it sets the below-bar mark, and the
+     * next reading fires without growth; the row is treated as missing,
+     * exactly like one that stated no token counts at all.
+     */
+    if (!(row.usage.inputTokens > 0)) {
+      journal('usage-missing', { sessionId, messageId: row.messageId,
+        reason: 'zero-input', requestKind });
+      return;
+    }
     if (measured === null || measured === undefined) {
       // No context hook measured the request this row answers: reconciling it
       // against a later estimate would compare two unrelated requests.
@@ -3242,6 +4636,21 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         message: error instanceof Error ? error.message : String(error) });
       return;
     }
+    /**
+     * ISSUE-928: a reconciled row is a reading of the current surface again,
+     * so the single-tier depth path may use it. A row the meter refused above
+     * leaves the flag set.
+     */
+    entry.meterRowStale = false;
+    /**
+     * ADR-0095 (design §4.3): a reconciled main row is the one wire reading the
+     * ladder may trust, and it measures the request whose estimate this row
+     * consumed. Stamp THAT revision onto the durable state — never whatever
+     * was shipped last, which a late pre-splice row would misname as fresh.
+     */
+    if (tiered !== null) {
+      entry.tiers = { ...entry.tiers, liveRevision: measured.revision };
+    }
     const reading: MeterReading | null = entry.meter.latest();
     journal('usage-reconciled', { sessionId, requestId: row.messageId,
       revision: measured.revision, requestKind,
@@ -3256,6 +4665,40 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       cachedInputShare: reading?.cachedInputShare ?? null,
       reasoningTokens: usage.reasoningTokens,
       costUsd: usage.costUsd });
+  }
+
+  /**
+   * ISSUE-848 (ADR-0088): a provider refusal whose error text names
+   * `reasoning_content` closes the reasoning kind's route for the rest of this
+   * session. Reads `error.message` and `error.response.body` (when present, as
+   * text) and writes one `window-withheld` line the first time the flag rises.
+   * ISSUE-920: the failed step is also a step row, and is fed to the meter's
+   * queue as one.
+   */
+  function feedStepFailed(sessionId: string, data: Readonly<Record<string, unknown>>): void {
+    const entry = sessions.get(sessionId);
+    if (entry !== undefined && !entry.reasoningRouteRefused) {
+      const error = data['error'];
+      if (isRecord(error)) {
+        const message = typeof error['message'] === 'string' ? error['message'] : '';
+        const response = isRecord(error['response']) ? error['response'] : null;
+        const body = response !== null && typeof response['body'] === 'string'
+          ? response['body'] : '';
+        if (message.includes('reasoning_content') || body.includes('reasoning_content')) {
+          entry.reasoningRouteRefused = true;
+          journal('window-withheld', { sessionId, reason: 'reasoning-route-required' });
+        }
+      }
+    }
+    /**
+     * ISSUE-920: the host emits `session.step.failed` and no `step.ended` for a
+     * failed step. Its row consumes its own estimate under the same ask/T3
+     * classification as an ended row, and carries tokens when it states them;
+     * without this the next usage row pairs with the estimate of the request
+     * that failed.
+     */
+    const row = stepEndedRow(data);
+    if (row !== null) feedStepRow(sessionId, data, row);
   }
 
   /**
@@ -3275,6 +4718,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   function recordShippedNodes(entry: OpencodeSessionEntry, shipped: SessionSnapshot): void {
     entry.pendingSeenNodeIds.clear();
     for (const node of shipped.nodes) entry.pendingSeenNodeIds.add(node.id);
+    // Scope nodes ride the same request their transcript nodes ride, so their
+    // ids ship too: under the expanded scope a scope row must pass the seen
+    // filter on the next fire like any other unit (ISSUE-742).
+    for (const node of shipped.scopeNodes ?? []) entry.pendingSeenNodeIds.add(node.id);
   }
 
   /**
@@ -3305,6 +4752,38 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   }
 
   /**
+   * Drops the held request after a history rewrite (ISSUE-924). A native
+   * compaction or a committed revert rewrites the host's surface, so the array
+   * this mount held and the save beside the ledger describe bytes the host no
+   * longer serves. Both are cleared: a manual `/cremate` answers `no-array`
+   * until the next transform re-stamps them, instead of paying an ask over a
+   * pre-compaction or pre-revert array. A save that cannot be removed is named
+   * and changes nothing else.
+   */
+  function dropHeldRequest(entry: OpencodeSessionEntry, sessionId: string): void {
+    const dropped = entry.lastMessages?.length ?? 0;
+    entry.lastMessages = null;
+    entry.savedRequestRevision = null;
+    if (entry.requestPath === null) {
+      journal('request-dropped', { sessionId, messages: dropped, path: null, removed: false });
+      return;
+    }
+    let removed = false;
+    try {
+      unlinkSync(entry.requestPath);
+      removed = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        journal('request-save-error', { sessionId, path: entry.requestPath,
+          message: 'the stale saved request could not be removed: '
+            + (error instanceof Error ? error.message : String(error)) });
+      }
+    }
+    journal('request-dropped', { sessionId, messages: dropped,
+      path: entry.requestPath, removed });
+  }
+
+  /**
    * The depth reading for a step or idle boundary: the host's reconciled input
    * tokens when a usage row exists, else the whole-request estimate of the
    * request at this boundary (ADR-0050 decision 1; dsh's rule at
@@ -3325,19 +4804,23 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * `scope: 'mount'`); here nothing is read, the latch is not observed, and no
      * `prune-threshold` line is written — dsh's `windowReady` gate
      * (`src/plugin.ts:5183-5186`) does the same. An explicit bar does arm the
-     * latch in core without a window, but the 75% skip line and the automatic
+     * latch in core without a window, but the two stop lines and the automatic
      * pass's sizing both need one, and neither a default nor a measurement may
      * stand in for it here, so no automatic pass may fire from such a bar. The
      * manual and deferred apply lanes keep the sizing they already had.
      */
-    if (contextWindowTokens === null) return false;
+    if (entry.windowTokens === null) return false;
     /**
      * A host usage row wins. The local fallback exists only before the first
      * host row; it is never substituted for a host reading. A deferred pass's
      * baseline must be the first HOST reading after the removal (ADR-0050),
      * which is why no caller may force the local path.
+     *
+     * ISSUE-928: a row a native compaction invalidated is not a reading of the
+     * rewritten surface. It is dropped here until a fresh row reconciles, so
+     * the first post-compaction reading falls back to the local estimate.
      */
-    const measured = entry.meter.latest();
+    const measured = entry.meterRowStale ? null : entry.meter.latest();
     let local = 0;
     let contentTokens: number | null = null;
     let prefixTokens: number | null = null;
@@ -3358,6 +4841,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       }
     }
     const reading = measured?.inputTokens ?? local;
+    // The latch as it stands BEFORE this reading (ADR-0050, owner ruling
+    // 2026-11-30): with the two stop lines it lets a journal show which
+    // condition, if any, stood the pass down — the second one reads the
+    // baseline the last pass left.
+    const latch = entry.pruneTrigger.snapshot();
     const crossed = entry.pruneTrigger.observe(reading);
     journal('prune-threshold', {
       sessionId: entry.sessionId, estimatedTokens: reading,
@@ -3374,13 +4862,26 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       threshold: entry.pruneTrigger.threshold,
       bar: entry.pruneTrigger.threshold,
       skipAt: entry.pruneTrigger.skipThreshold,
-      window: contextWindowTokens,
+      postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
+      latch,
+      window: entry.windowTokens,
       // ISSUE-432: the model these numbers describe, so a switch is visible on
       // every reading and not only on the one line that first named it.
       derivedFrom: entry.parametersDerivedFrom,
       crossed,
     });
     return crossed;
+  }
+
+  /**
+   * ADR-0097: a bar at or above the tier line is no longer an unreachable
+   * state. The latch clamps the effective tier-1 bar to the line and fires
+   * tier 1 there, so this path journals nothing. The helper stays as the named
+   * seam the session-open and model-switch paths already call, and the latch
+   * field stays for the session-entry shape.
+   */
+  function maybeJournalTierBarUnreachable(entry: OpencodeSessionEntry): void {
+    void entry;
   }
 
   /**
@@ -3392,24 +4893,169 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * window is authoritative, and the host's model catalog is consulted only to
    * name the window the new model declares.
    */
-  function observeModel(entry: OpencodeSessionEntry, model: unknown): void {
+  async function observeModel(entry: OpencodeSessionEntry, model: unknown): Promise<void> {
     const ref = modelProvenanceOf(model);
     if (ref === null) return;
+    /**
+     * ADR-0095 (design §2): a catalog that declares no window for the model is
+     * named once per session. The resolution is retried on later hooks (a
+     * `list`-only catalog answers empty at setup), so only the LINE is one.
+     */
+    const journalWindowUnresolved = (): void => {
+      if (entry.windowUnresolvedJournalled) return;
+      entry.windowUnresolvedJournalled = true;
+      journal('window-unresolved', {
+        sessionId: entry.sessionId, scope: 'session', model: ref,
+        reason: 'no-host-window-declared',
+        message: 'the host model catalog declared no context window for this model; '
+          + 'automatic tier passes stay off until one is configured',
+      });
+    };
     const previous = entry.observedModel;
-    if (previous !== null && sameModelRef(previous, ref)) return;
+    if (previous !== null && sameModelRef(previous, ref)) {
+      /**
+       * ISSUE-887 (B1): the same session and the same model still needs a
+       * window when the first hook saw an unresolved catalog. The early return
+       * must not pin that `null` for the session: retry the resolution, and
+       * record the window once the catalog answers. This is the initial
+       * resolution, not a cold boundary, so no baseline is armed.
+       */
+      if (tiered !== null && contextWindowTokens === null && entry.windowTokens === null
+        && options.resolveModelWindow !== undefined) {
+        const hostWindow = ref.provider === null || ref.model === null
+          ? null : await options.resolveModelWindow(ref);
+        if (hostWindow !== null && Number.isSafeInteger(hostWindow) && hostWindow > 0) {
+          entry.windowTokens = hostWindow;
+          entry.pruneTrigger.setWindowTokens(hostWindow);
+          entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+          // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of this
+          // window, so its T1 bar moves with the window in the same step.
+          applyPolicy(entry);
+          // A late answer for this model is still this model's window, so a
+          // later return to an earlier model must not look like a no-op.
+          entry.parametersDerivedFrom = ref;
+          journal('tier-window-resolved', {
+            sessionId: entry.sessionId, window: hostWindow, model: ref, source: 'model-catalog',
+          });
+          maybeJournalTierBarUnreachable(entry);
+        } else {
+          journalWindowUnresolved();
+        }
+      }
+      return;
+    }
     entry.observedModel = ref;
     const derivedFrom = entry.parametersDerivedFrom;
     if (derivedFrom === null) {
       entry.parametersDerivedFrom = ref;
+      /**
+       * ADR-0095 (design §2): the ladder needs a window, and the first context
+       * hook that names a model is where an absent configured window is
+       * resolved — once, from the host's catalog. The initial resolution is not
+       * a cold boundary: the latch is still fresh, so no baseline is armed.
+       * A `list`-only catalog answers asynchronously, so the seam is awaited.
+       */
+      if (tiered !== null && contextWindowTokens === null && entry.windowTokens === null
+        && options.resolveModelWindow !== undefined) {
+        const hostWindow = ref.provider === null || ref.model === null
+          ? null : await options.resolveModelWindow(ref);
+        if (hostWindow !== null && Number.isSafeInteger(hostWindow) && hostWindow > 0) {
+          entry.windowTokens = hostWindow;
+          entry.pruneTrigger.setWindowTokens(hostWindow);
+          entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+          // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of this
+          // window, so its T1 bar moves with the window in the same step.
+          applyPolicy(entry);
+          journal('tier-window-resolved', {
+            sessionId: entry.sessionId, scope: 'initial', window: hostWindow, ...ref,
+          });
+          maybeJournalTierBarUnreachable(entry);
+        } else {
+          journalWindowUnresolved();
+        }
+      }
       return;
     }
-    if (sameModelRef(derivedFrom, ref)) return;
+    // A return to an earlier model is only a no-op when its window is still
+    // established. With no window the destination must resolve again.
+    if (sameModelRef(derivedFrom, ref)
+      && !(tiered !== null && contextWindowTokens === null && entry.windowTokens === null)) {
+      return;
+    }
     const derivedBar = pruneThresholdTokens === null;
-    const stale = contextWindowTokens === null ? []
+    const stale = entry.windowTokens === null ? []
       : [...(derivedBar ? ['bar'] : []), 'window'];
     const hostWindow = options.resolveModelWindow === undefined
       || ref.provider === null || ref.model === null
-      ? null : options.resolveModelWindow(ref);
+      ? null : await options.resolveModelWindow(ref);
+    /**
+     * ADR-0095 (design §3): a tiered mount follows the routed model's window
+     * when the configured one is absent, and always re-arms the tier counters
+     * as a cold boundary — an established latch describes another model. The
+     * durable tier records (fold and summaries) stay: the raw history did not
+     * move, so their anchors still verify.
+     */
+    if (tiered !== null) {
+      if (contextWindowTokens === null && hostWindow !== null
+        && Number.isSafeInteger(hostWindow) && hostWindow > 0) {
+        const windowChanged = entry.windowTokens !== hostWindow;
+        entry.windowTokens = hostWindow;
+        entry.pruneTrigger.setWindowTokens(hostWindow);
+        // ADR-0106: the cap is a function of the window, so a switch that
+        // changes the window replaces it in the same step.
+        entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+        // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of the
+        // routed model's window, so the T1 bar moves with it in the same step.
+        applyPolicy(entry);
+        // The window and its derived values now describe this model, so a
+        // return to an earlier model is a real switch, not a no-op.
+        entry.parametersDerivedFrom = ref;
+        journal('tier-window-resolved', {
+          sessionId: entry.sessionId, scope: 'model-switch', window: hostWindow, ...ref,
+        });
+        // A different window has its own line: the earlier one judged other
+        // numbers, so the new window is judged on its own.
+        if (windowChanged) entry.tierBarUnreachableJournalled = false;
+        maybeJournalTierBarUnreachable(entry);
+      } else if (contextWindowTokens === null && options.resolveModelWindow !== undefined) {
+        // The old model's window is not this model's sizing: clear it so the
+        // automatic lane stays off until the destination resolves.
+        entry.windowTokens = null;
+        entry.pruneTrigger.setWindowTokens(null);
+        entry.pruneTrigger.setHostPointTokens(null);
+        applyPolicy(entry);
+        journalWindowUnresolved();
+      }
+      entry.pruneTrigger.noteColdBoundary();
+      /**
+       * ISSUE-921: the last billed row and the wire/local ratio behind it were
+       * produced by the model just left. Kept, the first reading under the new
+       * model consumes that row as if it were this model's, so the cold
+       * baseline and every later local reading are scaled by another model's
+       * ratio. Drop the revision and the ratio with it; the first reading is
+       * all local (scale 1), and the first fresh row under the new model
+       * re-learns the ratio.
+       */
+      entry.tiers = {
+        ...entry.tiers,
+        trigger: entry.pruneTrigger.snapshot(),
+        liveRevision: null,
+        wirePerLocal: null,
+      };
+      entry.persistTierState();
+    } else {
+      /**
+       * ISSUE-928: the single-tier latch describes a model too, so a model
+       * switch re-arms it cold and saves the snapshot, exactly as the tiered
+       * branch above does. The last host row was produced by the model just
+       * left, so it is dropped with the latch (ISSUE-921's rule, carried onto
+       * the single-tier reading).
+       */
+      entry.pruneTrigger.noteColdBoundary();
+      entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+      entry.persistTierState();
+      entry.meterRowStale = true;
+    }
     journal('model-change', {
       sessionId: entry.sessionId, from: previous, to: ref,
       /**
@@ -3421,18 +5067,251 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       stale,
       derivedFrom,
       parameters: {
-        window: { value: contextWindowTokens, derivedFrom },
+        window: { value: entry.windowTokens, derivedFrom },
         // An explicit bar is the operator's absolute count, not model-derived.
         bar: { value: entry.pruneTrigger.threshold,
           derivedFrom: derivedBar ? derivedFrom : null },
         skipAt: { value: entry.pruneTrigger.skipThreshold, derivedFrom },
+        postPassStopAt: { value: entry.pruneTrigger.postPassStopThreshold, derivedFrom },
       },
-      reason: contextWindowTokens === null
+      reason: entry.windowTokens === null
         ? 'no-window-configured'
         : (hostWindow === null ? 'no-host-window-declared' : 'window-not-re-derived'),
       hostSeam: options.resolveModelWindow === undefined ? 'absent' : 'model-catalog',
       ...(hostWindow === null ? {} : { hostWindow }),
     });
+  }
+
+  /**
+   * Design §6 cases 1, 2 and 4 (ISSUE-726, ISSUE-727): no record can carry
+   * these pending units on this request — the mount has no compaction seam at
+   * setup, the compaction model differed and the session stands down
+   * (`compaction-model-differs`, no more asks), or the record failed and no
+   * ask is due (`window-failed`; a landing ends that lane). Every pending unit
+   * applies on the request at its address, from its verdict on. The check
+   * is by address only (ADR-0089 decision 2): the bytes are read back at the
+   * one address the unit banks, and a unit whose bytes changed there
+   * (`unit-changed`) or whose address is gone (`no-longer-visible`) is named
+   * and never touched — a later call carrying the same arguments text stands
+   * at a different address and is never searched for. Under a
+   * `reasoning_content` refusal a reasoning unit applies no removal on a
+   * request, by name (design §3). The removal splices the caller's own array
+   * in place, the port's one-splice pattern; untouched messages keep reference
+   * equality (ISSUE-720). Returns true when at least one unit applied, so the
+   * caller re-derives the shipped snapshot. Never throws into the request
+   * path: the fold is pure, the journal is the only effect beside the splice.
+   */
+  function applyWindowFallbackOnRequest(
+    entry: OpencodeSessionEntry, messages: readonly OpencodeMessage[],
+    requestKind: 'step' | OpencodeRequestOnlyKind,
+  ): boolean {
+    const laneCase = sessionCompact === undefined ? 'no-seam'
+      : entry.windowAsk.stoodDown ? 'compaction-model-differs'
+      : entry.windowFailed ? 'window-failed' : null;
+    if (laneCase === null || entry.windowPending.length === 0) return false;
+    const removals = entry.windowPending.map(unit => ({ unit, label: unit.label ?? null }));
+    const result = applyWindowUnitRemovals(messages, removals,
+      { sessionId: entry.sessionId,
+        ...(entry.reasoningRouteRefused ? { reasoningRouteRefused: true } : {}) });
+    /**
+     * ISSUE-925: an applied reasoning unit is a removal with no record to carry
+     * its receipt, so the request ships the same receipt line the record lane's
+     * window writes (window.ts). The line ends on its recall id, so the model
+     * can restore the bytes; without it that id lived only in the journal.
+     */
+    const withReceipts = insertReasoningReceipts(result.messages, removals,
+      result.outcomes, entry.sessionId);
+    if (withReceipts !== messages) {
+      // The caller's array, by reference: the host reads this same object back
+      // after the hook, so the removal lands by one splice, as `commit()` does.
+      (messages as OpencodeMessage[]).splice(0, messages.length, ...withReceipts);
+    }
+    let applied = 0; let missing = 0; let changed = 0; let reasoningRefused = 0;
+    let keepDeleted = false;
+    for (const [unitId, outcome] of result.outcomes) {
+      if (outcome.kind === 'applied') {
+        applied += 1;
+        /**
+         * ISSUE-1004 / ADR-0101 decision 4: a unit this fallback applied stops
+         * being kept. A scope unit's removal travels `document.withheld`, never
+         * `document.removals`, so this is the site that deletes its keep row.
+         */
+        keepDeleted = entry.keptUnits.delete(unitId) || keepDeleted;
+      } else if (outcome.kind === 'no-longer-visible') missing += 1;
+      else if (outcome.kind === 'unit-changed') changed += 1;
+      else reasoningRefused += 1;
+    }
+    if (keepDeleted) entry.persistAskState();
+    journal('window-unavailable', { sessionId: entry.sessionId, requestKind, case: laneCase,
+      units: entry.windowPending.length, applied, missing, changed,
+      ...(reasoningRefused > 0 ? { reasoningRefused } : {}),
+      // The per-unit fields are the bench reader's contract (`fallbackAppliedOf`,
+      // ISSUE-767): the recall id and the byte length of each unit, through the
+      // same writer the landed line uses.
+      ...windowFallbackUnitFields(entry.windowPending) });
+    return applied > 0;
+  }
+
+  /**
+   * Design §6 case 3 (ISSUE-727): a landed unit whose original bytes stand at
+   * their address in this request's array — the host did not replay the
+   * record's window (a model switch or a host change). The bytes leave that
+   * request. On a primary request (`step`) the unit also returns to pending —
+   * it is moved, never banked again (the ISSUE-754 finding: a re-prepare at a
+   * new base revision the ledger refuses) — and the record ask's own trigger
+   * then decides: a new record only when the session's model changed. On a
+   * `compaction` or `generate` request (built from raw rows, so the bytes
+   * return on every ask) the bytes leave that request only: the unit stays
+   * landed, returns nothing to pending, and asks nothing. A unit whose bytes
+   * do not stand at the address is left alone — no line, no state move. The
+   * fold splices and journals exactly like the pending fallback. `landedBefore`
+   * narrows the fold to units landed before this firing started: a record the
+   * firing's own landing settle just landed gets its window replay's next
+   * request first (design §2 item 8), so the one request a lagging row raced
+   * is not read as the host refusing the window. `null` folds every landed
+   * unit. Returns the units it caught; an empty array means the case was not
+   * seen.
+   */
+  function applyLandedWindowFallbackOnRequest(
+    entry: OpencodeSessionEntry, messages: readonly OpencodeMessage[],
+    requestKind: 'step' | OpencodeRequestOnlyKind,
+    landedBefore: ReadonlySet<string> | null = null,
+  ): readonly PendingWindowUnit[] {
+    const candidates = landedBefore === null ? entry.windowLanded
+      : entry.windowLanded.filter(unit => landedBefore.has(unit.unitId));
+    if (candidates.length === 0) return [];
+    const result = applyWindowUnitRemovals(messages,
+      candidates.map(unit => ({ unit, label: unit.label ?? null })),
+      { sessionId: entry.sessionId,
+        ...(entry.reasoningRouteRefused ? { reasoningRouteRefused: true } : {}) });
+    const caught: PendingWindowUnit[] = [];
+    for (const [unitId, outcome] of result.outcomes) {
+      if (outcome.kind !== 'applied') continue;
+      const unit = entry.windowLanded.find(candidate => candidate.unitId === unitId);
+      if (unit !== undefined) caught.push(unit);
+    }
+    if (caught.length === 0) return [];
+    if (result.messages !== messages) {
+      (messages as OpencodeMessage[]).splice(0, messages.length, ...result.messages);
+    }
+    const returnedToPending = requestKind === 'step';
+    if (returnedToPending) {
+      const caughtIds = new Set(caught.map(unit => unit.unitId));
+      entry.windowPending.push(...caught);
+      entry.windowLanded = entry.windowLanded.filter(unit => !caughtIds.has(unit.unitId));
+      // ISSUE-1080: the durable landed fact follows the removal, so a restart
+      // cannot read a caught unit as landed again when its next record has
+      // not landed yet.
+      entry.persistAskState();
+    }
+    journal('window-not-replayed', { sessionId: entry.sessionId, requestKind,
+      returnedToPending, units: caught.length,
+      // The same per-unit fields as the landed line (ISSUE-767), for the units
+      // the host did not replay the window for.
+      ...windowFallbackUnitFields(caught) });
+    return caught;
+  }
+
+  /**
+   * ADR-0095 / ADR-0091 (design §1): the assistant message ids whose reasoning
+   * block an earlier T1 removed. A stripped block still counts toward the
+   * ladder's `keepReasoningTurns`, so the T2/T3 cut keeps recent turns whose
+   * reasoning left the request. Read off the record lane's pending and landed
+   * units by their reasoning node id (`oc:<session>:reason:<messageKey>`); a
+   * positional key names no host message id and adds nothing.
+   */
+  function reasoningMessageIdsOf(
+    entry: OpencodeSessionEntry,
+  ): ReadonlySet<string> | undefined {
+    const prefix = `${OPENCODE_NODE_PREFIX}:${entry.sessionId}:reason:`;
+    const ids = new Set<string>();
+    for (const unit of [...entry.windowPending, ...entry.windowLanded]) {
+      if (unit.kind !== 'assistant-reasoning') continue;
+      if (!unit.nodeId.startsWith(prefix)) continue;
+      const key = unit.nodeId.slice(prefix.length);
+      if (key.length === 0 || key.startsWith('pos:')) continue;
+      ids.add(key);
+    }
+    return ids.size === 0 ? undefined : ids;
+  }
+
+  /**
+   * ADR-0095 (design §4.6): the T3 prefix build's `session.generate` call,
+   * wrapped by the ask's existing deadline and interrupt seam — never a new
+   * timeout constant. A timeout, a mid-flight close and a host interrupt all
+   * end the wait with a named error, which `runOpencodeT3Summary` journals as
+   * `generate-error`; teardown drains the in-flight transform bounded by the
+   * declared deadline (or the close signal when the deadline is off), so
+   * `mount.close()` never hangs on a T3 call the host abandoned.
+   */
+  async function callT3Generate(
+    entry: OpencodeSessionEntry, prompt: string,
+  ): Promise<OpencodeGenerateOutput> {
+    const generate = options.askGenerate;
+    if (generate === undefined) {
+      throw new Error('cremator: the T3 summary needs the host session.generate seam');
+    }
+    let signalInterrupt: () => void = () => {};
+    const interrupted = new Promise<void>((resolve) => { signalInterrupt = resolve; });
+    const onInterrupt = (_reason: string): void => { signalInterrupt(); };
+    entry.askInterrupts.add(onInterrupt);
+    try {
+      const call = generate({ sessionID: entry.sessionId, prompt });
+      /**
+       * ISSUE-887: a timed-out or interrupted T3 call still lives in the host
+       * and can end a step after `t3InFlight` clears. It is counted exactly as
+       * `askOnce` counts an abandoned ask — with the same consumed-token
+       * settlement — so its late unstated row stays in the ask lane and never
+       * consumes a main `pendingEstimates` entry.
+       */
+      const abandon = (): void => {
+        entry.abandonedAsks += 1;
+        const settled = (): void => {
+          if (entry.abandonedAsksConsumed > 0) entry.abandonedAsksConsumed -= 1;
+          else entry.abandonedAsks -= 1;
+        };
+        void call.then(settled, settled);
+      };
+      const race = await askWithinDeadline(call, askTimeoutMs, closed, interrupted);
+      switch (race.status) {
+        case 'answered': return race.value;
+        case 'rejected': throw race.error;
+        case 'timeout':
+          abandon();
+          throw new Error(`the T3 summary produced no reply within ${String(askTimeoutMs)} ms`);
+        case 'closed':
+          throw new Error('the mount closed while the T3 summary ran');
+        case 'interrupted':
+          abandon();
+          throw new Error('the session was interrupted while the T3 summary ran');
+        default: throw new Error('the T3 summary did not answer');
+      }
+    } finally {
+      entry.askInterrupts.delete(onInterrupt);
+    }
+  }
+
+  /**
+   * ISSUE-932 / ISSUE-1067: the durable tier records no longer anchor the raw
+   * history — a host compaction landed with no event this process counted, or
+   * another server rewrote the session. Keeping the records would refuse on
+   * every later request with the ladder off for the rest of the session, so a
+   * refusal that cannot heal is treated as a cold boundary: the fold, summaries
+   * and keeps clear, the latch re-arms, and the cold write is journalled. Both
+   * unhealable refusals (`tier-anchor-moved`, and `invalid-span` whose anchors
+   * still match but whose span count does not) take this path; a later request
+   * replays the empty state and the ladder resumes. ISSUE-915: the rewrite
+   * also invalidates the recorded turn ordinals, so the mount's turn-end fact
+   * and the port's retained copy clear exactly as the native reset clears them.
+   */
+  function coldTierBoundary(entry: OpencodeSessionEntry, reason: string): void {
+    entry.pruneTrigger.noteColdBoundary();
+    entry.tiers = { ...emptyTierState(), trigger: entry.pruneTrigger.snapshot() };
+    entry.keptUnits.clear();
+    entry.persistAskState();
+    entry.completedThroughTurnOrdinal = null;
+    entry.port.clearCompletedTurnFact?.();
+    journal('tier-cold-boundary', { sessionId: entry.sessionId, reason });
   }
 
   /**
@@ -3473,9 +5352,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (entry.requestOnlyGate !== null) {
       try { await entry.requestOnlyGate; } catch { /* the lane settles, never rejects */ }
     }
-    // ISSUE-432: observe the request's model before any early return, so a
-    // switch is named even when this hook is otherwise skipped.
-    observeModel(entry, context?.model);
+    /**
+     * ISSUE-432 / ISSUE-917: observe the request's model before the skip
+     * returns below. A switch made while an ask, a T3 summary or an abandoned
+     * generate request re-enters this hook is named on THIS firing, not one
+     * boundary late. The observation has its own fail-open block: a throw from
+     * the resolver is journalled and the hook continues exactly as it would
+     * have without the observation.
+     */
+    try {
+      await observeModel(entry, context?.model);
+    } catch (error) {
+      journal('transform-error', { sessionId,
+        message: error instanceof Error ? error.message : String(error) });
+    }
     /**
      * A host whose transient `session.generate` request re-enters this hook
      * must not run an at-rest or prune pass over the generate request's array:
@@ -3485,6 +5375,15 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      */
     if (entry.askInFlight) {
       journal('transform', { sessionId, reason: 'ask-in-flight' });
+      return;
+    }
+    /**
+     * ADR-0095 (design §5): the ladder's own T3 `session.generate` request can
+     * re-enter this hook too. While it is in flight the outgoing array is that
+     * request's prefix, not the turn's context, so no pass may run over it.
+     */
+    if (entry.t3InFlight !== null) {
+      journal('transform', { sessionId, reason: 't3-in-flight' });
       return;
     }
     /**
@@ -3501,10 +5400,17 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         messageCount: messages.length, reason: 'ask-request' });
       return;
     }
+    /**
+     * ADR-0095 (design §5): the T3 prefix must describe the array the LAST
+     * request shipped — the surface the model saw. The compaction hook reads
+     * `entry.lastMessages`; this assignment re-points it at this turn's array,
+     * which in tiered mode the finally keeps as the shipped copy.
+     */
     entry.lastMessages = messages;
     entry.lastPrefix = requestPrefixOf(context ?? {});
     const prefix = entry.lastPrefix;
     entry.stepAskFired = false;
+    entry.queueArmedThisStep = false;
     // The previous request's shipped nodes are this turn's eligibility; nothing
     // that first appears in this array is tableable or applicable yet.
     promoteShippedNodes(entry);
@@ -3527,6 +5433,127 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      */
     let shippedRevision: string | null = null;
     try {
+      /**
+       * ADR-0095 (design §4.1–§4.6): the tiered ladder, before the at-rest pass.
+       * Replay first — the durable fold and summaries are grafted onto the
+       * host's rebuilt array by verified anchors, idempotently — then the
+       * ladder measures and observes the trigger ONCE; a crossing is a
+       * request-time tier 1, and T2 / T3 run only at the host compaction hook
+       * (ADR-0099 decision 6, ADR-0103). A replay the anchors refuse refuses
+       * the ladder whole: the request ships raw and the ladder observes
+       * nothing. A replay splice re-renders before the at-rest pass, so the
+       * observation below describes the array that ships.
+       */
+      let tierOutcome: TierBoundaryOutcome | null = null;
+      if (tiered !== null) {
+        const replay = replayTierState(messages, entry.tiers);
+        let ladderRefused = false;
+        if (!replay.ok) {
+          ladderRefused = true;
+          journal('tier-replay-refused', {
+            sessionId, reason: replay.reason, detail: replay.detail,
+          });
+          /**
+           * ISSUE-932 / ISSUE-1067: a refusal whose record can never match a
+           * later request cannot heal. `tier-anchor-moved` (an anchor is gone
+           * or moved) and `invalid-span` (both anchors match but the raw count
+           * between them does not) both describe a surface the host no longer
+           * serves, so every later request would refuse and the ladder would
+           * stay off for the rest of the session. Clear them as a cold
+           * boundary; this request still ships raw, the next one resumes on the
+           * fresh state.
+           */
+          if (replay.reason === 'tier-anchor-moved' || replay.reason === 'invalid-span') {
+            coldTierBoundary(entry, replay.reason);
+          }
+        } else if (replay.applied) {
+          (messages as OpencodeMessage[]).splice(0, messages.length, ...replay.messages);
+        }
+        if (!ladderRefused) {
+          if (entry.deferredApply) {
+            /**
+             * ADR-0095 (design §4.4): a pending idle/command verdict applies on
+             * THIS request, so the array still carries the bytes that apply will
+             * remove. The ladder observes nothing here (`tier-deferred`); its
+             * trigger reading would consume a crossing for a surface that is
+             * about to change.
+             */
+            journal('tier-deferred', { sessionId,
+              reason: 'a deferred apply is this pass; the ladder observes nothing until it '
+                + 'settles' });
+          } else {
+            const wire = tierWireFields(entry.meter.latest(), entry.tiers.liveRevision);
+            const queuedBeforeBoundary = entry.tiers.trigger.t2Queued;
+            let observedAtLine = false;
+            const outcome = await evaluateAndApplyTierBoundary({
+              sessionId,
+              messages: messages as OpencodeMessage[],
+              tiers: entry.tiers,
+              windowTokens: entry.windowTokens,
+              pruneTrigger: entry.pruneTrigger,
+              wireTokens: wire.wireTokens,
+              ...(wire.wireRowStale === true ? { wireRowStale: true } : {}),
+              wireLocalEstimate: entry.lastShippedLocalEstimate,
+              currentRevision: entry.lastShippedRevision,
+              persistTiers: (next) => {
+                if (!entry.tiers.trigger.t2Queued && next.trigger.t2Queued) {
+                  entry.queueArmedThisStep = true;
+                  /**
+                   * ADR-0105 decision 3 / ISSUE-1173: mark the fresh arm in
+                   * the same durable write that records the queue, so a crash
+                   * or a restart cannot restore a queued tier 2 that no hook
+                   * is allowed to serve. Mutating `next` keeps the boundary's
+                   * own returned snapshot (and therefore `outcome.tiers`)
+                   * carrying the marker.
+                   */
+                  (next as { t2ArmUnserved?: boolean }).t2ArmUnserved = true;
+                }
+                entry.tiers = next;
+                entry.persistTierState();
+              },
+              journal: (kind, fields) => {
+                /** A reading at or above the line is the host point due. */
+                if (kind === 'prune-threshold'
+                  && fields['t2Queued'] === true
+                  && typeof fields['estimatedTokens'] === 'number'
+                  && typeof fields['skipAt'] === 'number'
+                  && fields['estimatedTokens'] >= fields['skipAt']) {
+                  observedAtLine = true;
+                }
+                journal(kind as OpencodeJournalKind, fields);
+              },
+            });
+            if ((!queuedBeforeBoundary || observedAtLine)
+              && outcome.tiers.trigger.t2Queued) {
+              entry.queueArmedThisStep = true;
+              if (outcome.tiers.t2ArmUnserved !== true) {
+                entry.tiers = { ...outcome.tiers, t2ArmUnserved: true };
+                entry.persistTierState();
+              } else {
+                entry.tiers = outcome.tiers;
+              }
+            } else {
+              entry.tiers = outcome.tiers;
+            }
+            tierOutcome = outcome;
+            /**
+             * ISSUE-915: a splice replaces at least one raw turn, so the
+             * turn ordinals of the array rebuilt from it no longer match the
+             * turn-end fact an idle recorded before the splice. Left standing,
+             * the snapshot clamp raises that fact to the post-splice current
+             * turn — the LIVE turn — and the closed-episode lane evicts that
+             * turn's error and miss bodies. Clear the mount's copy and the
+             * port's retained copy, exactly as a native compaction does
+             * (ISSUE-362, ISSUE-496); the next projection falls back to its own
+             * `currentTurn - 1`.
+             */
+            if (outcome.spliced) {
+              entry.completedThroughTurnOrdinal = null;
+              entry.port.clearCompletedTurnFact?.();
+            }
+          }
+        }
+      }
       let observed = observeRequest(messages);
       // The event id names the request's content and how many times that content
       // has already been rewritten. This host rebuilds every request from its own
@@ -3553,6 +5580,23 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       // ISSUE-495: the at-rest pass's own `applied` row is durable from here.
       if (result.status === 'applied') entry.collectSettledReceipt(result.intentId);
       /**
+       * ISSUE-1098: an at-rest pass that removed bytes invalidates the parked
+       * host row (ISSUE-816's rule; the dsh drop at `src/plugin.ts:6600-6608`).
+       * The row names the surface before the removal, and this boundary's
+       * single-tier depth reading below would take it as the depth the pass
+       * left. A seal-only apply removes no bytes, so the host row stays the
+       * bar's steady-state source (ISSUE-092).
+       */
+      if (result.status === 'applied' && (result.removedBytes ?? 0) > 0) {
+        entry.meterRowStale = true;
+      }
+      /**
+       * The landed units this firing started with: its own landing settle may
+       * land more mid-firing, and those wait for their window replay's next
+       * request before case 3 reads them (ISSUE-727).
+       */
+      const landedBefore = new Set(entry.windowLanded.map(unit => unit.unitId));
+      /**
        * The prune pass: the depth reading, the table when the latch crossed,
        * and the document. L1 and the dedupe run on every rebuild while their
        * removals are banked or a stored verdict exists, because the host
@@ -3566,11 +5610,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
          * applying them would record receipts for the pre-ask array. They are
          * dropped by name and their units released; the banked ledger index
          * still re-applies any removal an earlier apply already landed.
+         * ISSUE-814 (ISSUE-509): an APPLIED partial removal is not dropped.
+         * Only its retained verdict re-emits the lines it kept, so dropping it
+         * would put the whole body back on the next request. It stays, and the
+         * line-level removal keeps applying. Whole-unit verdicts are dropped
+         * as before: the ledger re-applies a whole unit itself.
          */
         if (entry.askVerdicts.size > 0 && entry.verdictGeneration !== null
-          && entry.verdictGeneration !== entry.compactionGeneration) {
-          const droppedUnits = [...entry.askVerdicts.keys()];
+          && entry.verdictGeneration !== entry.hostCompactionGeneration) {
           const verdictGeneration = entry.verdictGeneration;
+          const appliedPartial = appliedPartialVerdictUnitIds(
+            entry, appliedPartialNodeIds(entry));
+          const droppedUnits = [...entry.askVerdicts.keys()]
+            .filter(unitId => !appliedPartial.has(unitId));
           for (const unitId of droppedUnits) {
             entry.askVerdicts.delete(unitId);
             entry.askedUnitIds.delete(unitId);
@@ -3578,11 +5630,13 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             entry.refusedRetriedUnitIds.delete(unitId);
           }
           entry.verdictGeneration = null;
-          journal('compaction-stale', { sessionId,
-            generation: entry.compactionGeneration, verdictGeneration,
-            unitIds: droppedUnits, count: droppedUnits.length,
-            reason: 'a host compaction landed between the ask and its apply, so the stored '
-              + 'verdicts name an array that no longer exists; no receipt is recorded for it' });
+          if (droppedUnits.length > 0) {
+            journal('compaction-stale', { sessionId,
+              generation: entry.hostCompactionGeneration, verdictGeneration,
+              unitIds: droppedUnits, count: droppedUnits.length,
+              reason: 'a host compaction landed between the ask and its apply, so the stored '
+                + 'verdicts name an array that no longer exists; no receipt is recorded for it' });
+          }
         }
         /**
          * A stored `forgetall` from an idle or `/cremate` fire applies in this
@@ -3598,7 +5652,16 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         const post = observeRequest(messages);
         const crossed = deferred
           ? false
-          : (entry.pruneTrigger.enabled ? observeDepth(entry, post, prefix) : true);
+          /**
+           * ADR-0095 (design §3, §4.7): the ladder is the only caller of the
+           * trigger's tiered observation, so the classic depth reading never
+           * runs beside it — a T2/T3 decision must never read as a T1 crossing
+           * and no T2->T3 double-fire is possible. A tiered pass that could not
+           * take a reading (no window, un-anchored array) crosses nothing.
+           */
+          : (tiered !== null
+            ? tierOutcome?.t1Crossed === true
+            : (entry.pruneTrigger.enabled ? observeDepth(entry, post, prefix) : true));
         /**
          * A seeded applied-plan row means a prior process banked a removal the
          * host's rebuilt array still carries; the pass must run below the bar so
@@ -3621,6 +5684,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               askedUnitIds: entry.askedUnitIds,
               round: entry.passRound,
               classes: entry.dedupeClasses,
+              ...(entry.askScope === undefined ? {} : { scope: entry.askScope }),
               appliedPlans: entry.appliedPlans,
               // ISSUE-509: the session's first table ask states 70 percent, every
               // later one 40. The count is durable, so a resumed segment states 40.
@@ -3648,6 +5712,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             outcome = sent.outcome;
             answers = sent.answers;
             entry.stepAskFired = outcome === 'fired';
+            if (entry.stepAskFired) entry.queueArmedThisStep = true;
           } else if (unitClaimSuppressed(batch)) {
             outcome = 'claimed-unit';
           }
@@ -3695,14 +5760,50 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             if (noSend
               && (entry.seenNodeIds.size === 0 || buildThrew || standdown !== null)) {
               entry.pruneTrigger.notePassSkipped();
+            } else if (tiered !== null && tierOutcome?.t1Crossed === true) {
+              // ADR-0095 (design §4.7): a T1 pass completed. The next reading is
+              // its post-removal baseline, which tests the 45 percent soft line
+              // for a T2 escalation; `notePassCompleted` would report an
+              // ordinary pass instead.
+              entry.pruneTrigger.noteT1Completed();
+              // ISSUE-1099: a pass that ended drops the row it read (ISSUE-816's
+              // rule; dsh's pass-finally drop at `src/plugin.ts:5969-5977`), so
+              // the next observation falls back to the reduced surface.
+              entry.meterRowStale = true;
             } else {
               entry.pruneTrigger.notePassCompleted();
+              entry.meterRowStale = true;
             }
           }
         }
         let deferredRemoved = false;
+        // The pending units this firing banked (ADR-0089 decision 1): the one
+        // ask trigger beside a model change. Filled by the apply's `onWithheld`.
+        const bankedThisFiring: PendingWindowUnit[] = [];
         if (batch !== null) {
           const snap = observeRequest(messages);
+          /**
+           * ADR-0089 decision 6 (ISSUE-725): an `ended` whose row could not be
+           * read back as ours leaves the state `requested`; the next `context`
+           * firing reads the row again before anything else (design §2 item 8).
+           * ISSUE-753 (a): that read-back is the firing's first step — above
+           * the apply and the banking — so a unit banked in this firing is
+           * never named by the record's landed line: the landing moves only
+           * what the record's window carried.
+           * A `landed` verdict here journals the same `window-applied`/
+           * `window-unchanged` line the event path would have; a `host`,
+           * `running` or `unconfirmed` verdict leaves the state as it stands
+           * (ISSUE-814: no `ended` is at hand here, so a landed row lands
+           * whatever stands above it).
+           */
+          if (entry.windowAsk.recordId !== null) {
+            try {
+              await settleWindowRecordLanding(entry);
+            } catch (error) {
+              journal('ask-error', { sessionId, origin: 'step', stage: 'window-landing',
+                message: error instanceof Error ? error.message : String(error) });
+            }
+          }
           // ISSUE-423: the apply window. A compaction that ends while this
           // apply runs defers its latch re-arm instead of clearing the baseline
           // the apply is still measuring against.
@@ -3711,14 +5812,48 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             deferredRemoved = await applyOpencodeAskVerdicts({
               entry, messages, snapshot: snap, plan: batch.plan, answers,
               bankedRows: batch.bankedRows,
-              window: contextWindowTokens
+              window: entry.windowTokens
                 ?? Math.max(1, estimateRequestTokens(estimateMeter, snap, prefix)),
-              hostWindow: contextWindowTokens,
+              hostWindow: entry.windowTokens,
               journal,
+              // ADR-0088 (ISSUE-719): each withheld `forgetall` on the two
+              // scope kinds is banked as a pending unit with its exact bytes,
+              // read from this fire's own snapshot. The reasoning kind's flag
+              // rides in once the host's `session.step.failed` event sees a
+              // refusal naming `reasoning_content` (ISSUE-848, ADR-0088).
+              onWithheld: async (outcome) => {
+                // The merge re-emits every stored withheld verdict on each
+                // rebuilt request (`wanted` carries `entry.askVerdicts`). A
+                // verdict whose unit is already pending banks no second copy:
+                // the ledger commits one intent per unit and bytes, and a
+                // re-prepare at a new base revision would conflict — and an
+                // aborted prepare would take the genuinely new units down
+                // with it. A landed unit is equally never banked again
+                // (ISSUE-754 finding): its stored verdict re-emits as a no-op
+                // until the apply's strike drop releases it. Only what is new
+                // banks here; it is also the one ask trigger beside a model
+                // change (design §2 item 3).
+                const fresh = outcome.withheld.filter(verdict => !entry.windowPending
+                  .some(unit => unit.unitId === verdict.unitId)
+                  && !entry.windowLanded.some(unit => unit.unitId === verdict.unitId));
+                if (fresh.length === 0) return;
+                const banked = await preparePendingWindowUnits({
+                  sessionId, ledger: entry.ledger, baseRevision: snap.revision,
+                  nowMs: clock.nowMs,
+                  withheld: fresh, answers: outcome.answers, units: outcome.units,
+                  scopeNodes: snap.scopeNodes, journal,
+                  ...(entry.reasoningRouteRefused ? { reasoningRouteRefused: true } : {}),
+                });
+                entry.windowPending.push(...banked);
+                bankedThisFiring.push(...banked);
+              },
               // ADR-0073: the applied removals are published from inside the
               // apply, so a menu part hears about them exactly when the engine
               // landed them, and only for removals new to this apply.
               onApplied: ({ removals, bytes }) => {
+                // ISSUE-1170: the pass's engine removed bytes are tier 1's raw
+                // contribution; generated bytes have no carrier component.
+                entry.addCrematedBytes(t1CrematedDelta(bytes));
                 emitRpcEvent(CREMATE_RPC_EVENT_APPLIED, {
                   [CREMATE_RPC_FIELD_SESSION_ID]: sessionId,
                   [CREMATE_RPC_FIELD_REMOVALS]: removals,
@@ -3733,6 +5868,42 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           } finally {
             entry.applyInFlight = false;
             settleCompactionRearm(entry);
+          }
+          /**
+           * ADR-0089 decision 1 (ISSUE-722): right after the verdicts are
+           * read, the mount asks for one record with `delivery: "steer"` and a
+           * new id, carrying every pending unit of the session. One firing
+           * asks at most once; a unit that came back to pending is by itself
+           * no reason to ask. `/cremate` and idle verdicts reach this ask
+           * through the deferred apply at the next step transform, where they
+           * are banked — the same path, one boundary later. A throw is
+           * journaled and never fails the request.
+           */
+          if (entry.windowPending.length > 0) {
+            try {
+              const ask = await askWindowRecord({
+                sessionId, model: modelKeyOf(entry.observedModel),
+                pending: entry.windowPending, newlyBanked: bankedThisFiring,
+                scopeNodes: snap.scopeNodes, state: entry.windowAsk,
+                ...(sessionCompact === undefined ? {} : { sessionCompact }),
+                newRecordId: mintRecordId, journal,
+              });
+              if (ask.closed.length > 0) {
+                // A closed unit is not asked again (design §2 item 4). Its
+                // stored verdict is already gone — the apply's row drop
+                // removes the verdict of a unit the current plan no longer
+                // cuts, which is every changed or missing address — so
+                // dropping the pending unit here cannot resurrect on a later
+                // rebuilt request, and the ledger's banked row stays
+                // recallable.
+                const closedIds = new Set(ask.closed.map(unit => unit.unitId));
+                entry.windowPending = entry.windowPending
+                  .filter(unit => !closedIds.has(unit.unitId));
+              }
+            } catch (error) {
+              journal('ask-error', { sessionId, origin: 'step', stage: 'window-ask',
+                message: error instanceof Error ? error.message : String(error) });
+            }
           }
         }
         /**
@@ -3767,7 +5938,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
            * The drop does not complete the pass: the latch keeps evaluating
            * from the fire reading.
            */
-          const failed = verdictsRemain && !deferredRemoved;
+          /**
+           * ISSUE-1071: a pass that banked a withheld unit made its progress
+           * even when it removed no bytes; counting it as a failed apply would
+           * drop the restored verdicts on the very transform that re-banked
+           * them after a restart.
+           */
+          const failed = verdictsRemain && !deferredRemoved
+            && bankedThisFiring.length === 0;
           let dropped = false;
           if (failed) {
             entry.deferredFailures += 1;
@@ -3781,6 +5959,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               }
               entry.deferredApply = false;
               entry.deferredFailures = 0;
+              entry.deferredT1Pass = false;
               dropped = true;
               journal('ask-error', {
                 sessionId, origin: 'step', stage: 'deferred-drop',
@@ -3796,7 +5975,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             entry.deferredFailures = 0;
           }
           if (!dropped && entry.pruneTrigger.enabled && (deferredRemoved || committed)) {
-            entry.pruneTrigger.notePassCompleted();
+            // ISSUE-1000 (OpenCode half): a deferred apply that completes a
+            // manual `/cremate` pass is that pass's completion, so in tiered
+// mode it reports as a T1 pass and tests the T2 line.
+            if (entry.deferredT1Pass && tiered !== null) {
+              entry.pruneTrigger.noteT1Completed();
+            } else {
+              entry.pruneTrigger.notePassCompleted();
+            }
+            // ISSUE-1099: the completed deferred pass drops the row it read, the
+            // same pass-end rule the step lane takes (ISSUE-816; the dsh drop at
+            // `src/plugin.ts:5969-5977`).
+            entry.meterRowStale = true;
+            entry.deferredT1Pass = false;
           }
         } else if (batch !== null) {
           /**
@@ -3806,7 +5997,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
            * later transform retries the same removal forever.
            */
           const verdictsRemain = entry.askVerdicts.size > 0;
-          if (verdictsRemain && !deferredRemoved) {
+          // ISSUE-1071: a banking pass is progress, not a failure (see the
+          // deferred branch above); the same counter serves both lanes.
+          if (verdictsRemain && !deferredRemoved && bankedThisFiring.length === 0) {
             entry.deferredFailures += 1;
             if (entry.deferredFailures >= 2) {
               const droppedUnits = [...entry.askVerdicts.keys()];
@@ -3832,13 +6025,49 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         }
         // ISSUE-409: any drop this pass made (a stale compaction, a deferred
         // give-up) is durable, so the next mount neither replays nor blocks.
+        // ADR-0095 (design §4.7, §6): once the step's T1 pass has settled (or a
+        // deferred pass completed), the durable trigger snapshot follows, and
+        // `persistAskState` writes both facts in one atomic publish.
+        // ISSUE-928: the latch is saved in single-tier mode too. The tiered path
+        // carries the same snapshot in the atomic ask+tier write; a single-tier
+        // mount keeps the two writes apart so a bad tier record cannot refuse
+        // the ask identity's own write.
+        entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+        if (tiered === null) entry.persistTierState();
         entry.persistAskState();
       }
-      // The estimate belongs to the array that will actually ship: a commit
-      // changed it, so re-derive instead of describing the pre-commit bytes.
-      const shipped: SessionSnapshot = committed
+      // Design §6 cases 1, 2 and 4 (ISSUE-726, ISSUE-727): on a session whose
+      // record route cannot carry the pending units on this request (no seam,
+      // stood down, or a failed record with no ask due) the pending units
+      // apply here at their addresses — the host rebuilds every request, so
+      // the standing verdict must be re-applied here even when no pass ran.
+      // Case 3 (ISSUE-727) reads the landed units on the same request: bytes
+      // standing at their address are the host not replaying the window; they
+      // leave this request and return to pending.
+      const fallbackApplied = applyWindowFallbackOnRequest(entry, messages, 'step');
+      const replayApplied =
+        applyLandedWindowFallbackOnRequest(entry, messages, 'step', landedBefore).length > 0;
+      // The estimate belongs to the array that will actually ship: a commit or
+      // a fallback changed it, so re-derive instead of describing the
+      // pre-change bytes.
+      const shipped: SessionSnapshot = committed || fallbackApplied || replayApplied
         ? observeRequest(messages) : await entry.port.snapshot();
       shippedRevision = shipped.revision;
+      /**
+       * ADR-0095 (design §4.8): the shipped revision is the one the next step
+       * row's wire reading belongs to; `feedStepEnded` stamps it onto the tier
+       * state. Nothing writes `tiers.liveRevision` here — the meter's latest
+       * reading is still the PREVIOUS request's until that row arrives.
+       */
+      entry.lastShippedRevision = shipped.revision;
+      /**
+       * ADR-0095 (design §4.3): the wire reading this revision's step row will
+       * produce divides by the local estimate of the array the meter measured.
+       * Take it here, from the exact array that ships, so a later pass builds
+       * its own estimate but never rewrites this denominator.
+       */
+      entry.lastShippedLocalEstimate = tiered === null
+        ? null : estimateMessagesTokens(messages);
       // The array that ships is the request the model receives, so its nodes
       // become eligible at the next transform (ADR-0054 decision 7).
       recordShippedNodes(entry, shipped);
@@ -3864,6 +6093,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       journal('transform-error', { sessionId,
         message: error instanceof Error ? error.message : String(error) });
     } finally {
+      // ADR-0095 (design §4.8): in tiered mode the exact array that shipped is
+      // kept as a copy, so the next T3 prefix is sliced from what the model
+      // actually saw and a later in-place splice of the host's rebuilt array
+      // cannot rewrite history the prefix names. Off, the array stays by
+      // reference, exactly as before.
+      if (tiered !== null) entry.lastMessages = [...messages];
       // ADR-0076: the array the host ships is saved whether the pass succeeded
       // or not, so a restart can still run the manual pass over it.
       persistRequest(entry, sessionId, messages, shippedRevision);
@@ -3892,6 +6127,1121 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * open storage. The shared port is put back on the array the normal lanes
    * hold before this returns, so a later idle observes its own array.
    */
+  /**
+   * Sets the `compaction` hook's `result` slot when the running compaction is
+   * the record this mount asked for (ADR-0089 decisions 3 and 4; ISSUE-723).
+   * The claim is the flag the ask set right before its `compact` call, taken
+   * here once, else the newest row read (probe decision delta 1 — never the
+   * started event, whose order flips at a fresh-run boundary). For the record
+   * it asked for `result` is always set — the window when the hook's model is
+   * the session's current model (never the model that judged the unit) and at
+   * least one unit stands at its address, else the array unchanged — because
+   * an unset `result` would make the host summarize. Every refusal is named
+   * on the record id the ask carried (ISSUE-724): `session-model-unknown`
+   * (ISSUE-754 — an unknown model is not a difference; no standdown),
+   * `compaction-model-differs`, `unit-changed`, `no-longer-visible`,
+   * `no-pending-units`, or an error thrown inside the mount. The window is built from the array as the hook
+   * received it, before the request-only pass below changes it (design §2,
+   * Window rules). Never throws: a session hook cannot fail a request
+   * (design §2 item 6).
+   */
+  async function setOwnWindowRecordResult(
+    entry: OpencodeSessionEntry, input: OpencodeSessionContext,
+  ): Promise<boolean> {
+    const claim: WindowRecordClaim = await claimOwnWindowRecord({
+      sessionId: entry.sessionId, state: entry.windowAsk,
+      ...(sessionContext === undefined ? {} : { sessionContext }),
+    });
+    if (!claim.ours) return false;
+    // The host reads this slot off the same object after the hook; the
+    // adapter type holds it readonly, so the write is named here.
+    const slot = input as { result?: unknown };
+    const arrayUnchanged = (): Record<string, unknown> => ({
+      summary: '',
+      native: { messages: JSON.parse(JSON.stringify(input.messages)) },
+      metadata: { racoonsWindow: 'unchanged' },
+    });
+    // A refusal that leaves the record without one placed unit is terminal
+    // for the record (ISSUE-724): the asked flag goes down — the claim took
+    // it, this names it — and the record id stays behind the refused mark
+    // until the record's own `ended` lands it as `window-unchanged`
+    // (ADR-0088 decision 5.2, ISSUE-753): the mark bars a re-claim off the
+    // row read and a new ask until then, so a later firing can never set
+    // `result` for the refused record again. The units a refusal leaves keep
+    // their pending state; only the asked flag closes here.
+    const closeClaim = (): void => {
+      entry.windowAsk.askedRecordId = null;
+      entry.windowAsk.refusedRecordId = entry.windowAsk.recordId;
+      entry.windowAsk.requested = false;
+    };
+    try {
+      const hookModel = modelProvenanceOf(input.model);
+      if (entry.observedModel === null || hookModel === null) {
+        // ISSUE-754: an unknown model is not a difference — this firing cannot
+        // compare, so it journals the line by name and answers the unchanged
+        // array. Only the claim closes (ISSUE-724): the units stay pending and
+        // no standdown marks a session that never compared, so a later firing
+        // with both models known asks again.
+        journal('window-refused', { sessionId: entry.sessionId, recordId: claim.recordId,
+          way: claim.way, reason: 'session-model-unknown',
+          ...(hookModel === null ? {} : { hookModel }),
+          ...(entry.observedModel === null ? {} : { sessionModel: entry.observedModel }) });
+        closeClaim();
+        slot.result = arrayUnchanged();
+        return true;
+      }
+      if (!sameModelRef(hookModel, entry.observedModel)) {
+        // The row would name a model the session never uses, so its window
+        // would never replay (design §2 item 7). The session stays on the
+        // request-only path and asks no more, from then on (design §6
+        // case 2); the unchanged array already keeps the host from
+        // summarizing.
+        journal('window-refused', { sessionId: entry.sessionId, recordId: claim.recordId,
+          way: claim.way, reason: 'compaction-model-differs',
+          hookModel, sessionModel: entry.observedModel });
+        entry.windowAsk.stoodDown = true;
+        closeClaim();
+        slot.result = arrayUnchanged();
+        return true;
+      }
+      if (entry.windowPending.length === 0) {
+        // The record the host admitted carries no unit: nothing was pending
+        // at the boundary (design §2 item 6 — the window needs at least one
+        // unit standing at its address).
+        journal('window-refused', { sessionId: entry.sessionId, recordId: claim.recordId,
+          way: claim.way, reason: 'no-pending-units' });
+        closeClaim();
+        slot.result = arrayUnchanged();
+        return true;
+      }
+      const built = buildStoredRemovalWindow(input.messages,
+        entry.windowPending.map(unit => ({ unit, label: unit.label ?? null })),
+        // ISSUE-848: under the refusal the reasoning kind's route is closed,
+        // so the fold refuses those units by name and the record carries the
+        // arguments units only.
+        { sessionId: entry.sessionId,
+          ...(entry.reasoningRouteRefused ? { reasoningRouteRefused: true } : {}) });
+      // The landed line's per-unit receipt bytes (ISSUE-755): what this build
+      // placed, keyed by unit id, until the next build replaces it.
+      entry.windowReceiptBytes = new Map<UnitId, number>(built.receiptBytes);
+      // Each unit the fold could not place is refused by name and closed —
+      // never asked again (design §2 item 7). A unit that applied stays
+      // pending until the landed path reads the record's row back (design
+      // §2 item 8); the record carries the window either way.
+      const closedIds = new Set<string>();
+      for (const [unitId, outcome] of built.outcomes) {
+        if (outcome.kind === 'applied') continue;
+        const unit = entry.windowPending.find(candidate => candidate.unitId === unitId);
+        closedIds.add(unitId);
+        journal('window-refused', { sessionId: entry.sessionId, recordId: claim.recordId,
+          way: claim.way, reason: outcome.kind, unitId,
+          ...(unit === undefined ? {} : { nodeId: unit.nodeId, kind: unit.kind }) });
+      }
+      if (closedIds.size > 0) {
+        entry.windowPending = entry.windowPending
+          .filter(unit => !closedIds.has(unit.unitId));
+      }
+      const applied = [...built.outcomes.values()]
+        .some(outcome => outcome.kind === 'applied');
+      if (!applied) {
+        // Not one unit stands at its address: the record carries nothing, so
+        // it can never replay a removal — the claim closes with it.
+        closeClaim();
+        slot.result = arrayUnchanged();
+        return true;
+      }
+      slot.result = { summary: built.summary, native: { messages: built.window },
+        metadata: { racoonsWindow: 'stored-removal' } };
+      // The steer apply's own line (ISSUE-776): the removals and receipts ride
+      // this record from here, but its landing line (`window-applied`) can
+      // lie outside a run's window, so the line carries the same per-unit
+      // fields the landing would — the pending list holds exactly the units
+      // this build placed (the refusals were filtered above) and the build's
+      // own receipt bytes, through the same writer the landing uses.
+      journal('window-steer-applied', { sessionId: entry.sessionId, recordId: claim.recordId,
+        units: windowLandedUnits(entry.windowPending, built.receiptBytes) });
+      return true;
+    } catch (error) {
+      journal('window-refused', { sessionId: entry.sessionId, recordId: claim.recordId,
+        way: claim.way, reason: 'error',
+        message: error instanceof Error ? error.message : String(error) });
+      closeClaim();
+      slot.result = arrayUnchanged();
+      return true;
+    }
+  }
+
+  /**
+   * ADR-0089 decision 6 (ISSUE-725): the record landed. A `stored-removal`
+   * window's units become applied — they leave `windowPending` for
+   * `windowLanded`, and their stored verdicts settle with them, so a later
+   * apply never banks a landed unit again (the ledger would refuse the second
+   * prepare at a new base revision). The durable unit claims stay: a asked
+   * unit is never tabled again, so the landing cannot re-ask its own units.
+   * ISSUE-1080: the landed units are durable too (the same record's
+   * `windowLanded`), because the claim outlives the memory that says the
+   * removal was applied; a restart must not read a claimed unit as still
+   * owing its record.
+   * An `unchanged` record — every refusal answers the unchanged array —
+   * carried no window: its units stay pending with their verdicts, askable
+   * again only by the normal triggers. Either way the ask state clears with
+   * the asked flag, so a later firing asks nothing until a new pending unit
+   * arrives or the session's model changes (design §2 items 3 and 8). The
+   * cause is the row's own `metadata.racoonsWindow`. A landing also ends the
+   * case-4 lane: the units left pending for `windowLanded`, whose bytes case
+   * 3 reads by address (ISSUE-727).
+   */
+  function landWindowRecord(
+    entry: OpencodeSessionEntry, cause: 'stored-removal' | 'unchanged',
+  ): 'stored-removal' | 'unchanged' {
+    const recordId = entry.windowAsk.recordId;
+    const pending = entry.windowPending;
+    if (cause === 'stored-removal') {
+      entry.windowLanded.push(...pending);
+      entry.windowPending = [];
+      for (const unit of pending) {
+        entry.askVerdicts.delete(unit.unitId);
+        entry.durableAskVerdicts.delete(unit.unitId);
+        entry.retriedUnitIds.delete(unit.unitId);
+        entry.refusedRetriedUnitIds.delete(unit.unitId);
+        // ISSUE-1004 / ADR-0101 decision 4: a landed removal stops the keep it
+        // names; the same write below publishes the deletion.
+        entry.keptUnits.delete(unit.unitId);
+      }
+      entry.persistAskState();
+    }
+    entry.windowAsk.requested = false;
+    entry.windowAsk.recordId = null;
+    entry.windowAsk.askedRecordId = null;
+    entry.windowFailed = false;
+    entry.windowAsk.refusedRecordId = null;
+    // The per-unit fields are the bench reader's contract (`windowLaneRecordOf`,
+    // ISSUE-755): kind, byte length, receipt bytes and recall id per unit. An
+    // unchanged record carried no receipts anywhere, so it states no numbers.
+    journal(cause === 'unchanged' ? 'window-unchanged' : 'window-applied', {
+      sessionId: entry.sessionId, recordId,
+      units: windowLandedUnits(pending,
+        cause === 'unchanged' ? new Map<UnitId, number>() : entry.windowReceiptBytes),
+      cause, generation: entry.compactionGeneration,
+    });
+    return cause;
+  }
+
+  /**
+   * ADR-0089 decision 6 (ISSUE-725): the host failed our record. The units
+   * stay pending — the ask state clears, so the next ask carries them only
+   * when a new pending unit arrives or the session's model changes (design
+   * §2 item 9): each failed attempt writes a `failed` compaction row, so a
+   * retry at every firing would write one failed row per step. The case-4
+   * lane rises with the failure: until a record lands, the pending units
+   * apply on the requests (ISSUE-727).
+   */
+  function failWindowRecord(entry: OpencodeSessionEntry): void {
+    const recordId = entry.windowAsk.recordId;
+    entry.windowAsk.requested = false;
+    entry.windowAsk.recordId = null;
+    entry.windowAsk.askedRecordId = null;
+    entry.windowFailed = true;
+    entry.windowAsk.refusedRecordId = null;
+    journal('window-failed', {
+      sessionId: entry.sessionId, recordId,
+      units: entry.windowPending.length,
+      unitIds: entry.windowPending.map(unit => unit.unitId),
+      generation: entry.compactionGeneration,
+    });
+  }
+
+  /**
+   * ADR-0089 decision 6 (ISSUE-725): one landing read-back for the record the
+   * mount asked for, shared by the `ended` event and the next `context`
+   * firing's retry. Returns the verdict; only a `landed` verdict for the
+   * record the entry still holds mutates the entry. Never throws.
+   *
+   * ISSUE-836: the read is in flight while other firings run. A `context`
+   * firing can land the record and ask the next one before this read returns,
+   * so the entry may hold another record by then. Landing on the entry as it
+   * stands would move the NEXT record's pending units to landed, delete their
+   * verdicts and clear its ask state while the host still holds that record —
+   * the hook would set no result and the host would call the model for it. The
+   * record id is read before the await and checked again after: a moved record
+   * is refused by name and nothing lands.
+   */
+  async function settleWindowRecordLanding(
+    entry: OpencodeSessionEntry,
+  ): Promise<WindowRecordLanding> {
+    const recordId = entry.windowAsk.recordId;
+    if (recordId === null) return { verdict: 'unconfirmed' };
+    const landing = await readBackWindowRecord({
+      sessionId: entry.sessionId, state: entry.windowAsk,
+      ...(sessionContext === undefined ? {} : { sessionContext }),
+    });
+    if (landing.verdict === 'landed') {
+      if (entry.windowAsk.recordId !== recordId) {
+        journal('window-refused', {
+          sessionId: entry.sessionId, recordId, reason: 'record-moved',
+          currentRecordId: entry.windowAsk.recordId,
+        });
+      } else {
+        landWindowRecord(entry, landing.cause);
+      }
+    }
+    return landing;
+  }
+
+  /**
+   * The tier-3 step at the compaction hijack (ADR-0099 decision 3, ADR-0103
+ * decision 4): when the dry fold misses the T2 line (or the planner refuses it), the
+   * summary runs at once on the untouched surface. The fork's request prefix is
+   * the post-removal `messages` array up to the first message the summary keeps
+   * (ISSUE-1003), never `entry.lastMessages`: a prefix built from the last
+   * shipped main would bring T1-removed content back into the summary. The
+   * provider's prefix cache hit on the old prefix is given up. The summary is
+   * recorded exactly as the request-time T3 records one; the hook is answered
+   * with the wrapped text and the first kept host id, and never with
+   * `native.messages`.
+   *
+   * Every refusal (no generate seam, no last array, an unconfirmed prefix, a
+   * planner refusal, a stream error, an empty or truncated reply, no shrink, a
+   * stale generation) leaves the surface untouched: no result, one named skip
+   * line, and the host compacts as today. Fail closed.
+   */
+  async function summarizeAtHijack(
+    entry: OpencodeSessionEntry, input: OpencodeSessionContext,
+    messages: readonly OpencodeMessage[],
+    startedHostCompactionGeneration: number,
+  ): Promise<boolean> {
+    if (tiered === null) return false;
+    const sessionId = entry.sessionId;
+    /**
+     * ADR-0099 decision 3 parity with dsh (`runHijackPoint`): the dry miss is
+     * decided, so the tier-3 attempt consumes the counters and the spent queue
+     * before the summary ask. The method keeps `baselinePending` and the fire
+     * baseline on purpose; a landed summary sets the post-splice baseline.
+     */
+    entry.pruneTrigger.noteT3HijackAttempted();
+    const skip = (reason: string, extra: Record<string, unknown> = {}): false => {
+      journal('t3-summary-skipped', {
+        sessionId, requestKind: 'compaction', tier: 't3', reason, ...extra,
+        ...entry.pruneTrigger.tierState,
+      });
+      return false;
+    };
+    if (options.askGenerate === undefined) return skip('no-generate-seam');
+    const extraReasoningMessageIds = reasoningMessageIdsOf(entry);
+    const cut = planOpencodeTierCut(messages, tiered.keepReasoningTurns,
+      extraReasoningMessageIds === undefined ? {} : { extraReasoningMessageIds });
+    if (!cut.ok) return skip(cut.reason);
+    const cutEndMsg = messages[cut.cutMsgIdx];
+    const cutEndId = cutEndMsg === undefined ? null : stableMessageId(cutEndMsg);
+    if (cutEndMsg === undefined || cutEndId === null) return skip('anchor-not-in-last');
+    // The host keeps the tail from a real row id; a tool message with no id
+    // (`stableMessageId` answers its call ids) cannot name one.
+    const keepID = typeof cutEndMsg.id === 'string' && cutEndMsg.id.length > 0
+      ? cutEndMsg.id : null;
+    if (keepID === null) return skip('anchor-failed');
+    /**
+     * ISSUE-1003: the summary must be requested over the post-removal array.
+     * `entry.lastMessages` is the last main request the host shipped, before
+     * any T1 removal; a prefix built from it would bring removed content back
+     * into the summary. The provider cache hit on the old prefix is lost, and
+     * that cost is accepted.
+     */
+    const prefix = buildT3PrefixFromLastMessages(messages, cutEndId);
+    if (!prefix.ok) return skip(prefix.reason);
+    const part = nextSummaryPart(messages);
+    const summary = await runOpencodeT3Summary({
+      sessionId,
+      part,
+      prefixMessages: prefix.prefixMessages,
+      startedHostCompactionGeneration,
+      currentHostCompactionGeneration: () => entry.hostCompactionGeneration,
+      setInFlight: state => { entry.t3InFlight = state; },
+      callGenerate: prompt => callT3Generate(entry, prompt),
+    });
+    journal('t3-compact-ask', {
+      sessionId, part, ok: summary.ok, usage: summary.usage, cost: summary.cost,
+      reason: summary.ok ? null : summary.reason,
+    });
+    /**
+     * The generation was captured when this compaction hook was entered, after
+     * its own `started` bump. Only a later bump — a second compaction, or a
+     * committed revert that rewrote the surface — makes this summary stale; the
+     * reset that event landed is never overwritten.
+     */
+    if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+      return skip('compaction-stale');
+    }
+    if (!summary.ok) return skip(summary.reason);
+    const shadowedTokenCount = estimateMessagesTokens(
+      messages.slice(cut.startMsgIdx, cut.cutMsgIdx));
+    const replacement: OpencodeMessage = {
+      id: tierSummaryMessageId(part, messageContentHash(cutEndMsg)),
+      role: 'user',
+      content: [{ type: 'text', text: summary.text }],
+      racoonsTier: { kind: 'summary', sha256: sha256Sync(toBytes(summary.text)), part },
+    };
+    const replacementTokenCount = estimateMessagesTokens([replacement]);
+    if (replacementTokenCount >= shadowedTokenCount) return skip('no-shrink');
+    const nextTiers = recordT3Summary(messages, entry.tiers, cut.cutMsgIdx, part,
+      summary.text, cut.startMsgIdx);
+    if (nextTiers === null) return skip('anchor-failed');
+    // The surface the host replaces with its checkpoint row plus kept tail is
+    // the pre-fold array, so the post-summary depth is its reading minus the
+    // priced saving — the same number a splice would leave.
+    const afterLocal = Math.max(0,
+      estimateMessagesTokens(messages) - shadowedTokenCount + replacementTokenCount);
+    const afterScaled = Math.round(afterLocal * (nextTiers.wirePerLocal ?? 1));
+    entry.compactionGeneration += 1;
+    entry.pruneTrigger.noteTierSpliceCompleted(afterScaled);
+    entry.tiers = {
+      ...nextTiers, trigger: entry.pruneTrigger.snapshot(), liveRevision: null,
+    };
+    entry.persistTierState();
+    // ISSUE-1170: only after the T3 record's tier write runs does its raw
+    // shadowed bytes and removal count reach the carrier. The record is the
+    // one this summary just appended; its replacement bytes stay out.
+    entry.addCrematedBytes(landedCrematedDelta(
+      't3', nextTiers.summaries[nextTiers.summaries.length - 1]));
+    // The host's row replaces the surface; the idle turn-end ordinals no longer
+    // describe it (ISSUE-915).
+    entry.completedThroughTurnOrdinal = null;
+    entry.port.clearCompletedTurnFact?.();
+    journal('t3-summarized', {
+      sessionId, requestKind: 'compaction', part,
+      startMsgIdx: cut.startMsgIdx, cutMsgIdx: cut.cutMsgIdx,
+      shadowedMessages: cut.cutMsgIdx - cut.startMsgIdx,
+      cutBasis: cut.cutBasis, keptTurns: cut.keptTurns,
+      shadowedTokenCount, replacementTokenCount, afterLocal, afterScaled,
+      keepID, ...entry.pruneTrigger.tierState,
+    });
+    (input as { result?: unknown }).result = {
+      summary: summary.text,
+      metadata: { keepID, racoonsTier: 'summarized' },
+    };
+    return true;
+  }
+
+  /**
+   * ADR-0100 at the OpenCode hijack: one forced tier-1 pass over the host's
+   * compaction array, before the dry fold. It is the request-time pass — the
+   * same table builder, the same ask, the same reply reader, the same durable
+   * verdict record and the same apply — forced regardless of the depth latch
+   * and journaled with its own fire reason.
+   *
+   * `ok` is the ordinary pass's own success bit: the pass left the seam and
+   * applied what it settled. A failed, timed-out, interrupted or stood-down
+   * pass answers `false`; the ask lane never mutates the array and the apply
+   * runs only after a readable reply and an unchanged host generation, so the
+   * caller then reads the array it passed in.
+   *
+   * The apply keeps a stored verdict whose unit this array cannot address
+   * (`keepAbsentVerdicts`): the hook can be handed a prefix of the transcript,
+   * and absence from a prefix is not proof the unit is gone. `reading` is the
+   * depth on the post-pass messages, on the same scale as the hook's own
+   * reading.
+   *
+   * ISSUE-1173: `suppressAsk` runs the pass's apply without sending its table
+   * ask. The step's own request-time ask already paid for this step; the hook
+   * reuses that answer instead of buying a second one.
+   */
+  async function runForcedT1Pass(
+    entry: OpencodeSessionEntry, messages: OpencodeMessage[], scale: number,
+    prePassReading: number, startedHostCompactionGeneration: number,
+    suppressAsk = false,
+  ): Promise<{ readonly ok: boolean; readonly reading: number }> {
+    const sessionId = entry.sessionId;
+    const localBefore = estimateMessagesTokens(messages);
+    const finish = (
+      ok: boolean, reading: number, fields: Record<string, unknown>,
+    ): { readonly ok: boolean; readonly reading: number } => {
+      // ISSUE-1007: the reading and the removed count are both on the hook's
+      // wire scale, so the journal never puts local tokens beside a scaled
+      // reading. The local count stays in its own field.
+      const removedLocalTokens = Math.max(0, localBefore - estimateMessagesTokens(messages));
+      // ISSUE-1059: the fire reason is the pass's own on every pass (ADR-0100
+      // decision 1); a failed pass's name rides `code`, as dsh's own
+      // `tier-hijack-t1` line carries it, never this field.
+      journal('tier-hijack-t1', {
+        sessionId, requestKind: 'compaction', reason: 'hijack-forced',
+        round: entry.passRound, outcome: ok ? 'finished' : 'failed',
+        postPassReading: reading,
+        removedTokens: Math.round(removedLocalTokens * scale),
+        removedLocalTokens,
+        ...fields,
+      });
+      return { ok, reading };
+    };
+    try {
+      if (askGrammar === undefined || options.askGenerate === undefined) {
+        return finish(false, prePassReading, { code: 'no-ask-lane' });
+      }
+      /**
+       * ADR-0100 decision 4: the paid ask is refused before it is sent when the
+       * write it depends on cannot land. The pass fails by name and the hijack
+       * goes on with the array as it stands.
+       */
+      const standdown = await opencodeAskStanddown(entry.ledger, sessionId);
+      if (standdown !== null) {
+        journalAskStanddown(entry, 'compaction', standdown);
+        return finish(false, prePassReading, { code: standdown });
+      }
+      entry.passRound += 1;
+      let batch: OpencodeAskBatch | null;
+      try {
+        batch = buildOpencodeAskBatch({
+          sessionId,
+          messages,
+          port: entry.port,
+          seenNodeIds: entry.seenNodeIds,
+          askedUnitIds: entry.askedUnitIds,
+          round: entry.passRound,
+          classes: entry.dedupeClasses,
+          ...(entry.askScope === undefined ? {} : { scope: entry.askScope }),
+          appliedPlans: entry.appliedPlans,
+          firstTrigger: entry.askFires === 0,
+        });
+      } catch (error) {
+        return finish(false, prePassReading, {
+          code: 'rows', message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      // No unit at all: there is nothing to ask and nothing to remove. The pass
+      // finished over the array as it stands.
+      if (batch === null) {
+        return finish(true, Math.round(localBefore * scale), { asked: false });
+      }
+
+      let answers: ReadonlyMap<UnitId, WireAnswer> = new Map();
+      let asked = false;
+      if (batch.prompt !== null && !suppressAsk) {
+        /**
+         * ISSUE-1007: the stand-down read above is awaited, so the host
+         * generation can move before the paid ask leaves the seam — a second
+         * compaction, or a committed revert. The ask is refused before it is
+         * sent on the stale array.
+         */
+        if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+          return finish(false, prePassReading, { asked: false, code: 'compaction-stale' });
+        }
+        const sent = await askPass(entry, 'compaction', batch);
+        answers = sent.answers;
+        asked = sent.outcome === 'fired';
+        if (sent.outcome === 'attempted' || sent.outcome === 'ask-in-flight') {
+          // A send that threw, timed out, was interrupted or closed (its own
+          // `ask-error`/`ask-close` line names the stage), or a lane another
+          // ask held. Nothing was read and nothing may be applied.
+          return finish(false, prePassReading, {
+            asked, askOutcome: sent.outcome, code: sent.outcome,
+          });
+        }
+      }
+      /**
+       * The compaction this hook belongs to was superseded while the ask ran: a
+       * second compaction or a committed revert rewrote the surface, so the
+       * reply and any stored verdict name an array that no longer exists. No
+       * apply; the hijack continues on the array as it stands.
+       */
+      if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+        return finish(false, prePassReading, { asked, code: 'compaction-stale' });
+      }
+      /**
+       * ISSUE-1007: the apply is the shared-port window every other hook must
+       * wait on, exactly as the request-time path holds it. `applyInFlight` and
+       * the scoped `requestOnlyGate` make a concurrent `context`, `compaction`
+       * or `generate` hook skip or wait, and a compaction that ends inside this
+       * window defers its latch re-arm to `settleCompactionRearm` below.
+       */
+      let releaseApplyGate: () => void = () => {};
+      entry.applyInFlight = true;
+      entry.requestOnlyGate = new Promise<void>(resolve => { releaseApplyGate = resolve; });
+      try {
+        const snapshot = entry.port.observe(messages);
+        const window = entry.windowTokens
+          ?? Math.max(1, estimateRequestTokens(estimateMeter, snapshot, entry.lastPrefix));
+        try {
+          await applyOpencodeAskVerdicts({
+            entry,
+            messages,
+            snapshot,
+            plan: batch.plan,
+            answers,
+            bankedRows: batch.bankedRows,
+            window,
+            hostWindow: entry.windowTokens,
+            // A compaction-hook array can be a prefix; a verdict it cannot
+            // address stays stored for the next rebuilt request.
+            keepAbsentVerdicts: true,
+            journal,
+            onWithheld: async (outcome) => {
+              const fresh = outcome.withheld.filter(verdict => !entry.windowPending
+                .some(unit => unit.unitId === verdict.unitId)
+                && !entry.windowLanded.some(unit => unit.unitId === verdict.unitId));
+              if (fresh.length === 0) return;
+              const banked = await preparePendingWindowUnits({
+                sessionId, ledger: entry.ledger, baseRevision: snapshot.revision,
+                nowMs: clock.nowMs,
+                withheld: fresh, answers: outcome.answers, units: outcome.units,
+                scopeNodes: snapshot.scopeNodes, journal,
+                ...(entry.reasoningRouteRefused ? { reasoningRouteRefused: true } : {}),
+              });
+              entry.windowPending.push(...banked);
+            },
+            // ISSUE-1170: the forced pass's own engine removed bytes ride the
+            // carrier exactly as the step lane's apply does.
+            onApplied: ({ bytes }) => {
+              entry.addCrematedBytes(t1CrematedDelta(bytes));
+            },
+          });
+        } catch (error) {
+          return finish(false, prePassReading, {
+            asked, code: 'apply', message: error instanceof Error ? error.message : String(error),
+          });
+        }
+        /**
+         * ISSUE-1003: the pass's own unsettled answers — a `forgetall` on call
+         * arguments or reasoning — are withheld by the apply and spliced only by
+         * the window fallbacks. Apply them here, before the depth is read, so
+         * the post-pass reading, the dry fold and the tier-3 surface all describe
+         * the same array.
+         */
+        applyWindowFallbackOnRequest(entry, messages, 'compaction');
+        applyLandedWindowFallbackOnRequest(entry, messages, 'compaction');
+      } finally {
+        entry.applyInFlight = false;
+        entry.requestOnlyGate = null;
+        releaseApplyGate();
+        settleCompactionRearm(entry);
+      }
+      return finish(true, Math.round(estimateMessagesTokens(messages) * scale), {
+          asked, rows: batch.rows.length, answers: answers.size,
+        });
+    } finally {
+      /**
+       * ISSUE-1007: a native compaction end or a committed revert that landed
+       * during the pass reset the tiers and moved the generation; re-arming
+       * here would overwrite that reset. Only a pass whose generation still
+       * stands schedules the post-pass baseline and saves the latch.
+       */
+      if (entry.hostCompactionGeneration === startedHostCompactionGeneration) {
+        entry.pruneTrigger.noteT1Completed();
+        entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+        entry.persistTierState();
+      }
+      // Put the shared port back on the array the turn lanes hold, exactly as
+      // the request-only lane's own finally does.
+      if (entry.lastMessages !== null && entry.lastMessages !== messages) {
+        try { entry.port.observe(entry.lastMessages); } catch { /* restore only */ }
+      }
+    }
+  }
+
+  /**
+   * Which of the host's two `compaction` calls this is (ISSUE-1012 rule b,
+   * ISSUE-1036). The hook input carries no flag: the blocking call at the
+   * host's ceiling passes the whole history, while the early background
+   * precompute passes a prefix. Inside the hook `session.context` answers the
+   * session's stored rows in a millisecond or two, newest last, so the newest
+   * row that is not a compaction row is the real last message.
+   *
+   * ISSUE-1036: 2.4.0's OpenAI projection emits an id-bearing assistant message
+   * followed by one id-less `role: 'tool'` message per result, so a blocking
+   * call that ends on a tool call ends with no message id. The last message's
+   * id is then read through the nearest earlier message that has one, and only
+   * when that message is the assistant that owns the trailing results. A full
+   * call's tail belongs to the newest stored assistant row; a background
+   * precompute slices at that row, so its tail's owner is an older assistant.
+   * Any other case — no seam, an error, an unexpected shape, a missing or
+   * empty id, an id-less non-tool neighbour, a skipped tool message with no
+   * tool-result id, a newer row — is `prefix`. No timer.
+   */
+  async function classifyCompactionCall(
+    entry: OpencodeSessionEntry, hookMessages: readonly OpencodeMessage[] | null,
+  ): Promise<'full' | 'prefix'> {
+    const last = hookMessages === null ? undefined : hookMessages[hookMessages.length - 1];
+    if (last === undefined || sessionContext === undefined) return 'prefix';
+    /**
+     * The id the hook's last message answers to. A message with a non-empty id
+     * answers with it (the ISSUE-1012 rule unchanged). Otherwise the walk skips
+     * the trailing run of id-less tool messages — each must carry a non-empty
+     * tool-result id, or it names nothing — and stops at the nearest earlier
+     * message with an id; that message must be an assistant for its id to stand
+     * for the tail.
+     */
+    let anchorId: string | null = null;
+    if (typeof last.id === 'string' && last.id.length > 0) {
+      anchorId = last.id;
+    } else {
+      let at = hookMessages!.length - 1;
+      let skippedTool = false;
+      while (at >= 0) {
+        const message = hookMessages![at];
+        if (message === null || typeof message !== 'object') return 'prefix';
+        const messageId = message.id;
+        if (typeof messageId === 'string' && messageId.length > 0) break;
+        if (message.role !== 'tool') return 'prefix';
+        const content = Array.isArray(message.content) ? message.content : null;
+        if (content === null) return 'prefix';
+        let carriesResultId = false;
+        for (const part of content) {
+          if (part === null || typeof part !== 'object') continue;
+          if (part.type === 'tool-result' && typeof part['id'] === 'string'
+            && (part['id'] as string).length > 0) carriesResultId = true;
+        }
+        if (!carriesResultId) return 'prefix';
+        skippedTool = true;
+        at -= 1;
+      }
+      const owner = at >= 0 ? hookMessages![at] : undefined;
+      if (!skippedTool || owner === undefined || owner.role !== 'assistant') return 'prefix';
+      if (typeof owner.id !== 'string' || owner.id.length === 0) return 'prefix';
+      anchorId = owner.id;
+    }
+    let rows: unknown;
+    try {
+      rows = await sessionContext({ sessionID: entry.sessionId });
+    } catch {
+      return 'prefix';
+    }
+    /**
+     * ISSUE-1026: the promise client unwraps the endpoint envelope, so the
+     * runtime answer is a bare row array; one `{ data: <rows> }` envelope is
+     * still accepted. Anything else is not the host's shape and reads `prefix`.
+     */
+    const list: readonly unknown[] | null = Array.isArray(rows) ? rows
+      : rows !== null && typeof rows === 'object'
+        && Array.isArray((rows as Record<string, unknown>)['data'])
+        ? (rows as Record<string, unknown>)['data'] as unknown[] : null;
+    if (list === null) return 'prefix';
+    for (let at = list.length - 1; at >= 0; at -= 1) {
+      const row = list[at];
+      if (row === null || typeof row !== 'object') continue;
+      const record = row as Record<string, unknown>;
+      if (record['type'] === 'compaction') continue;
+      const rowId = record['id'];
+      /**
+       * The newest row that is not a compaction row is the session's real last
+       * message. An id equal to the hook's anchor names a full call; any other
+       * id — a newer row, a missing id, an empty one — is a prefix.
+       */
+      return typeof rowId === 'string' && rowId.length > 0 && rowId === anchorId
+        ? 'full' : 'prefix';
+    }
+    return 'prefix';
+  }
+
+  /**
+   * Rule d of the compaction answer (ISSUE-1012): the cleaned array must be a
+   * conversation a provider accepts. Every `tool-result` part needs its
+   * `tool-call` in an assistant message earlier in the array (or earlier in the
+   * same assistant message, the order the node mapper emits). A receipt in
+   * place of a removed unit keeps its half of the pair; a result whose call was
+   * dropped does not pass. Shapes mirror `mapMessagesToNodes` in
+   * `tier-cut-fold.ts`: content is an array of parts, calls sit on assistant
+   * messages, results may sit on a tool or assistant message.
+   */
+  function providerPairedMessages(messages: readonly OpencodeMessage[]): boolean {
+    const calls = new Set<string>();
+    for (const message of messages) {
+      if (message === null || typeof message !== 'object') return false;
+      const content = message.content;
+      if (!Array.isArray(content)) return false;
+      for (const part of content) {
+        if (part === null || typeof part !== 'object') return false;
+        if (message.role !== 'assistant' || part.type !== 'tool-call') continue;
+        const id = part['id'];
+        if (typeof id === 'string' && id.length > 0) calls.add(id);
+      }
+      for (const part of content) {
+        if (part.type !== 'tool-result') continue;
+        const id = part['id'];
+        if (typeof id !== 'string' || id.length === 0 || !calls.has(id)) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * ADR-0103: a queued tier 2 answers the host's `compaction` hook. The queue
+   * is consumed in the stored trigger state before any structural or paid
+   * action; the existing fold is planned and priced on the hook's array, and
+   * the hook is answered only when the post-fold depth of the full surface is
+ * at or below the T2 line. A tier-1 pass that reaches the line itself
+   * answers with the cleaned messages as `native.messages`, never with a copy
+   * of the whole conversation and never on a prefix call (ISSUE-1012); the
+   * fold and the summary keep the text answer, `summary` plus `keepID`.
+   * `answered` means `input.result` was set;
+   * `pass-applied` means the forced pass already applied its removals over a
+   * superseded or refused fold, so the ordinary request-only lane must not run
+   * again; `unchanged` means the hook left the array as it stood.
+   *
+   * A dry miss or a refused plan runs tier 3 at once on the untouched surface
+   * (ADR-0099 decision 3); a T3 that refuses sets no result either. No window
+   * or no reading is journaled once per session and leaves the queue for a
+   * later compaction.
+   */
+  async function answerCompactionWithQueuedFold(
+    entry: OpencodeSessionEntry, input: OpencodeSessionContext,
+  ): Promise<'answered' | 'pass-applied' | 'unchanged'> {
+    // ADR-0111: a manual compaction is never hijacked by a queued T2 fold or a
+    // T3 summary. The hook has no own reason; the proceeding `started` event
+    // names it, and the host publishes that event before this hook.
+    if (manualCompactions.has(entry.sessionId)) return 'unchanged';
+    if (tiered === null || !entry.pruneTrigger.tierTwoQueued) return 'unchanged';
+    const sessionId = entry.sessionId;
+    // ADR-0103: the generation captured when this compaction hook is entered.
+    // `session.compaction.started` was published BEFORE the hook ran, so this
+    // compaction's own bump belongs to it; only a later bump is stale.
+    const startedHostCompactionGeneration = entry.hostCompactionGeneration;
+    const windowTokens = entry.windowTokens;
+    const softLine = entry.pruneTrigger.t2SoftLine;
+    const hostMessages = Array.isArray(input.messages)
+      ? input.messages as OpencodeMessage[] : null;
+    /**
+     * ISSUE-1012 rule b: the call is classified on the array the host handed
+     * the hook, captured here before the prelude or the pass mutates it. A
+     * missing last id is read through the nearest earlier assistant id
+     * (ISSUE-1036), not assumed to be a prefix.
+     */
+    /**
+     * ISSUE-1008 finding 6 / ISSUE-1012: the leading id a write-back answer
+     * would have named, captured before the prelude or the pass mutates the
+     * array. A null id still fails closed on the sufficient path.
+     */
+    const firstHookMessageId = hostMessages !== null && hostMessages[0] !== undefined
+      && typeof hostMessages[0].id === 'string' && hostMessages[0].id.length > 0
+      ? hostMessages[0].id : null;
+    const localEstimate = hostMessages === null ? 0 : estimateMessagesTokens(hostMessages);
+    const scale = entry.tiers.wirePerLocal ?? 1;
+    const fallback = (reason: string): 'unchanged' => {
+      if (!entry.tierHijackFallbackJournaled) {
+        entry.tierHijackFallbackJournaled = true;
+        journal('tier-hijack-fallback', {
+          sessionId, reason,
+          ...(windowTokens === null ? {} : { window: windowTokens }),
+          ...(softLine === null ? {} : { softLine }),
+          t2Queued: true,
+        });
+      }
+      return 'unchanged';
+    };
+    if (windowTokens === null) return fallback('no-window');
+    if (softLine === null) return fallback('no-soft-line');
+    if (hostMessages === null || hostMessages.length === 0 || localEstimate <= 0) {
+      return fallback('no-reading');
+    }
+    if (!(scale > 0) || !Number.isFinite(scale)) return fallback('no-scale');
+    const reading = Math.round(localEstimate * scale);
+    if (!(reading > 0)) return fallback('no-reading');
+
+    /**
+     * ISSUE-1003: the host rebuilds this array from its stored rows, so the
+     * units an earlier T1 pass removed still stand here with their full bodies.
+     * The takeover works on a copy with the settled removals and both window
+     * fallbacks applied, exactly in the order the request-only lane applies
+     * them (`applyOpencodeSettledRemovals`, then the pending and landed window
+     * fallbacks). The host's own array is never mutated: its rows are the
+     * host's record, and a refused takeover leaves the host to compact on it.
+     */
+    const messages: OpencodeMessage[] = [...hostMessages];
+    let preludeOk = true;
+    let releasePrelude: () => void = () => {};
+    entry.requestOnlyGate = new Promise<void>(resolve => { releasePrelude = resolve; });
+    try {
+      try {
+        const snapshot = entry.port.observe(messages);
+        await applyOpencodeSettledRemovals({
+          entry, kind: 'compaction', messages, snapshot, window: windowTokens, journal,
+        });
+      } catch (error) {
+        preludeOk = false;
+        journal('request-only-error', { sessionId, requestKind: 'compaction',
+          stage: 'apply', message: error instanceof Error ? error.message : String(error) });
+      }
+      try {
+        applyWindowFallbackOnRequest(entry, messages, 'compaction');
+        applyLandedWindowFallbackOnRequest(entry, messages, 'compaction');
+      } catch (error) {
+        preludeOk = false;
+        journal('request-only-error', { sessionId, requestKind: 'compaction',
+          stage: 'window', message: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      entry.requestOnlyGate = null;
+      releasePrelude();
+      // Put the shared port back on the array the turn lanes hold, exactly as
+      // the request-only lane's own finally does.
+      if (entry.lastMessages !== null && entry.lastMessages !== messages) {
+        try { entry.port.observe(entry.lastMessages); } catch { /* restore only */ }
+      }
+    }
+
+    /**
+     * ISSUE-1173: one table ask per step, plus the tier-3 summary as its own
+     * summary ask. The hook is eligible when this step armed the queue, with
+     * or without a request-time table ask, when the host compaction itself
+     * started under this hook, or when a restart restored a queue whose arm
+     * was durable and not yet served. An idle queue that was durable before
+     * this step and has no fresh arm is not eligible: it journals once and
+     * leaves the durable queue and the host's array as they stand.
+     * `stepAskFired` no longer gates eligibility; it only suppresses a second
+     * table ask in the pass below.
+     *
+     * The queue stays durable until this point. It is spent only after the
+     * whole prelude finished, and durably before the fold is built, so a
+     * prelude that throws consumes nothing.
+     */
+    if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+      return fallback('compaction-stale');
+    }
+    if (!preludeOk) return fallback('prelude-failed');
+    const durableArmUnserved = entry.tiers.t2ArmUnserved === true;
+    if (!entry.queueArmedThisStep && !entry.compactionHookOwnStartSeen
+      && !durableArmUnserved) {
+      return fallback('no-step-ask');
+    }
+    if (!entry.pruneTrigger.tierState.t2Queued) return 'unchanged';
+    /**
+     * ADR-0103 decision 1: the queue is spent durably before the pass asks.
+     * The prelude above has already succeeded, so a prelude failure leaves the
+     * queue and marker intact; a crash after this point leaves the queue spent
+ * and no verdict. `consumeT2Queue` also clears the T2-line miss with the queue
+     * (ADR-0099 R-A), so no stored snapshot can derive it back.
+     */
+    // ADR-0122: a person's press rides this hook; read before the queue leaves.
+    const manualFold = entry.tiers.manualT2 === true;
+    if (!entry.pruneTrigger.consumeT2Queue()) return 'unchanged';
+    entry.queueArmedThisStep = false;
+    if (manualFold) {
+      // ADR-0122: the order is spent with the queue it armed, and the row
+      // names that a person asked for the fold this hook now writes.
+      entry.tiers = { ...entry.tiers, manualT2: false };
+      journal('cremate-command', { sessionId, item: MANUAL_T2_LABEL, tier: 't2',
+        decision: 'fold', order: 'fold-at-next-compaction', queued: true });
+    }
+    entry.tiers = {
+      ...entry.tiers, t2ArmUnserved: false,
+      trigger: entry.pruneTrigger.snapshot(),
+    };
+    entry.persistTierState();
+    /**
+     * When the step's ask already fired, this pass applies the stored verdicts
+     * and settled removals without sending another table ask. When the queue
+     * armed at the line without an ask, this pass's ask is the step's one
+     * table ask. It runs after the queue is spent, so a crash mid-pass cannot
+     * re-serve the same arm.
+     */
+    const pass = await runForcedT1Pass(
+      entry, messages, scale, reading, startedHostCompactionGeneration,
+      entry.stepAskFired);
+    /**
+     * ISSUE-1007: the compaction this hook belongs to was superseded while the
+     * pass ran — a second compaction, or a committed revert. The pass's apply
+     * landed on a copy of the superseded state, so no fold, no tier record and
+     * no result may follow. The reset that event landed stands.
+     */
+    if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+      // The queue is already spent at this point, so this stand-down journals
+      // its own shape rather than the pre-gate fallback's pending-queue claim.
+      journal('tier-hijack-fallback', {
+        sessionId, requestKind: 'compaction', reason: 'compaction-stale',
+        generation: entry.hostCompactionGeneration,
+        startedGeneration: startedHostCompactionGeneration,
+      });
+      return pass.ok ? 'pass-applied' : 'unchanged';
+    }
+    const postPassReading = pass.reading;
+    const postPassLocalEstimate = estimateMessagesTokens(messages);
+    /**
+     * ADR-0100 decision 6, ISSUE-1012: the step's own tier-1 pass left the
+ * cleaned array at or below the T2 line. On a `full` call the cleaned
+     * array is handed back as `native.messages`, so the host replays real
+     * messages and no fold runs. A `prefix` call cannot carry the rows between
+     * its prefix and the row, and an array whose tool pairs no longer hold is
+     * not a conversation a provider accepts: both run the fold path below even
+     * though tier 1 alone sufficed, and its journal line says which reason sent
+     * it there.
+     */
+    let foldOnlyReason: 'prefix-call' | 'invalid-window' | null = null;
+    let foldOnlyCall: 'full' | 'prefix' | null = null;
+    if (pass.ok && postPassReading < softLine) {
+      const callKind = await classifyCompactionCall(entry, hostMessages);
+      if (callKind === 'full' && providerPairedMessages(messages)) {
+        if (firstHookMessageId === null) {
+          // ISSUE-1008 finding 6: a leading message without an id cannot name
+          // the write-back answer; fail closed to the host's own compaction.
+          return fallback('no-first-message-id');
+        }
+        journal('tier-hijack', {
+          sessionId, requestKind: 'compaction',
+          decision: 't1-sufficient', answer: 'native', call: 'full',
+          reading: postPassReading, prePassReading: reading,
+          scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
+          localEstimate: postPassLocalEstimate,
+          window: windowTokens, softLine, forcedT1: true,
+        });
+        // Name the line that actually fired, not a shipped default: a stored
+        // 45% or a legacy 45/70 fixture must not be mislabelled 40%.
+        const lineShare = Math.round(softLine / windowTokens * 100);
+        (input as { result?: unknown }).result = {
+          summary: 'cremator: the step tier-1 pass left the context at '
+          + `${String(postPassReading)} of ${String(windowTokens)} tokens, at or below the ${String(lineShare)}% `
+            + 'line; nothing was folded, and the cleaned messages are handed back as real messages.',
+          native: { messages: JSON.parse(JSON.stringify(messages)) },
+          metadata: { racoonsTier: 't1-only' },
+        };
+        return 'answered';
+      }
+      foldOnlyReason = callKind === 'prefix' ? 'prefix-call' : 'invalid-window';
+      foldOnlyCall = callKind;
+    }
+    const skip = (reason: string, extra: Record<string, unknown> = {}): false => {
+      journal('t2-fold-skipped', {
+        sessionId, requestKind: 'compaction', tier: 't2', reason, ...extra,
+        ...entry.pruneTrigger.tierState,
+        ...(foldOnlyReason === null ? {} : { t1Sufficient: true, foldBlockedBy: foldOnlyReason }),
+      });
+      return false;
+    };
+    /**
+     * ISSUE-1007: a pass that already applied its removals must not fall
+     * through to `requestOnlyStep`'s second apply, even when the fold or the
+     * summary refuses afterwards. Only a hook that changed nothing lets the
+     * ordinary lane run.
+     */
+    const afterFallthrough = (answered: boolean): 'answered' | 'pass-applied' | 'unchanged' =>
+      answered ? 'answered' : pass.ok ? 'pass-applied' : 'unchanged';
+    // ADR-0099 decision 3 / dsh `runHijackPoint`: any fold the planner or the
+    // fold itself refuses is the same dry miss — tier 3 runs at once on the
+    // untouched surface instead of the host's own summary.
+    const skipAndSummarize = async (
+      reason: string, extra: Record<string, unknown> = {},
+    ): Promise<'answered' | 'pass-applied' | 'unchanged'> => {
+      skip(reason, extra);
+      return afterFallthrough(
+        await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
+    };
+    /**
+     * ISSUE-1301, the owner's 2026-12-08 ruling: a press is served by the same
+     * ladder the host point runs, so a fold the planner or the fold itself
+     * refuses takes the same next step there — tier 3 at once on the untouched
+     * surface. The manual-only rule that a press never buys a tier-3 summary is
+     * withdrawn; the dry numbers still ride the `t2-fold-skipped` row.
+     */
+    const concludeFold = skipAndSummarize;
+    const extraReasoningMessageIds = reasoningMessageIdsOf(entry);
+    const cut = planOpencodeTierCut(messages, tiered.keepReasoningTurns,
+      extraReasoningMessageIds === undefined ? {} : { extraReasoningMessageIds });
+    if (!cut.ok) return concludeFold(cut.reason);
+    /**
+     * ADR-0101 decision 8 / ISSUE-990: the units T1 kept ride into the one fold
+     * text this hook prices (`replacementTokenCount`, `postFoldTokens`), records
+     * and writes as the summary. A keep whose node names no live unit inside the
+     * span carries nothing; the fold's own span rule still decides what is
+     * carried.
+     */
+    const keptNodeIds = new Set<string>();
+    for (const row of entry.keptUnits.values()) keptNodeIds.add(row.nodeId);
+    const folded = foldOpencodeMessages(messages, cut.startMsgIdx, cut.cutMsgIdx,
+      keptNodeIds.size === 0
+        ? undefined
+        : { sessionId: entry.sessionId, nodeIds: keptNodeIds });
+    const text = folded.text;
+    if (text.trim().length === 0) return concludeFold('empty-replacement');
+    const firstKept = messages[cut.cutMsgIdx];
+    const keepID = firstKept !== undefined && typeof firstKept.id === 'string'
+      && firstKept.id.length > 0 ? firstKept.id : null;
+    if (firstKept === undefined || keepID === null) return concludeFold('anchor-failed');
+    const shadowedTokenCount = estimateMessagesTokens(
+      messages.slice(cut.startMsgIdx, cut.cutMsgIdx));
+    // The replacement priced exactly as the ladder would splice it: the fold
+    // text under its deterministic id and marker.
+    const replacement: OpencodeMessage = {
+      id: tierFoldMessageId(messageContentHash(firstKept)),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      racoonsTier: { kind: 'folded', sha256: sha256Sync(toBytes(text)) },
+    };
+    const replacementTokenCount = estimateMessagesTokens([replacement]);
+    if (replacementTokenCount >= shadowedTokenCount) {
+    return concludeFold('no-shrink', { shadowedTokenCount, replacementTokenCount });
+    }
+    const saving = Math.round((shadowedTokenCount - replacementTokenCount) * scale);
+    // ADR-0100: the dry fold is priced on the post-pass reading, so the pass's
+    // own removal is already in the depth the T2-line check compares.
+    const postFoldTokens = Math.max(0, postPassReading - saving);
+    /*
+     * ADR-0112 decision 2 / ISSUE-1271: the ladder reads each share at its own
+     * rung on this host too. `softLine` is the core's `t2SoftLine`, the line the
+     * total after the tier-1 pass answers to; `t3SoftLine` is the core's tier-3
+     * line, the line the total after the tier-2 fold answers to. The fold is
+     * written only when the total it leaves is under both. A fold that reaches
+     * the tier-2 line but leaves a total over the tier-3 share is abandoned for
+     * tier 3 at once, exactly as dsh's `runHijackPoint` decides it
+     * (`src/tiered-compaction.ts:851-866`): the fold would only put its text
+     * inside the span the summary replaces.
+     */
+    const t3SoftLine = entry.pruneTrigger.t3SoftLine;
+    const reachesT2 = postFoldTokens < softLine;
+    const escalation: 't3-line' | null = reachesT2 && t3SoftLine !== null
+      && postFoldTokens >= t3SoftLine ? 't3-line' : null;
+    const write = reachesT2 && escalation === null;
+    journal('tier-hijack', {
+      sessionId, requestKind: 'compaction',
+      decision: write ? 'write-t2' : 'run-t3',
+      ...(escalation === null ? {} : { escalation }),
+      reading: postPassReading, prePassReading: reading,
+      scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
+      localEstimate: postPassLocalEstimate, window: windowTokens, softLine, t3SoftLine,
+      shadowedTokenCount, replacementTokenCount, postFoldTokens,
+      keepID, forcedT1: true,
+      ...(foldOnlyReason === null ? {} : {
+        t1Sufficient: true, call: foldOnlyCall, reason: foldOnlyReason,
+      }),
+    });
+    if (!write) {
+      // ADR-0099 decision 3 / ADR-0103 decision 4: no tier-2 row; tier 3 runs
+      // at once on the untouched surface.
+      journal('t2-fold-skipped', {
+        sessionId, requestKind: 'compaction', tier: 't2',
+        // ISSUE-1271: a fold the tier-3 share escalates names the escalation,
+        // the reason dsh journals; only a fold under the tier-2 line itself is
+        // the dry miss ADR-0103 R3 names.
+        reason: escalation ?? 'dry-miss-45', postFoldTokens, softLine, t3SoftLine,
+        shadowedTokenCount, replacementTokenCount,
+        ...(foldOnlyReason === null ? {} : { t1Sufficient: true, foldBlockedBy: foldOnlyReason }),
+      });
+      return afterFallthrough(
+        await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
+    }
+    const nextTiers = recordT2Fold(messages, entry.tiers, cut.cutMsgIdx, text, cut.startMsgIdx);
+    if (nextTiers === null) {
+      // The record refused the span; nothing was spliced, so the fold is
+      // abandoned exactly like a dry miss and tier 3 runs at once.
+      skip('anchor-failed');
+      return afterFallthrough(
+        await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
+    }
+    entry.compactionGeneration += 1;
+    entry.pruneTrigger.noteT2FoldCompleted(postFoldTokens);
+    entry.tiers = {
+      ...nextTiers, trigger: entry.pruneTrigger.snapshot(), liveRevision: null,
+    };
+    entry.persistTierState();
+    // ISSUE-1170: only after the T2 record's tier write runs does its raw
+    // shadowed bytes and removal count reach the carrier. A refused record
+    // never reaches this line and adds nothing.
+    entry.addCrematedBytes(landedCrematedDelta('t2', nextTiers.fold));
+    // ADR-0103 decision 7 / ISSUE-915: the surface the host replays is about to
+    // change, so the idle turn-end fact stands on ordinals that no longer exist.
+    entry.completedThroughTurnOrdinal = null;
+    entry.port.clearCompletedTurnFact?.();
+    (input as { result?: unknown }).result = {
+      summary: text,
+      metadata: { keepID, racoonsTier: 'folded' },
+    };
+    return 'answered';
+  }
+
   async function requestOnlyStep(
     kind: OpencodeRequestOnlyKind, input: OpencodeSessionContext,
   ): Promise<void> {
@@ -3904,12 +7254,173 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     };
     if (sessionId.length === 0) { skip('no-session'); return; }
     const entry = sessions.get(sessionId);
-    if (entry === undefined) { skip('no-session'); return; }
+    if (entry === undefined) {
+      /**
+       * ADR-0095 (design §3, §5): a compaction after a restart rebuilds the
+       * request from the host's raw rows before the first `context` firing
+       * opened this session. The durable `tiers` is read read-only and replayed
+       * onto the outgoing array; the anchors verify the span, so a compaction
+       * subset that dropped the chain head refuses (`tier-anchor-moved`) and
+       * the request ships raw rather than grafting a summary onto the wrong
+       * prefix.
+       */
+      if (tiered !== null && kind === 'compaction' && Array.isArray(input.messages)) {
+        let coldTiers: DurableTierState | null = null;
+        try {
+          const target = sessionStorage(selection, sessionId);
+          /**
+           * ISSUE-934: the durable install fact names the session its state
+           * was written for. A record that names another session is a fork's
+           * copy of its parent's state; replaying its fold would graft the
+           * parent's summary onto the child's prefix. The copy is refused and
+           * cleared, exactly as the session open does for a fork (ISSUE-887).
+           */
+          const priorInstall = readDurableInstall(target,
+            message => journal('mount-state-error', { sessionId, fact: 'install', message }));
+          if (priorInstall !== null && priorInstall.sessionId !== sessionId) {
+            const cleared = clearDurableTierState(target);
+            if (!cleared.ok) {
+              journal('mount-state-error', { sessionId, fact: 'tiers',
+                message: cleared.message ?? 'unknown write failure' });
+            }
+            journal('tier-replay-refused', {
+              sessionId, requestKind: kind, reason: 'foreign-install-state',
+              detail: 'the durable tier state names another session; a fork copy is never '
+                + 'replayed onto this session\'s prefix',
+            });
+          } else {
+            coldTiers = readDurableTierState(target,
+              message => journal('mount-state-error', { sessionId, fact: 'tiers', message }));
+          }
+        } catch { coldTiers = null; }
+        if (coldTiers !== null) {
+          const replay = replayTierState(input.messages as OpencodeMessage[], coldTiers);
+          if (replay.ok && replay.applied) {
+            (input.messages as OpencodeMessage[]).splice(0, input.messages.length, ...replay.messages);
+            journal('request-only', { sessionId, requestKind: kind,
+              applied: true, reason: 'tier-replay-only' });
+            return;
+          }
+          /**
+           * ISSUE-887: a refused replay is named here as the transform lane
+           * names it. Only `applied` yields the early success return; a refusal
+           * still falls through to `no-session`, which is the truthful outcome.
+           */
+          if (!replay.ok) {
+            journal('tier-replay-refused', {
+              sessionId, requestKind: kind, reason: replay.reason, detail: replay.detail,
+            });
+          }
+        }
+      }
+      skip('no-session');
+      return;
+    }
+    /**
+     * ADR-0095 (design §5): the T3 handshake runs BEFORE every skip. The live
+     * ladder's `session.generate` request is the one outgoing array that
+     * carries its prefix; matching it here — and ONLY here — sets
+     * `prefixConfirmed`, after the array in place is `lastMessages`' prefix
+     * plus the host's own prompt.
+     */
+    if (kind === 'generate' && entry.t3InFlight !== null && Array.isArray(input.messages)) {
+      if (matchAndApplyT3GenerateHook(entry.t3InFlight, input.messages as OpencodeMessage[])) {
+        journal('tier-replay', { sessionId, via: 'generate', kind: 't3' });
+        return;
+      }
+      /**
+       * ISSUE-887: the prompt did not match, so this generate request is not
+       * the T3 call — a concurrent ask's own request, most likely. The summary
+       * fails closed as `prefix-unconfirmed`; this request falls through as an
+       * ordinary request-only generate, so the settled removals below can
+       * still apply to it.
+       */
+      journal('t3-sentinel-miss', { sessionId,
+        reason: 'the live T3 prompt is not this generate request; the summary fails closed '
+          + 'as prefix-unconfirmed and this request continues as a request-only generate '
+          + '(settled removals may still apply)' });
+    }
+    // ADR-0089 decision 3 (ISSUE-723): before the apply, the compaction lane
+    // claims the record the mount asked for and sets `result` for it — always
+    // set on that one record, so the host never summarizes. For any other
+    // compaction nothing is set, and the ADR-0074 apply below runs as it
+    // ships. The claim runs before the lane's own skips, so an ask or an
+    // apply in flight cannot leave our record's `result` unset.
+    let ours = false;
+    if (kind === 'compaction') {
+      ours = await setOwnWindowRecordResult(entry, input);
+    }
     if (entry.requestOnlyGate !== null) { skip('busy', { active: 'request-only' }); return; }
     if (entry.applyInFlight) { skip('busy', { active: 'apply' }); return; }
     if (entry.askInFlight && kind !== 'generate') { skip('busy', { active: 'ask' }); return; }
-    if (entry.askVerdicts.size === 0 && entry.appliedPlans.size === 0) {
-      skip('nothing-settled');
+    /**
+     * ADR-0095 (design §5): the host rebuilds a compaction or non-T3 generate
+     * request from raw rows, so the ladder's splice is gone from it. Replay the
+     * durable tier records before the settle check — never onto OUR record's
+     * window, which already carries the stored-removal surface (ADR-0091), and
+     * never onto a T3 request whose prompt the sentinel missed.
+     */
+    let tierReplayApplied = false;
+    if (tiered !== null && !ours
+      && !(kind === 'generate' && entry.t3InFlight !== null)
+      && Array.isArray(input.messages)
+      && (entry.tiers.fold !== null || entry.tiers.summaries.length > 0)) {
+      const replay = replayTierState(input.messages as OpencodeMessage[], entry.tiers);
+      if (replay.ok && replay.applied) {
+        (input.messages as OpencodeMessage[]).splice(0, input.messages.length, ...replay.messages);
+        tierReplayApplied = true;
+      } else if (!replay.ok) {
+        /**
+         * ISSUE-887: the anchors refused this request's array, so the ladder
+         * grafts nothing onto it. Named with the lane it came from; the
+         * request-only settled-removal apply below still runs as it ships.
+         * ISSUE-1012 review: the condition is logically redundant — the guard
+         * above requires a fold or a summary record, so `replayTierState`'s
+         * records list is never empty and an `ok` result is always `applied`
+         * (`tier-state.ts`). It stays as the type narrowing that makes
+         * `.reason` and `.detail` readable on the refusal arm.
+         */
+        journal('tier-replay-refused', {
+          sessionId, requestKind: kind, reason: replay.reason, detail: replay.detail,
+        });
+      }
+    }
+    /**
+     * ADR-0103: a queued tier 2 answers the host's compaction hook. It runs
+     * after the durable-tier replay, so the fold is planned on the array the
+     * host rebuilds, and before the settled-removal apply, so the queue is
+     * spent before any structural action. An answered hook returns at once:
+     * the host replaces this array with its checkpoint row and kept tail, so
+     * nothing on it ships. ISSUE-1007: a hook the forced pass answered or
+     * already applied returns too; only `unchanged` falls through to the
+     * ordinary lane.
+     */
+    if (kind === 'compaction' && !ours) {
+      /**
+       * ISSUE-1021: the whole hook call is the window in which one
+       * `session.compaction.started` is this compaction's own. The flag is set
+       * before the first await so the event cannot land between the call's
+       * entry and its own start marker.
+       */
+      entry.compactionHookInFlight = true;
+      entry.compactionHookOwnStartSeen = false;
+      let foldAnswer: 'answered' | 'pass-applied' | 'unchanged';
+      try {
+        foldAnswer = await answerCompactionWithQueuedFold(entry, input);
+      } finally {
+        entry.compactionHookInFlight = false;
+        entry.compactionHookOwnStartSeen = false;
+      }
+      if (foldAnswer !== 'unchanged') return;
+    }
+    if (entry.askVerdicts.size === 0 && entry.appliedPlans.size === 0
+      && entry.windowPending.length === 0 && entry.windowLanded.length === 0) {
+      if (tierReplayApplied) {
+        journal('request-only', { sessionId, requestKind: kind,
+          applied: true, reason: 'tier-replay-only' });
+      } else {
+        skip('nothing-settled');
+      }
       return;
     }
     const messages = Array.isArray(input.messages) ? input.messages : null;
@@ -3918,7 +7429,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     entry.requestOnlyGate = new Promise<void>((resolve) => { release = resolve; });
     try {
       const snapshot = entry.port.observe(messages);
-      const window = contextWindowTokens
+      const window = entry.windowTokens
         ?? Math.max(1, estimateRequestTokens(estimateMeter, snapshot, entry.lastPrefix));
       const outcome = await applyOpencodeSettledRemovals({
         entry, kind, messages, snapshot, window, journal,
@@ -3927,15 +7438,33 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         sessionId, requestKind: kind, revision: outcome.revision,
         applied: outcome.applied, removals: outcome.removals,
         skipped: outcome.skipped, cancelled: outcome.cancelled,
-        eventId: outcome.eventId,
+        eventId: outcome.eventId, intentId: outcome.intentId,
         // The configured host window when the mount has one; else the content
         // estimate, named as an estimate and never as a window.
-        ...(contextWindowTokens === null ? { contentEstimate: window } : { window: contextWindowTokens }),
+        ...(entry.windowTokens === null
+          ? { contentEstimate: window } : { window: entry.windowTokens }),
         ...(outcome.status === undefined ? {} : { status: outcome.status }),
         ...(outcome.committed === undefined ? {} : { committed: outcome.committed }),
         ...(outcome.staleVerdicts ? { staleVerdicts: true } : {}),
         ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+        // ISSUE-638: what the document carried, by lane, so a generate row shows
+        // an L1 proof rode it.
+        ...(outcome.origins === undefined ? {} : { origins: outcome.origins }),
+        // ISSUE-638: the port's own refusal code and detail ride the row, so a
+        // refused request-only apply is not collapsed to a bare `host-error`.
+        ...(outcome.refusal === undefined ? {} : { refusal: {
+          code: outcome.refusal.code, reason: outcome.refusal.reason,
+          detail: outcome.refusal.detail,
+        } }),
       });
+      // Design §6 cases 1, 2 and 4 (ISSUE-726, ISSUE-727): a session whose
+      // record route cannot carry the pending units on this request has them
+      // apply here too — a compaction or generate request is built from raw
+      // rows and would otherwise carry the bytes. Case 3 (ISSUE-727) reads the
+      // landed units on the same request-only array: the bytes return on every
+      // raw-row ask, so they leave this request while the unit stays landed.
+      applyWindowFallbackOnRequest(entry, messages, kind);
+      applyLandedWindowFallbackOnRequest(entry, messages, kind);
     } catch (error) {
       journal('request-only-error', { sessionId, requestKind: kind, stage: 'apply',
         message: error instanceof Error ? error.message : String(error) });
@@ -3983,9 +7512,15 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     return entry.abandonedAskPromptDigests.has(digest) ? digest : null;
   }
 
+  /**
+ * The lane an ask left from. `compaction` is ADR-0100's forced tier-1 pass at
+ * the host's compaction hook; the other three are the request-time lanes.
+ */
+type OpencodeAskOrigin = 'step' | 'idle' | 'command' | 'compaction';
+
   /** One named line for an ask the durable ledger refuses (ISSUE-447). */
   function journalAskStanddown(
-    entry: OpencodeSessionEntry, origin: 'step' | 'idle' | 'command',
+    entry: OpencodeSessionEntry, origin: OpencodeAskOrigin,
     reason: OpencodeAskStanddownReason,
   ): void {
     journal('ask-standdown', {
@@ -3993,10 +7528,8 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       message: reason === 'ledger-unavailable'
         ? 'the ledger read failed; standing down rather than paying for a table the '
           + 'engine cannot apply'
-        : reason === 'recovery-pending'
-          ? 'an unfinished prepared intent is waiting for recovery; the engine would '
-            + 'answer recovery-pending'
-          : 'the breaker is disabled; the engine would answer breaker-open',
+        : 'an unfinished prepared intent is waiting for recovery; the engine would '
+          + 'answer recovery-pending',
     });
   }
 
@@ -4057,7 +7590,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * Returns the outcome and the accepted `forgetall` answers.
    */
   async function askPass(
-    entry: OpencodeSessionEntry, origin: 'step' | 'idle' | 'command',
+    entry: OpencodeSessionEntry, origin: OpencodeAskOrigin,
     batch: OpencodeAskBatch,
   ): Promise<{ readonly outcome: AskOutcome;
     readonly answers: ReadonlyMap<UnitId, WireAnswer> }> {
@@ -4092,12 +7625,29 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   function settleCompactionRearm(entry: OpencodeSessionEntry): void {
     if (!entry.compactionRearmDeferred || entry.askInFlight || entry.applyInFlight) return;
     entry.compactionRearmDeferred = false;
-    if (entry.pruneTrigger.enabled) entry.pruneTrigger.noteNativeCompaction();
+    if (!entry.pruneTrigger.enabled) return;
+    entry.pruneTrigger.noteNativeCompaction();
+    /**
+     * ISSUE-1176 / ADR-0104 decision 2 / ADR-0106 decision 8: the deferred end
+     * path takes the same shared cold boundary as the direct one, so the first
+     * post-compaction reading is the baseline. ADR-0106 decision 3 then puts
+     * the next fire at baseline plus the bar, capped by the host point.
+     */
+    entry.pruneTrigger.noteColdBoundary();
+    /**
+     * ISSUE-916: the deferred branch saved the trigger from BEFORE this re-arm,
+     * so without this write a restart restores the pre-compaction baseline and
+     * the latch fires against the old request boundary. Save the re-armed
+     * trigger now that the window that held it has closed (dsh ISSUE-336).
+     * ISSUE-928: the snapshot is saved in single-tier mode too.
+     */
+    entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+    entry.persistTierState();
   }
 
   async function askOnce(
     entry: OpencodeSessionEntry,
-    origin: 'step' | 'idle' | 'command',
+    origin: OpencodeAskOrigin,
     generate: NonNullable<OpencodeMountOptions['askGenerate']>,
     batch: OpencodeAskBatch,
   ): Promise<{ readonly outcome: AskOutcome;
@@ -4113,7 +7663,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     // ISSUE-423: the ask carries the compaction generation it was built under.
     // A compaction observed on the event lane while it runs bumps the entry's
     // generation, and the reply is then refused by name instead of stored.
-    entry.askGeneration = entry.compactionGeneration;
+    entry.askGeneration = entry.hostCompactionGeneration;
     /**
      * The unit each TABLE row addresses, keyed by the pass index the row
      * carries. The table can leave gaps (a settled or unseen row is filtered),
@@ -4126,16 +7676,6 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         return unitId === undefined ? [] : [[row.index, unitId] as const];
       }),
     );
-    /**
-     * Rows this table re-asks after a refusal. The refusal released the unit at
-     * its earlier revision; this table is the one re-ask, and the journal names
-     * it so a run can tell a retry from a first offer.
-     */
-    const retried = batch.rows.flatMap(row => {
-      const unitId = unitByIndex.get(row.index);
-      return unitId !== undefined && entry.refusedRetriedUnitIds.has(unitId)
-        ? [{ index: row.index, unitId }] : [];
-    });
     const promptSha256 = sha256Of(batch.prompt ?? '');
     const startedAtMs = clock.nowMs();
     const claimed = {
@@ -4155,7 +7695,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       unitIds: [...batch.unitIds], promptSha256, promptChars: batch.prompt?.length ?? 0,
       floorBytes: batch.floorBytes, dropped: batch.dropped,
       retry: OPENCODE_ASK_RETRY, refusedRetry: OPENCODE_ASK_REFUSED_RETRY,
-      retried, timeoutMs: askTimeoutMs,
+      timeoutMs: askTimeoutMs,
     };
     /**
      * A failed ask gives its units to a later revision, once. The unit is
@@ -4347,7 +7887,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * revision may table them again. The revision stays claimed, so the same
      * array is not asked twice.
      */
-    if (entry.compactionGeneration !== entry.askGeneration) {
+    if (entry.hostCompactionGeneration !== entry.askGeneration) {
       for (const unitId of batch.unitIds) {
         entry.askedUnitIds.delete(unitId);
         entry.retriedUnitIds.delete(unitId);
@@ -4355,7 +7895,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       }
       journal('ask-error', {
         ...claimed, stage: 'compaction',
-        generation: entry.compactionGeneration, askGeneration: entry.askGeneration,
+        generation: entry.hostCompactionGeneration, askGeneration: entry.askGeneration,
         answerSha256: sha256Of(text), answerChars: text.length,
         durationMs: clock.nowMs() - startedAtMs,
         applied: false, requestKind: 'ask',
@@ -4392,7 +7932,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       ...claimed, status: 'read',
       answerSha256: sha256Of(text), answerChars: text.length,
       answered, refused,
-      kept: outcome.kept, carried: outcome.carried, excluded: outcome.excluded,
+      kept: outcome.kept, excluded: outcome.excluded,
       terminal: outcome.terminal,
       /**
        * Every answered row is `keepall`, `forgetall` or a partial `keeplines`.
@@ -4419,6 +7959,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       costUsd: usage?.costUsd ?? null,
       usageSource: usage === null ? 'unmeasured-host' : 'host-generate',
     });
+    /**
+     * ADR-0022 §6 / ADR-0119 decision 2 (ISSUE-1272): the pass has exactly one
+     * correction turn. A row this table refused is put to the model once more, in
+     * core's own correction message — the bytes `src/prune-retry.ts` sends on dsh
+     * — which names the row and states why its previous answer could not be
+     * applied. A row refused there is final for this pass: it keeps its content,
+     * no third ask exists, and the unit leaves the permanent claim so the next
+     * pass tables the row again;
+     */
+    if (outcome.refused.length > 0) {
+      const corrected = await sendCorrectionTurn(
+        entry, batch, outcome.refused, claimed, generate, startedAtMs);
+      for (const [unitId, answer] of corrected) answers.set(unitId, answer);
+    }
     return { outcome: 'fired', answers };
   }
 
@@ -4434,8 +7988,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    *   `keeplines` into — releases the unit, so a later crossing tables it again
    *   (ADR-0050 decision 3; ISSUE-300 item 4). The model chose to keep the
    *   bytes now, not to forbid a later question;
-   * - a refused row releases the unit for exactly one later table; a second
-   *   refusal keeps the permanent claim;
+   * - a refused row is handed back to the caller, which offers it ONE correction
+   *   turn (ADR-0022 §6; ADR-0119 decision 2; ISSUE-1272). A refusal is final for
+   *   its own pass: the row keeps its content, no third ask exists there, and the
+   *   next pass tables the row again because it still holds no decision;
    * - a terminal `action-not-in-grammar` refusal (a literal `keepall`) keeps the
    *   permanent claim and spends no re-ask: the prompt never offered the action,
    *   so a second ask cannot change the reading.
@@ -4446,30 +8002,25 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     parsed: readonly PruneAnswerRow[],
   ): {
     readonly kept: readonly { index: number; unitId: UnitId; action: string }[];
-    readonly carried: readonly { index: number; unitId: UnitId; code: string }[];
+    readonly refused: readonly (PruneCorrectionReason & { readonly unitId: UnitId })[];
     readonly excluded: readonly { index: number; unitId: UnitId; code: string }[];
     readonly terminal: readonly { index: number; unitId: UnitId; code: string }[];
   } {
     const kept: { index: number; unitId: UnitId; action: string }[] = [];
-    const carried: { index: number; unitId: UnitId; code: string }[] = [];
+    const refused: (PruneCorrectionReason & { readonly unitId: UnitId })[] = [];
     const excluded: { index: number; unitId: UnitId; code: string }[] = [];
     const terminal: { index: number; unitId: UnitId; code: string }[] = [];
-    const unitByIndex = new Map<number, UnitId>(
+    /** The unit each row addresses: its id, kind and live node. */
+    const unitByIndex = new Map<number, ProcessingUnit>(
       batch.rows.flatMap((row, position) => {
         const unitId = batch.unitIds[position];
-        return unitId === undefined ? [] : [[row.index, unitId] as const];
-      }),
-    );
-    /** The node each row addresses, so a restored verdict can be marked seen. */
-    const nodeByIndex = new Map<number, NodeId>(
-      batch.rows.flatMap((row, position) => {
-        const unitId = batch.unitIds[position];
-        return unitId === undefined ? [] : [[row.index, row.unit.nodeId] as const];
+        return unitId === undefined ? [] : [[row.index, row.unit] as const];
       }),
     );
     for (const row of parsed) {
-      const unitId = unitByIndex.get(row.index);
-      if (unitId === undefined) continue;
+      const unit = unitByIndex.get(row.index);
+      if (unit === undefined) continue;
+      const unitId = unit.id;
       if (row.status === 'answered') {
         entry.refusedRetriedUnitIds.delete(unitId);
         const action = row.answer.verdict.action;
@@ -4478,16 +8029,24 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           entry.askVerdicts.set(unitId, row.answer);
           // ISSUE-409: an unapplied verdict is durable from the moment it is
           // read; a restart applies it instead of losing it.
-          const nodeId = nodeByIndex.get(row.index);
-          if (nodeId !== undefined) {
-            entry.durableAskVerdicts.set(unitId, { unitId, nodeId, answer: row.answer });
-          }
-        } else {
+          entry.durableAskVerdicts.set(unitId, {
+            unitId, nodeId: unit.nodeId, answer: row.answer,
+          });
+        } else if (action === 'keepall') {
           // `keepall` (a whole-range `keeplines` the reader normalized to it):
           // tableable again at a later crossing; this revision is still guarded
           // by `askedRevisions`.
           entry.askedUnitIds.delete(unitId);
           kept.push({ index: row.index, unitId, action: 'keepall' });
+          // ISSUE-990 / ADR-0101: only a settled answered whole keep becomes a
+          // keep row, and only for the two kinds the fold can carry. Result
+          // keeps have no other record — an unanswered, halted or deferred row
+          // never reaches this branch. Reasoning is excluded: the fold already
+          // carries non-blank reasoning verbatim.
+          const kind = unit.kind;
+          if (kind === 'tool-result' || kind === 'tool-call-arguments') {
+            entry.keptUnits.set(unitId, { unitId, nodeId: unit.nodeId, kind });
+          }
         }
         continue;
       }
@@ -4497,18 +8056,169 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         terminal.push({ index: row.index, unitId, code: row.code });
         continue;
       }
-      if (entry.refusedRetriedUnitIds.has(unitId)) {
-        // This was the one re-ask and the row was refused again: final.
-        entry.refusedRetriedUnitIds.delete(unitId);
-        entry.askedUnitIds.add(unitId);
-        excluded.push({ index: row.index, unitId, code: row.code });
-      } else {
-        entry.refusedRetriedUnitIds.add(unitId);
-        entry.askedUnitIds.delete(unitId);
-        carried.push({ index: row.index, unitId, code: row.code });
-      }
+      refused.push({
+        index: row.index, unitId, code: row.code,
+        ...(row.detail === undefined ? {} : { detail: row.detail }),
+      });
     }
-    return { kept, carried, excluded, terminal };
+    return { kept, refused, excluded, terminal };
+  }
+
+  /**
+   * The ONE correction turn's send (ADR-0022 §6; ADR-0119 decision 2;
+   * ISSUE-1272). The table asked each row once; a refused row is put to the model
+   * once more, in the same pass and on the same session, with core's own
+   * correction message (`askCorrectionPromptOf`), which names the refused rows by
+   * index and states why each previous answer could not be applied.
+   *
+   * It returns the verdicts that answer adds to the apply path. A row it refuses
+   * again is final for this pass: it keeps its content, no third ask exists, and
+   * its unit leaves the permanent claim so the next pass tables the row again.
+   * Fail-open throughout: a refused send and a dead stream are
+   * journaled by name, and every corrected row then keeps.
+   */
+  async function sendCorrectionTurn(
+    entry: OpencodeSessionEntry,
+    batch: OpencodeAskBatch,
+    refused: readonly (PruneCorrectionReason & { readonly unitId: UnitId })[],
+    claimed: Readonly<Record<string, unknown>>,
+    generate: (input: OpencodeGenerateInput) => Promise<OpencodeGenerateOutput>,
+    startedAtMs: number,
+  ): Promise<ReadonlyMap<UnitId, WireAnswer>> {
+    const rowByIndex = new Map<number, PruneAskRow>(
+      batch.rows.map(row => [row.index, row] as const));
+    const rows = refused.flatMap(entryRow => {
+      const row = rowByIndex.get(entryRow.index);
+      return row === undefined ? [] : [row];
+    });
+    if (rows.length === 0) return new Map();
+    const prompt = askCorrectionPromptOf(rows, batch.rows.length, refused);
+    /** The refused rows as the correction's own table: the reader's own shape. */
+    const correctionBatch: OpencodeAskBatch = {
+      ...batch, rows, indices: rows.map(row => row.index),
+      unitIds: rows.map(row => row.unit.id),
+    };
+    const correctionClaim = {
+      ...claimed,
+      stage: 'correction',
+      rowCount: rows.length,
+      indices: [...correctionBatch.indices],
+      unitIds: [...correctionBatch.unitIds],
+      promptSha256: sha256Of(prompt), promptChars: prompt.length,
+      /** The rows this turn re-asks: the table's own numbered rows, once. */
+      retried: rows.map(row => ({ index: row.index, unitId: row.unit.id })),
+    };
+    /**
+     * The rows the correction ended: its own refusal is final for THIS pass, so
+     * the row keeps its content and no third ask exists. The unit leaves the
+     * permanent claim exactly as a keep answer does, so the NEXT pass tables the
+     * row again — the refusal settled the pass, not the session.
+     */
+    const settleFinal = (
+      ended: readonly { readonly index: number; readonly unitId: UnitId;
+        readonly code: string }[],
+    ): readonly { index: number; unitId: UnitId; code: string }[] => {
+      for (const entryRow of ended) {
+        entry.refusedRetriedUnitIds.add(entryRow.unitId);
+        entry.askedUnitIds.delete(entryRow.unitId);
+      }
+      return ended;
+    };
+    /**
+     * A correction that produced no reading. The send is spent, so every
+     * corrected row keeps and nothing is sent a third time.
+     */
+    const spent = (stage: string, message: string): ReadonlyMap<UnitId, WireAnswer> => {
+      journal('ask-error', {
+        ...correctionClaim, stage, message,
+        durationMs: clock.nowMs() - startedAtMs,
+        applied: false, requestKind: 'ask', retry: 'none', terminal: true,
+        excluded: settleFinal(refused.map(entryRow => ({
+          index: entryRow.index, unitId: entryRow.unitId, code: entryRow.code }))),
+      });
+      entry.persistAskState();
+      return new Map();
+    };
+    let text = '';
+    let usage: OpencodeUsageRow | null = null;
+    try {
+      const call = generate({ sessionID: entry.sessionId, prompt });
+      let interruptReason = '';
+      let signalInterrupt: () => void = () => {};
+      const interrupted = new Promise<void>(resolve => { signalInterrupt = resolve; });
+      const onInterrupt = (reason: string): void => {
+        interruptReason = reason;
+        signalInterrupt();
+      };
+      entry.askInterrupts.add(onInterrupt);
+      let race: AskRace<OpencodeGenerateOutput>;
+      try {
+        race = await askWithinDeadline(call, askTimeoutMs, closed, interrupted);
+      } finally {
+        entry.askInterrupts.delete(onInterrupt);
+      }
+      if (race.status === 'interrupted') {
+        return spent('correction-interrupt',
+          `the session was interrupted (${interruptReason === '' ? 'unknown' : interruptReason}) `
+          + 'while the correction turn was in flight; the corrected rows keep and no third ask '
+          + 'exists');
+      }
+      if (race.status === 'closed') {
+        return spent('correction-close',
+          'the mount closed while the correction turn was waiting; the corrected rows keep and no '
+          + 'third ask exists');
+      }
+      if (race.status === 'timeout') {
+        return spent('correction-timeout',
+          `the correction turn gave no reply within ${String(askTimeoutMs)} ms; the corrected rows `
+          + 'keep and no third ask exists');
+      }
+      if (race.status === 'rejected') throw race.error;
+      text = typeof race.value?.text === 'string' ? race.value.text : '';
+      usage = generateUsageRow(race.value, `ask:${String(entry.askFires)}:correction`);
+    } catch (error) {
+      return spent('correction-generate', error instanceof Error ? error.message : String(error));
+    }
+    let parsed: readonly PruneAnswerRow[];
+    try {
+      parsed = readOpencodeAskAnswer(correctionBatch, text);
+    } catch (error) {
+      return spent('correction-parse', error instanceof Error ? error.message : String(error));
+    }
+    const settled = bookkeepAnswers(entry, correctionBatch, parsed);
+    // ISSUE-423: the generation these verdicts were read under.
+    if (entry.askVerdicts.size > 0) entry.verdictGeneration = entry.askGeneration;
+    // ISSUE-409: a readable verdict is durable before this turn returns.
+    const answers = new Map<UnitId, WireAnswer>();
+    for (const row of parsed) {
+      if (row.status !== 'answered') continue;
+      const action = row.answer.verdict.action;
+      if (action !== 'forgetall' && action !== 'keeplines') continue;
+      answers.set(row.unitId, row.answer);
+    }
+    journal('ask', {
+      ...correctionClaim, status: 'read',
+      answerSha256: sha256Of(text), answerChars: text.length,
+      answered: parsed.filter(row => row.status === 'answered').length,
+      refused: parsed.filter(row => row.status === 'refused').length,
+      kept: settled.kept,
+      excluded: settleFinal([...settled.excluded, ...settled.refused]),
+      terminal: settled.terminal,
+      parsed: parsed.map(row => row.status === 'answered'
+        ? { index: row.index, status: row.status, action: row.answer.verdict.action }
+        : { index: row.index, status: row.status, code: row.code,
+          ...(row.detail === undefined ? {} : { detail: row.detail }) }),
+      durationMs: clock.nowMs() - startedAtMs,
+      applied: false, requestKind: 'ask',
+      usage: usage === null
+        ? null : { ...usage.usage, reasoningTokens: usage.reasoningTokens },
+      cacheReadTokens: usage?.cacheReadTokens ?? null,
+      cacheWriteTokens: usage?.cacheWriteTokens ?? null,
+      costUsd: usage?.costUsd ?? null,
+      usageSource: usage === null ? 'unmeasured-host' : 'host-generate',
+    });
+    entry.persistAskState();
+    return answers;
   }
 
   /** One ask race's outcome: answered, interrupted, timed out, closed, or rejected. */
@@ -4633,8 +8343,66 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * unchanged: it never completes a pass it did not run (ISSUE-412). A pass the
    * durable ledger refuses is named `ask-standdown` for the same reason, before
    * any host call is paid (ISSUE-447).
+   *
+   * One manual pass per session at a time (ISSUE-927): the admission flag is
+   * set before this function's first await and cleared in its `finally`. A
+   * second caller gets `busy` and publishes no lifecycle event, so the first
+   * pass's `started` state is never undone under it.
    */
   async function cremate(sessionId: string): Promise<OpencodeCremateResult> {
+    if (cremateInFlight.has(sessionId)) {
+      journal('cremate', { sessionId: sessionId || null, fired: false, reason: 'busy' });
+      return { fired: false, reason: 'busy', rows: 0 };
+    }
+    cremateInFlight.add(sessionId);
+    try {
+      return await runCremate(sessionId);
+    } finally {
+      cremateInFlight.delete(sessionId);
+    }
+  }
+/**
+ * ADR-0122: the popover's `T2 cremate now` item. It orders the tier-2 fold
+ * the host point runs, because this adapter applies a fold only at the host's
+ * `compaction` hook (ADR-0103): the order arms that queue and marks itself,
+ * and the chat's next compaction folds on it. ISSUE-1301, the owner's
+ * 2026-12-08 ruling ("manual and auto trigger should be treated exactly the
+ * same for all tiers"): the order also marks its arm unserved, so the hook's
+ * next call serves it instead of refusing it, and at that call every step is
+ * the automatic one — the forced tier-1 pass, the fold priced on the post-pass
+ * reading, the write, the baseline reset, and tier 3 on a miss. The answer
+ * says where the fold lands, so the item never looks inert.
+ */
+async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
+  const refusal = (reason: OpencodeCremateReason): OpencodeCremateResult => {
+    journal('cremate-command', { sessionId: sessionId === '' ? null : sessionId,
+      item: MANUAL_T2_LABEL, tier: 't2', decision: 'order',
+      order: 'fold-at-next-compaction', reason });
+    return { fired: false, reason, rows: 0 };
+  };
+  if (closing) return refusal('closing');
+  const entry = sessionId === '' ? undefined : sessions.get(sessionId);
+  if (entry === undefined) return refusal('no-session');
+  if (tiered === null) return refusal('tiered-off');
+  // ADR-0130: ordering the fold needs no window. The fold itself prices its own
+  // target at the next compaction and names `no-window` if it still lacks one.
+  entry.pruneTrigger.restore({ ...entry.pruneTrigger.snapshot(), t2Queued: true });
+  /**
+   * ISSUE-1301 D3: the order marks its arm unserved as well, so the hook's next
+   * call serves it. Without the marker the hook's eligibility gate
+   * (`:6989-6992`) refused an arm this step did not make and no host
+   * compaction start announced, so the order died there with `no-step-ask`.
+   */
+  entry.tiers = { ...entry.tiers, manualT2: true, t2ArmUnserved: true,
+    trigger: entry.pruneTrigger.snapshot() };
+  entry.persistTierState();
+  journal('cremate-command', { sessionId, item: MANUAL_T2_LABEL, tier: 't2',
+    decision: 'order', order: 'fold-at-next-compaction', queued: false,
+    window: entry.windowTokens, softLine: entry.pruneTrigger.t2SoftLine });
+  return { fired: false, reason: 'ordered', rows: 0 };
+}
+
+  async function runCremate(sessionId: string): Promise<OpencodeCremateResult> {
     /**
      * ADR-0073: every refusal names its reason on the journal and publishes
      * `failed`; no `started` is published for a pass that never reached the
@@ -4684,15 +8452,38 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     let deferred = false;
     let buildThrew = false;
     let skipped = false;
+    /**
+     * ISSUE-1301 D2: true when this manual pass tabled nothing — the table was
+     * empty or the durable unit claim dropped every row. The automatic lane
+     * treats that crossing as no pass at all, so this one must too.
+     */
+    let tabledNothing = false;
     try {
+      /**
+       * ISSUE-929: a request-only apply or a deferred step apply holds the
+       * shared port. The table would be built on an array that apply is about
+       * to rewrite and the apply's staged removals would be dropped, so the
+       * command lane skips while an apply is in flight and waits for the
+       * request-only gate before it reads anything.
+       */
+      if (entry.applyInFlight) {
+        skipped = true;
+        journal('cremate', { sessionId, fired: false, reason: 'busy', active: 'apply' });
+        return refuse('busy');
+      }
+      if (entry.requestOnlyGate !== null) {
+        try { await entry.requestOnlyGate; } catch { /* the lane settles, never rejects */ }
+      }
       /**
        * ISSUE-412: an ask already holds the lane, so this manual pass cannot
        * run. It is NOT a completed pass: `askPass` would return `no-table`, and
        * the old `finally` recorded that as a completion, re-arming the depth
        * latch against a pass that never happened. The skip is named and the
        * latch is left exactly where the in-flight ask's own pass put it.
+       * ISSUE-887: a live T3 `session.generate` is the same in-flight window —
+       * the ladder owns `lastMessages` and the port until its summary returns.
        */
-      if (entry.askInFlight) {
+      if (entry.askInFlight || entry.t3InFlight !== null) {
         skipped = true;
         journal('cremate', { sessionId, fired: false, reason: 'ask-in-flight' });
         return refuse('ask-in-flight');
@@ -4720,6 +8511,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           sessionId, messages, port: entry.port,
           seenNodeIds: entry.seenNodeIds, askedUnitIds: entry.askedUnitIds,
           round: entry.passRound, classes: entry.dedupeClasses,
+          ...(entry.askScope === undefined ? {} : { scope: entry.askScope }),
           appliedPlans: entry.appliedPlans,
           firstTrigger: entry.askFires === 0,
         });
@@ -4728,6 +8520,13 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         journal('ask-error', { sessionId, origin: 'command', stage: 'rows',
           message: error instanceof Error ? error.message : String(error) });
       }
+      if (buildThrew) {
+        // ISSUE-926: a build that threw is an error, never a pass that found
+        // nothing. The `ask-error` line above names the stage and message, so
+        // the named reason does not need `no-rows` to stand for a crash.
+        journal('cremate', { sessionId, fired: false, reason: 'error' });
+        return refuse('error');
+      }
       if (batch === null || batch.prompt === null) {
         // ISSUE-486: rows the durable unit claim dropped are a named
         // suppression, not an empty request; `no-rows` stays for a pass that
@@ -4735,9 +8534,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         if (unitClaimSuppressed(batch)) {
           journal('cremate', { sessionId, fired: false, reason: 'claimed-unit',
             claims: batch?.dropped.asked ?? 0 });
+          tabledNothing = true;
           return refuse('claimed-unit');
         }
         journal('cremate', { sessionId, fired: false, reason: 'no-rows' });
+        tabledNothing = true;
         return refuse('no-rows');
       }
       const rows = batch.rows.length;
@@ -4751,21 +8552,35 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         [CREMATE_RPC_FIELD_TRIGGER]: CREMATE_RPC_TRIGGER_MANUAL,
       });
       const sent = await askPass(entry, 'command', batch);
-      const fired = sent.outcome === 'fired';
+      /**
+       * ISSUE-926: `fired` is true only when at least one removal was stored.
+       * A readable reply that keeps every row stored nothing, so it is a
+       * `no-fire`, not a fire whose removals are coming.
+       */
+      const fired = sent.outcome === 'fired' && sent.answers.size > 0;
       /**
        * A readable `forgetall` applies at the next step transform, not here.
        * The latch waits for that apply: arming now would make the next
        * pre-apply reading the baseline (audit 1).
        */
-      deferred = fired && sent.answers.size > 0;
+      deferred = fired;
       /**
        * ISSUE-468: a claim or in-flight refusal is named; `no-fire` stays the
        * reason a table pass ran and the model answered without a removal.
+       * ISSUE-926: a timed-out, interrupted, thrown or unreadable ask is
+       * `ask-failed` — a named failure, never a claim that nothing was removed.
        */
-      let reason: OpencodeCremateReason = 'no-fire';
-      if (fired) reason = 'table';
+      let reason: OpencodeCremateReason;
+      if (sent.outcome === 'fired') reason = fired ? 'table' : 'no-fire';
+      else if (sent.outcome === 'attempted') reason = 'ask-failed';
       else if (sent.outcome === 'claimed-revision' || sent.outcome === 'ask-in-flight') {
         reason = sent.outcome;
+      } else if (sent.outcome === 'claimed-unit') reason = 'claimed-unit';
+      else {
+        reason = 'no-rows';
+        // A table was built but nothing was sent, so nothing was tabled; the
+        // crossing stays live exactly as the automatic lane's `no-table` does.
+        tabledNothing = true;
       }
       journal('cremate', { sessionId, fired, reason });
       emitRpcEvent(CREMATE_RPC_EVENT_ENDED, {
@@ -4784,12 +8599,34 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       if (deferred) {
         entry.deferredApply = true;
         entry.deferredFailures = 0;
+        // ISSUE-1000 (OpenCode half): a fired manual pass is a T1 pass for the
+    // T2-line rule. Its removals apply at the next transform, so the ladder is
+        // notified there, when it knows which pass completed.
+        entry.deferredT1Pass = tiered !== null;
       } else if (!skipped && entry.pruneTrigger.enabled && !buildThrew) {
         // A pass that stored no removal still re-arms like any completed pass
         // (ADR-0050 decision 3): nothing will change the surface later. A build
         // that THREW is not a pass at all (ISSUE-359): the latch stays exactly
         // as it was, so the next above-bar reading still fires.
-        entry.pruneTrigger.notePassCompleted();
+        // ISSUE-1000: in tiered mode a manual pass reports as a T1 pass, so its
+    // post-pass reading tests the T2 line; single-tier mode is unchanged.
+        if (tabledNothing) {
+          /**
+           * ISSUE-1301 D2: a manual pass that tabled nothing is the automatic
+           * lane's no-eligible crossing, not a completed pass. The crossing is
+           * NOT consumed (`notePassSkipped`, `packages/core/src/prune/window-trigger.ts:1150-1166`),
+           * so the next above-bar reading fires — the same latch state an
+           * automatic crossing with nothing eligible leaves (`:5749-5753`).
+           */
+          entry.pruneTrigger.notePassSkipped();
+        } else {
+          if (tiered !== null) entry.pruneTrigger.noteT1Completed();
+          else entry.pruneTrigger.notePassCompleted();
+          // ISSUE-1099: a pass that ended drops the row it read, as the step
+          // and deferred lanes do (ISSUE-816; the dsh pass-finally drop at
+          // `src/plugin.ts:5969-5977`).
+          entry.meterRowStale = true;
+        }
       }
     }
   }
@@ -4811,6 +8648,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     entry: OpencodeSessionEntry, sessionId: string,
   ): Promise<SessionSnapshot | null> {
     if (entry.lastMessages === null) return null;
+    /**
+     * ISSUE-929: the request-only apply is the shared port's owner. An ask
+     * that observes the held array here would replace that stage and drop the
+     * removals the apply is about to commit (port `observe`, `stage-dropped`),
+     * so the lane skips while an apply runs and otherwise waits for the
+     * request-only gate before it observes anything.
+     */
+    if (entry.applyInFlight) {
+      journal('at-rest', { sessionId, reason: 'busy', status: 'skipped', active: 'apply' });
+      return null;
+    }
+    if (entry.requestOnlyGate !== null) {
+      try { await entry.requestOnlyGate; } catch { /* the lane settles, never rejects */ }
+    }
     if (askGrammar === undefined || entry.stepAskFired) return null;
     /**
      * The idle depth reading's own projection of the last array. It is taken
@@ -4828,8 +8679,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     let standdown: OpencodeAskStanddownReason | null = null;
     try {
       idleSnapshot = entry.port.observe(entry.lastMessages);
-      crossed = entry.pruneTrigger.enabled
-        ? observeDepth(entry, idleSnapshot, entry.lastPrefix) : true;
+      /**
+       * ADR-0095 (design §4): in tiered mode the idle lane does not observe the
+       * trigger and does not ask automatically — a T2/T3 decision must never be
+       * read as a T1 crossing, and the ladder only ever runs over a request
+       * array. The turn-end observation below still runs.
+       */
+      crossed = tiered !== null ? false
+        : (entry.pruneTrigger.enabled ? observeDepth(entry, idleSnapshot, entry.lastPrefix) : true);
       if (crossed) {
         // ISSUE-447: the same durable-health read the step lane makes, before
         // the host is paid. A standdown is named, sends nothing, and leaves the
@@ -4845,6 +8702,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               sessionId, messages: entry.lastMessages, port: entry.port,
               seenNodeIds: entry.seenNodeIds, askedUnitIds: entry.askedUnitIds,
               round: entry.passRound, classes: entry.dedupeClasses,
+              ...(entry.askScope === undefined ? {} : { scope: entry.askScope }),
               appliedPlans: entry.appliedPlans,
               firstTrigger: entry.askFires === 0,
             });
@@ -4930,12 +8788,28 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     // A session this mount never transformed has no array and no estimate; the
     // idle is a fact about a session the adapter has not met yet.
     if (entry === undefined || entry.lastMessages === null) return;
+    /**
+     * ISSUE-929: a request-only apply holds the shared port. The observe below
+     * would replace that apply's staged array and drop its removals, so the
+     * idle lane skips while an apply is in flight and waits for the
+     * request-only gate otherwise, exactly as the transform lane does.
+     */
+    if (entry.applyInFlight) {
+      journal('at-rest', { sessionId, reason: 'busy', status: 'skipped', active: 'apply' });
+      return;
+    }
+    if (entry.requestOnlyGate !== null) {
+      try { await entry.requestOnlyGate; } catch { /* the lane settles, never rejects */ }
+      if (closing) return;
+    }
     // ADR-0062 D2 (ISSUE-373): with the awaited idle hook wired, the ask ran
     // there; this event path keeps only the observe/turn-fact lane.
     // ISSUE-395: the same guard `idleHookAsk` holds — a nested idle during an
     // in-flight step ask is not a pass: its depth reading would consume or arm
-    // a baseline for a pass the ask lock refuses (ADR-0050).
-    const idleSnapshot = askOnEvent && !entry.askInFlight
+    // a baseline for a pass the ask lock refuses (ADR-0050). ADR-0095: a live
+    // T3 `session.generate` holds the same lane, so an idle pass cannot collide
+    // with it either.
+    const idleSnapshot = askOnEvent && !entry.askInFlight && entry.t3InFlight === null
       ? await idleAsk(entry, sessionId) : null;
     try {
       /**
@@ -4962,7 +8836,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
        * next pass close and evict the LIVE turn's episodes. The fact waits for
        * an idle delivered with no ask in flight.
        */
-      if (!entry.askInFlight) {
+      if (!entry.askInFlight && entry.t3InFlight === null) {
         entry.completedThroughTurnOrdinal = Math.max(
           entry.completedThroughTurnOrdinal ?? -1, observed.currentTurnOrdinal);
       }
@@ -4993,8 +8867,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const entry = sessions.get(sessionId);
     if (entry === undefined || entry.lastMessages === null) return;
     // A nested ask's own idle hook firing is not a second pass: the ask that
-    // owns the drain is still in flight (the ISSUE-353 guard family).
-    if (entry.askInFlight) return;
+    // owns the drain is still in flight (the ISSUE-353 guard family). ADR-0095:
+    // a live T3 `session.generate` is the same in-flight window.
+    if (entry.askInFlight || entry.t3InFlight !== null) return;
     await idleAsk(entry, sessionId);
   }
   async function event(
@@ -5010,6 +8885,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       return;
     }
     if (sessionId === null) return;
+    if (type === 'session.step.failed') {
+      feedStepFailed(sessionId, data);
+      return;
+    }
     if (type === 'session.execution.interrupted') {
       /**
        * ISSUE-413: the host names a turn interrupt on its event stream. Resolve
@@ -5045,6 +8924,53 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       if (entry !== undefined) {
         entry.completedThroughTurnOrdinal = null;
         entry.port.clearCompletedTurnFact?.();
+        /**
+         * ADR-0095 (design §3): a COMMITTED revert rewrote the host's raw
+         * history, so the ladder's anchors describe an array that no longer
+         * exists. Clear the fold and summaries, re-arm the trigger cold and
+         * persist; a staged revert rewrote nothing and keeps them.
+         * ISSUE-887: the host-compaction generation moves too, so a T3 pass
+         * still in flight fails closed as `compaction-stale` and never
+         * overwrites the reset this revert landed.
+         */
+        if (type === 'session.revert.committed') {
+          if (tiered !== null) {
+            entry.hostCompactionGeneration += 1;
+            entry.pruneTrigger.noteColdBoundary();
+            entry.tiers = { ...emptyTierState(), trigger: entry.pruneTrigger.snapshot() };
+            // ISSUE-990 / ADR-0101 decision 5: the keeps resolve into a surface
+            // the revert erased, so they clear with the tier reset and land in
+            // the same atomic ask+tiers write.
+            entry.keptUnits.clear();
+            entry.persistAskState();
+          } else {
+            /**
+             * ISSUE-928: single-tier mode re-arms its latch on a committed
+             * revert too. The host rewrote the surface, so the pass history
+             * describes bytes that no longer exist; the saved snapshot follows
+             * the re-arm.
+             */
+            entry.pruneTrigger.noteColdBoundary();
+            /**
+             * ISSUE-1081: the last host row measured the pre-revert request, so
+             * it is not a reading of the rewritten surface. Drop it with the
+             * latch; the first post-revert reading falls back to the local
+             * estimate, exactly as after a native compaction (ISSUE-928).
+             */
+            entry.meterRowStale = true;
+            entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+            entry.keptUnits.clear();
+            entry.persistTierState();
+            entry.persistAskState();
+          }
+        }
+        /**
+         * ISSUE-924: a committed revert rewrote the history, so the array this
+         * mount held and its save no longer describe the host's surface. Drop
+         * both; the next transform re-stamps them. A manual `/cremate` between
+         * the two answers `no-array` instead of tabling pre-revert bytes.
+         */
+        if (type === 'session.revert.committed') dropHeldRequest(entry, sessionId);
       }
       journal('reverted', { sessionId, phase: type.slice('session.revert.'.length),
         ...(entry === undefined ? {} : { generation: entry.compactionGeneration }),
@@ -5066,53 +8992,270 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
        * is running it is DEFERRED to that window's end, so a second above-bar
        * ask is never armed from inside the first one's ask/apply.
        */
+      // ADR-0111: the hook carries no auto/manual reason, but the `started`
+      // event does and precedes the hook. Name the current compaction for the
+      // queued T2/T3 gate; `ended`/`failed` clear the name. The set works even
+      // when the event opens no entry yet.
+      if (phase === 'started') {
+        if (data['reason'] === 'manual') manualCompactions.add(sessionId);
+        else manualCompactions.delete(sessionId);
+      } else if (phase === 'ended' || phase === 'failed') {
+        manualCompactions.delete(sessionId);
+      }
       if (entry !== undefined && (phase === 'started' || phase === 'ended')) {
         entry.compactionGeneration += 1;
       }
       /**
-       * A native compaction rewrote the surface. Re-arm the depth latch as a
-       * fresh session (ADR-0050 decision 3 / Issue-022 DoD): the next above-bar
-       * reading fires, exactly like a first trigger on a new session. When an
-       * ask or its deferred apply is running the re-arm is DEFERRED to that
-       * window's end (ISSUE-423) and named on the same line.
+       * ADR-0089 decision 6 (ISSUE-725): our record's landing and failure
+       * settle on the host's own events, and neither re-arms the depth latch
+       * (ADR-0088 decision 9 — the record is a pass, not a forced loss) nor
+       * writes a `compacted` line (design §4). On `ended`, the row with the
+       * record id read back `completed` with `native` lands it: the units
+       * become applied under one `window-applied`/`window-unchanged` line. An
+       * `ended` that is the record's own but whose row lags leaves the state
+       * `requested`; the next `context` firing reads the row again before
+       * anything else (design §2 item 8) — until then no `compacted` line is
+       * written, or the gate `record-not-a-forced-loss` could catch our
+       * record's line behind a lagging row. ISSUE-814: the `ended` event
+       * carries no compaction id, so it is the record's own only when the
+       * read-back positively names it so — see the branch below. On `failed`
+       * carrying the record's id as `inputID`, the units stay pending and one
+       * `window-failed` line names the record (design §2 item 9). A `started`
+       * carrying the record's id settles with no line either (ISSUE-753 (c)).
        */
-      let deferred = false;
-      if (phase === 'ended' && entry !== undefined) {
-        if (entry.askInFlight || entry.applyInFlight) {
-          entry.compactionRearmDeferred = true;
-          deferred = true;
-          journal('compaction-deferred', { sessionId,
-            generation: entry.compactionGeneration,
-            window: entry.askInFlight ? 'ask' : 'apply',
-            reason: 'a compaction ended while an ask or apply was running; the latch re-arms '
-              + 'at that window\'s end, never mid-flight' });
-        } else {
-          entry.pruneTrigger.noteNativeCompaction();
+      let recordSettled = false;
+      if (entry !== undefined && entry.windowAsk.recordId !== null) {
+        const recordId = entry.windowAsk.recordId;
+        if (phase === 'ended') {
+          const landing = await settleWindowRecordLanding(entry);
           /**
-           * The compaction rewrote the surface, so the last idle's turn fact may
-           * point past the rebuilt array's current ordinal. Core refuses
-           * `completedThroughTurnOrdinal > currentTurnOrdinal` (`invalid-plan`,
-           * transcript ordinal), which would reject every later at-rest and
-           * prune plan. Drop the stale fact; the next projection falls back to
-           * its own `currentTurn - 1`. The port also retains the last fact a
-           * transform supplied (its `observe` merge is sticky), so clearing the
-           * mount's own fact is not enough: drop the port's too, or a no-options
-           * observation still clamps the stale fact up to the in-progress turn
-           * (ISSUE-362, ISSUE-300 close-record minor #1).
+           * ISSUE-814: this `ended` is the record's own only when the
+           * read-back positively names it so — the row with the record id is
+           * the newest compaction row (`landed` with `newest`, or `running`
+           * behind a row write that lags). Anything else counts as the host's
+           * compaction below: the newest compaction row is another one's
+           * (`host`), or nothing readable names ours (`unconfirmed`: no seam,
+           * a read that threw, a non-array, or no compaction row at all).
+           * `unconfirmed` used to settle the record here too, and a real host
+           * compaction's end was then swallowed: no `compacted` line, no host
+           * counter move, so the stored verdicts were applied against the
+           * rewritten array, and neither the latch re-arm nor the turn-fact
+           * reset ran. Being wrong on the host side is the safe side. Our own
+           * `ended` counted as a host compaction drops verdicts that are then
+           * asked again, may re-arm the latch one pass early, and writes a
+           * line the bench's add-up check flags; a host compaction's `ended`
+           * swallowed records receipts for an array that no longer exists and
+           * hides the forced loss. A `landed` record behind a newer
+           * compaction row did land — its row says so — so it lands above and
+           * the `ended` at hand still counts as the host's.
+           * A record ends once (ISSUE-814): the first `ended` after its own
+           * `started` spends the record's `ended`, taken as ours or not, and
+           * its id stands in `endedRecordId`, so a later `ended` is never ours
+           * whatever the read says. One of ours can be counted as the host's —
+           * our row not `completed` and a newer row above it — and it still
+           * ended our record, so the host's next `ended` must not be read as
+           * ours behind a read that throws. The host's `ended`, before the
+           * host's row is readable, reads our row exactly as our own `ended`
+           * did — `running`, or `completed` and still the newest. The record
+           * still lands by a `landed` read (above); the `ended` at hand counts
+           * as the host's below.
+           * An `ended` whose read named nothing (`unconfirmed`) is ours when
+           * the record's own `started` named it (ISSUE-814): the
+           * host began running it, a record ends once, and its `ended` was
+           * not spent yet. The state stays `requested`, and the next
+           * `context` firing reads the row again. The limit: without our
+           * `started` delivered, a throwing read still counts as the host's,
+           * because the `ended` event carries no id — the safe side.
+           * ISSUE-837: it still spends the record's `ended`, so the host's
+           * next `ended` — which reads our row `running`, or `completed` and
+           * newest, before the host's own row is readable — is not taken as
+           * ours and the host compaction counts in full. A `started` that
+           * arrives later proves the earlier ended cannot have been the
+           * record's own and clears the spend (`unconfirmedEndedRecordId`).
            */
-          entry.completedThroughTurnOrdinal = null;
-          entry.port.clearCompletedTurnFact?.();
+          const ownEndedSpent = entry.windowAsk.endedRecordId === recordId;
+          recordSettled = !ownEndedSpent
+            && (landing.verdict === 'running'
+              || (landing.verdict === 'landed' && landing.newest)
+              || (landing.verdict === 'unconfirmed'
+                && entry.windowAsk.startedRecordId === recordId));
+          if (recordSettled || entry.windowAsk.startedRecordId === recordId) {
+            entry.windowAsk.endedRecordId = recordId;
+          } else if (!ownEndedSpent && landing.verdict === 'unconfirmed') {
+            // ISSUE-837: nothing named the record and no started named it. The
+            // ended counts as the host's (the safe side), but it is still the
+            // record's first ended: spend it, or the host's next ended — the
+            // same read of our row — is taken as ours and its compaction is
+            // swallowed. A `started` arriving later clears this guess below.
+            entry.windowAsk.endedRecordId = recordId;
+            entry.windowAsk.unconfirmedEndedRecordId = recordId;
+          }
+        } else if (phase === 'failed' && data['inputID'] === recordId) {
+          failWindowRecord(entry);
+          recordSettled = true;
+        } else if ((phase === 'started' || phase === 'delta')
+          && data['inputID'] === recordId) {
+          // ISSUE-753 (c): the record's own progress events settle with no
+          // line (ADR-0088 decision 5.2 — the adapter writes no `compacted`
+          // line for its record). The generation still moves: the bump above
+          // already ran.
+          // The `delta` half is inert on a real host: its event carries no id.
+          entry.windowAsk.startedRecordId = recordId;
+          if (phase === 'started'
+            && entry.windowAsk.unconfirmedEndedRecordId === recordId) {
+            // ISSUE-837: the record began running after an unconfirmed `ended`
+            // spent its ended on the safe-side guess, so that ended cannot
+            // have been the record's own. Clear the guess and the spend; the
+            // host compaction the guess counted stands, as the safe side.
+            entry.windowAsk.unconfirmedEndedRecordId = null;
+            if (entry.windowAsk.endedRecordId === recordId) {
+              entry.windowAsk.endedRecordId = null;
+            }
+          }
+          recordSettled = true;
         }
       }
-      journal('compacted', { sessionId, phase,
-        ...(entry === undefined ? {} : { generation: entry.compactionGeneration }),
-        ...(phase === 'ended' ? { rearmed: !deferred, ...(deferred ? { deferred: true } : {}) } : {}),
-        ...(data['reason'] === undefined ? {} : { reason: data['reason'] }),
-        ...(data['cost'] === undefined ? {} : { costUsd: costOf(data['cost']) }),
-        ...(data['tokens'] === undefined ? {} : { tokens: data['tokens'] }),
-        ...(typeof text === 'string' ? { textLength: text.length } : {}),
-        ...(data['error'] === undefined ? {} : { error: data['error'] }),
-      });
+      // ISSUE-807: only the host's own compaction moves the counter the stale
+      // rule reads. Our record's events settled above and count for nothing.
+      if (entry !== undefined && (phase === 'started' || phase === 'ended') && !recordSettled) {
+        /**
+         * ISSUE-1021: the host publishes `started` before it calls the hook,
+         * so the first `started` delivered while this session's compaction
+         * hook call is in progress is that call's own compaction. Its bump
+         * must not reach the guard the call's forced pass reads, or the pass
+         * stands itself down. One start only: a second `started` during the
+         * same call is a later compaction and moves the generation, and every
+         * later `started`/`ended` (and a committed revert's reset) still moves
+         * it. A model switch does not move it: this counter counts the host's
+         * compactions only (ISSUE-807), and ADR-0103 decision 4 names a second
+         * compaction or a committed revert as the later movers.
+         */
+        const ownStartOfHook = phase === 'started' && entry.compactionHookInFlight
+          && !entry.compactionHookOwnStartSeen;
+        if (ownStartOfHook) entry.compactionHookOwnStartSeen = true;
+        else entry.hostCompactionGeneration += 1;
+      }
+      /**
+       * ISSUE-924: a compaction end rewrote the surface — ours or the host's —
+       * so the array this mount held and its save no longer describe the host's
+       * request. Drop both; the next transform re-stamps them. A manual
+       * `/cremate` between the two answers `no-array` instead of tabling
+       * pre-compaction bytes for a paid ask.
+       * ISSUE-928: the last host usage row measured the pre-compaction request,
+       * so the single-tier depth reading drops it too; a fresh row clears the
+       * flag in `feedStepRow`.
+       */
+      if (entry !== undefined && phase === 'ended') {
+        entry.meterRowStale = true;
+        dropHeldRequest(entry, sessionId);
+      }
+      if (!recordSettled) {
+        /**
+         * A native compaction rewrote the surface. Re-arm the depth latch as a
+         * fresh session (ADR-0050 decision 3 / Issue-022 DoD): the next above-bar
+         * reading fires, exactly like a first trigger on a new session. When an
+         * ask or its deferred apply is running the re-arm is DEFERRED to that
+         * window's end (ISSUE-423) and named on the same line.
+         */
+        let deferred = false;
+        if (phase === 'ended' && entry !== undefined) {
+          if (entry.askInFlight || entry.applyInFlight) {
+            entry.compactionRearmDeferred = true;
+            deferred = true;
+            journal('compaction-deferred', { sessionId,
+              generation: entry.compactionGeneration,
+              window: entry.askInFlight ? 'ask' : 'apply',
+              reason: 'a compaction ended while an ask or apply was running; the latch re-arms '
+                + 'at that window\'s end, never mid-flight' });
+            /**
+             * ADR-0095 (design §3): the host rewrote the surface, so the
+             * ladder's anchors are stale NOW even though the latch re-arm
+             * waits for the window's end. The records are cleared here; the
+             * trigger snapshot follows the deferred re-arm on the next write.
+             */
+            if (tiered !== null) {
+              entry.tiers = { ...emptyTierState(), trigger: entry.pruneTrigger.snapshot() };
+              // ISSUE-990 / ADR-0101 decision 5: a host compaction erased the
+              // surface the keeps resolved into, so they clear with the tier
+              // reset and land in the same atomic ask+tiers write.
+              entry.keptUnits.clear();
+              entry.persistAskState();
+            } else {
+              // ISSUE-928: the single-tier snapshot follows the deferred re-arm
+              // (settled in `settleCompactionRearm`), so a restart keeps it.
+              entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+              entry.keptUnits.clear();
+              entry.persistTierState();
+              entry.persistAskState();
+            }
+            /**
+             * ISSUE-915: the surface rewrite invalidates the recorded turn
+             * ordinals NOW, like the latch re-arm it waits for nothing. Drop the
+             * mount's fact and the port's retained copy exactly as the
+             * non-deferred branch below does (ISSUE-362), or the next
+             * projection clamps the stale fact to the rebuilt array's live
+             * turn.
+             */
+            entry.completedThroughTurnOrdinal = null;
+            entry.port.clearCompletedTurnFact?.();
+          } else {
+            entry.pruneTrigger.noteNativeCompaction();
+            /**
+             * ISSUE-1176 / ADR-0104 decision 2 / ADR-0106 decision 8: the
+             * native reset clears the old baseline, and the shared cold
+             * boundary makes the next reading the new one. Without it a
+             * reading just over the bar sees a null `lastFireUsage` and fires
+             * tier 1 immediately (100,001 on a 100,000 bar) instead of firing
+             * at baseline plus bar.
+             */
+            if (entry.pruneTrigger.enabled) {
+              entry.pruneTrigger.noteColdBoundary();
+            }
+            /**
+             * The compaction rewrote the surface, so the last idle's turn fact may
+             * point past the rebuilt array's current ordinal. Core refuses
+             * `completedThroughTurnOrdinal > currentTurnOrdinal` (`invalid-plan`,
+             * transcript ordinal), which would reject every later at-rest and
+             * prune plan. Drop the stale fact; the next projection falls back to
+             * its own `currentTurn - 1`. The port also retains the last fact a
+             * transform supplied (its `observe` merge is sticky), so clearing the
+             * mount's own fact is not enough: drop the port's too, or a no-options
+             * observation still clamps the stale fact up to the in-progress turn
+             * (ISSUE-362, ISSUE-300 close-record minor #1).
+             */
+            entry.completedThroughTurnOrdinal = null;
+            entry.port.clearCompletedTurnFact?.();
+            /**
+             * ADR-0095 (design §3): a real native compaction rewrote the raw
+             * surface, so the durable fold and summaries no longer anchor it.
+             * Clear them, keep the freshly re-armed trigger and persist.
+             */
+            if (tiered !== null) {
+              entry.tiers = { ...emptyTierState(), trigger: entry.pruneTrigger.snapshot() };
+              // ISSUE-990 / ADR-0101 decision 5: a host compaction erased the
+              // surface the keeps resolved into, so they clear with the tier
+              // reset and land in the same atomic ask+tiers write.
+              entry.keptUnits.clear();
+              entry.persistAskState();
+            } else {
+              // ISSUE-928: single-tier mode saves the freshly re-armed latch.
+              entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+              entry.keptUnits.clear();
+              entry.persistTierState();
+              entry.persistAskState();
+            }
+          }
+        }
+        journal('compacted', { sessionId, phase,
+          ...(entry === undefined ? {} : { generation: entry.compactionGeneration }),
+          ...(phase === 'ended' ? { rearmed: !deferred, ...(deferred ? { deferred: true } : {}) } : {}),
+          ...(data['reason'] === undefined ? {} : { reason: data['reason'] }),
+          ...(data['cost'] === undefined ? {} : { costUsd: costOf(data['cost']) }),
+          ...(data['tokens'] === undefined ? {} : { tokens: data['tokens'] }),
+          ...(typeof text === 'string' ? { textLength: text.length } : {}),
+          ...(data['error'] === undefined ? {} : { error: data['error'] }),
+        });
+      }
     }
     // Unknown event types are ignored, never guessed at. `session.deleted` is
     // handled by the tracked wrapper below: its eviction drains the mount's
@@ -5130,7 +9273,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const sessionId = typeof input.sessionID === 'string' ? input.sessionID : '';
     const callId = typeof input.id === 'string' ? input.id : '';
     const tool = typeof input.tool === 'string' ? input.tool : '';
-    journal('tool-observed', { sessionId, tool, callId });
+    // A `necromancy` line states whether the recall was answered (ISSUE-755):
+    // the host's own `completed` status is the answer; other tools' lines are
+    // unchanged.
+    journal('tool-observed', { sessionId, tool, callId,
+      ...(tool === OPENCODE_RECALL_TOOL_NAME
+        ? { answered: input.status === 'completed' } : {}) });
   }
 
   /**
@@ -5152,6 +9300,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * The recall source. The host's tool context names the session, so a
    * multi-session host reads the ledger it asked from; a call whose context
    * names none resolves through `contextFreeSession`, never a last-seen global.
+   * A fork reads its own ledger first, then its open parent's (ISSUE-735).
    */
   async function recallRecord(
     id: Parameters<Ledger['recall']>[0], contextSessionId: string | null,
@@ -5159,21 +9308,40 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const sessionId = contextSessionId ?? contextFreeSession();
     const entry = await sessionFor(sessionId);
     if (entry === null) throw new Error('cremator: recall has no ledger for this session');
-    // The mount's source index answers a ledger miss from an unchanged file
-    // (ISSUE-522; dsh `recallFromSource`). No reader means a miss stays
-    // `not-found`, exactly as before.
-    const reader = entry.port.recallReader?.() ?? null;
-    return reader === null ? entry.ledger.recall(id) : entry.ledger.recall(id, { reader });
+    return opencodeRecallThroughFork(entry)(id);
   }
 
-  const baseTool = createOpencodeTool({ recall: recallRecord });
   /**
-   * The disposed answer a tool gives after cleanup (ISSUE-420): a plain tool
-   * result, so a stale recall never throws outward and never touches state.
+   * The coverage notice one recall answer carries (ADR-0012 decision 2). The
+   * proof is the durable tier record this mount holds: a fold or summary whose
+   * shadowed span named the id in a receipt line. Null when no record proves
+   * coverage — a memory mount keeps no durable record, and a cleared record
+   * (host compaction ended, a cold boundary, a committed revert) proves
+   * nothing, so the answer is unchanged.
    */
-  const disposedToolResult = Object.freeze({
-    content: 'cremator: this mount has been disposed; no ledger is open',
-  });
+  function recallCoverageOf(id: RecallId, contextSessionId: string | null): string | null {
+    if (selection.kind !== 'durable') return null;
+    const sessionId = contextSessionId ?? (sessions.size === 1
+      ? [...sessions.keys()][0] as string : null);
+    if (sessionId === null) return null;
+    const entry = sessions.get(sessionId);
+    if (entry === undefined) return null;
+    const names = (ids: readonly string[] | undefined): boolean =>
+      ids !== undefined && ids.includes(id);
+    const fold = entry.tiers.fold;
+    if (fold !== null && names(fold.recallIds)) {
+      return recallCoverageNotice('tier-2 fold', tierFoldMessageId(fold.endAnchor.sha256));
+    }
+    for (const summary of entry.tiers.summaries) {
+      if (names(summary.recallIds)) {
+        return recallCoverageNotice('tier-3 summary',
+          tierSummaryMessageId(summary.part, summary.endAnchor.sha256));
+      }
+    }
+    return null;
+  }
+
+  const baseTool = createOpencodeTool({ recall: recallRecord, coverageNotice: recallCoverageOf });
   /**
    * The session a `necromancy` call names (ISSUE-521 item 4). A tool call is
    * mount work like a transform: it reads the ledger. Tracked with its session,
@@ -5224,12 +9392,176 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       askRetry: OPENCODE_ASK_RETRY,
       askRefusedRetry: OPENCODE_ASK_REFUSED_RETRY,
       askTimeoutMs,
-      /** The depth trigger and the dedupe switches this mount runs. */
+      /** The depth trigger and the dedupe switches this mount runs. Both stop
+       * lines come from core's own rule, read off the configured window: no
+       * session is open yet, and the adapter keeps no copy of the share. */
       trigger: { bar: pruneThresholdTokens, window: contextWindowTokens,
-        skipAt: contextWindowTokens === null ? null : Math.ceil(contextWindowTokens * 0.75) },
+        skipAt: skipThresholdOf(contextWindowTokens),
+        postPassStopAt: postPassStopThresholdOf(contextWindowTokens) },
       dedupeClasses: { ...(options.dedupeClasses ?? {}) },
     }),
+    // ADR-0095 (design §3): the ladder's resolved config rides the mount-scoped
+    // row. The window/bar above stay the CONFIGURED values; a tiered mount may
+    // resolve its window later from the host catalog (the per-session lines
+    // name that).
+    ...(tiered === null ? {} : { tieredCompaction: tiered }),
     revertHistory: declared.revertHistory === true, node: process.version });
+
+  /**
+   * ISSUE-1192 / ADR-0110: the pill's tier policy. The record lives beside the
+   * session's ledger; the ladder reads the same record when a session opens and
+   * whenever its window changes, so the menu and the passes cannot disagree.
+   * Precedence: per-session record, then `crematorTieredCompaction`, then the
+   * shipped default.
+   */
+  const policies = new OpencodeSessionPolicyStore();
+  /**
+   * ADR-0115: one record for the whole storage root, the values a session
+   * without its own `policy.json` starts from. It sits beside `sessions/`.
+   */
+  const policyDefaults = new OpencodePolicyDefaultsStore();
+  const policyMount = (): OpencodePolicyMount | null => tiered === null ? null : {
+    enabled: tiered.enabled,
+    pruneThresholdTokens: tiered.pruneThresholdTokens,
+    t2PostPassRatio: tiered.t2PostPassRatio,
+    tierLineRatio: tiered.tierLineRatio,
+  };
+  const policyTarget = (sessionId: string): StorageTarget =>
+    sessionPolicyTarget(sessionStorage(selection, sessionId), sessionId);
+  const policyViewOf = (sessionId: string): OpencodePolicyView => {
+    const entry = sessions.get(sessionId);
+    const windowTokens = entry?.windowTokens ?? contextWindowTokens;
+    const trigger = entry === undefined || tiered === null
+      ? null : entry.pruneTrigger.snapshot();
+    return policyView({
+      mount: policyMount(),
+      policy: policies.read(policyTarget(sessionId)),
+      defaults: policyDefaults.read(selection),
+      windowTokens,
+      hostPointTokens: hostPointForWindow(windowTokens),
+      lastFireUsage: trigger === null ? null : trigger.lastFireUsage ?? null,
+      // ADR-0129: the queued tier 2 is the fold the menu reports. The view
+      // names the point from the option in force, so the line and the ladder
+      // cannot disagree.
+      foldArmed: trigger !== null && trigger.t2Queued === true,
+    });
+  };
+  const applyPolicy = (entry: OpencodeSessionEntry): void => {
+    if (tiered === null) return;
+    const overrides = overridesOf(
+      withDefaults(policies.read(policyTarget(entry.sessionId)), policyDefaults.read(selection)),
+      entry.windowTokens,
+      policyMount(),
+    );
+    entry.pruneTrigger.applySessionPolicy(overrides);
+  };
+  const policySetOf = (sessionId: string, draft: unknown): OpencodePolicyView => {
+    const target = policyTarget(sessionId);
+    const entry = sessions.get(sessionId);
+    const record = isRecord(draft) ? draft : {};
+    if (record['clear'] === true) {
+      policies.clear(target);
+      if (entry !== undefined) applyPolicy(entry);
+      return { ...policyViewOf(sessionId), ok: true };
+    }
+    const mountPolicy = policyMount();
+    if (mountPolicy === null) {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: 'tiered-off: crematorTieredCompaction is off; there is no ladder to set',
+      };
+    }
+    const merged = mergePolicyDraft(policies.read(target), record);
+    if (!merged.ok) {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: `${merged.refusal.reason}: ${merged.refusal.detail}`,
+      };
+    }
+    try {
+      policies.write(target, merged.policy);
+    } catch (error) {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: `save-failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (entry !== undefined) applyPolicy(entry);
+    return { ...policyViewOf(sessionId), ok: true };
+  };
+  /**
+   * ADR-0115: writes the all-sessions defaults. A draft names the fields to
+   * change; `fromSession: true` copies what this session's sliders show instead.
+   * `clear: true` removes the record whole, so the mount's own config answers
+   * again (decision 6); it is handled before the tiered check, exactly as
+   * `policy.set` handles a session's clear, because dropping a record cannot
+   * depend on a ladder being mounted.
+   * The answer is the same view `policy.get` gives, so the menu repaints from
+   * the record it just wrote. A refusal names its reason and keeps the record.
+   */
+  const policySetDefaultsOf = (sessionId: string, draft: unknown): OpencodePolicyView => {
+    const record = isRecord(draft) ? draft : {};
+    if (record['clear'] === true) {
+      policyDefaults.clear(selection);
+      // Every live session may have started from the record that just went away,
+      // so each ladder is re-applied from what it reads now: its own
+      // `policy.json` first, then the mount's config.
+      for (const entry of sessions.values()) applyPolicy(entry);
+      return { ...policyViewOf(sessionId), ok: true };
+    }
+    const mountPolicy = policyMount();
+    if (mountPolicy === null) {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: 'tiered-off: crematorTieredCompaction is off; there is no ladder to set',
+      };
+    }
+    const current = policyDefaults.read(selection);
+    let next: OpencodeSessionPolicy;
+    if (record['fromSession'] === true) {
+      // The effective values are the view's own numbers: the same percents and
+      // switch the three sliders show. A percent the view cannot name (no
+      // window) keeps the default the record already has.
+      const view = policyViewOf(sessionId);
+      next = {
+        autoPrune: view.autoPrune,
+        t1Percent: view.effectivePercent?.t1 ?? current.t1Percent,
+        t2Percent: view.effectivePercent?.t2 ?? current.t2Percent,
+        t3Percent: view.effectivePercent?.t3 ?? current.t3Percent,
+        // ADR-0129: the option is a value the copy carries like the switch, so
+        // a session's own answer becomes the default.
+        stopAutoTriggerNearCompaction:
+          view.stopAutoTriggerNearCompaction ?? current.stopAutoTriggerNearCompaction,
+      };
+    } else {
+      const merged = mergePolicyDraft(current, record);
+      if (!merged.ok) {
+        return {
+          ...policyViewOf(sessionId),
+          ok: false,
+          reason: `${merged.refusal.reason}: ${merged.refusal.detail}`,
+        };
+      }
+      next = merged.policy;
+    }
+    try {
+      policyDefaults.write(selection, next);
+    } catch (error) {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: `save-failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    // A session that set a field keeps it; every other field now reads the new
+    // default, so each live ladder is re-applied.
+    for (const entry of sessions.values()) applyPolicy(entry);
+    return { ...policyViewOf(sessionId), ok: true };
+  };
 
   const mount: OpencodeMount = {
     sessions,
@@ -5265,16 +9597,51 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         const data = isRecord(value.data) ? value.data : {};
         const sessionId = typeof data['sessionID'] === 'string' ? data['sessionID'] : null;
         if (sessionId === null) return;
-        await drainSessionInFlight(sessionId, work);
-        if (await releaseSession(sessionId)) {
-          journal('session-evicted', { sessionId, reason: 'session.deleted' });
+        /**
+         * ISSUE-930: resolve every ask waiting on this session BEFORE the
+         * drain. A deadline-free ask then settles as an interrupt instead of
+         * holding the drain — and the single event consumer — for the rest of
+         * the mount's life.
+         */
+        const entry = sessions.get(sessionId);
+        if (entry !== undefined && entry.askInterrupts.size > 0) {
+          for (const interrupt of entry.askInterrupts) interrupt('session.deleted');
+          entry.askInterrupts.clear();
         }
+        const pending = [...inFlight].filter(item => item !== work
+          && inFlightSession.get(item) === sessionId);
+        if (pending.length === 0) {
+          // Nothing to drain: the release is the eviction, and the event call
+          // still lands it before it resolves (ISSUE-379).
+          if (await releaseSession(sessionId)) {
+            journal('session-evicted', { sessionId, reason: 'session.deleted' });
+          }
+          return;
+        }
+        /**
+         * The drain and release run detached from the consumer: awaiting them
+         * here would stop every other session's events until the deleted
+         * session's paid call settles. Work that is still in flight is drained
+         * first (tracked at mount scope, so `close()` still waits for it), and
+         * the release follows the drain as before.
+         */
+        const eviction = (async (): Promise<void> => {
+          await drainSessionInFlight(sessionId, work);
+          if (await releaseSession(sessionId)) {
+            journal('session-evicted', { sessionId, reason: 'session.deleted' });
+          }
+        })();
+        void track(eviction);
       })(), eventSessionId);
       return work;
     },
     afterTool: input => track(afterTool(input),
       typeof input?.sessionID === 'string' ? input.sessionID : null),
     cremate: sessionId => track(cremate(sessionId), sessionId),
+    cremateT2: sessionId => track(cremateT2(sessionId), sessionId),
+    policyGet: sessionId => policyViewOf(sessionId),
+    policySet: (sessionId, draft) => policySetOf(sessionId, draft),
+    policySetDefaults: (sessionId, draft) => policySetDefaultsOf(sessionId, draft),
     setRpcEmitter: (emit) => { rpcEmit = emit; },
     idle: sessionId => track(idleHookAsk(sessionId), sessionId),
     get idleAskOnEvent(): boolean { return idleAskOnEvent; },
@@ -5331,6 +9698,8 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
 interface SharedMountPolicy {
   readonly excludeTools: readonly string[];
   readonly askGrammar: string | null;
+  readonly askScope: OpencodeAskScope | null;
+  readonly tieredCompaction: TieredCompactionConfig | null;
   readonly contextWindowTokens: number | null;
   readonly pruneThresholdTokens: number | null;
   readonly dedupeClasses: DedupeClasses;
@@ -5338,11 +9707,29 @@ interface SharedMountPolicy {
 }
 
 function sharedMountPolicyOf(options: OpencodeMountOptions): SharedMountPolicy {
+  /**
+   * ADR-0095 (design §3): the ladder is part of the policy identity, in its
+   * canonical resolved form (fixed key order, `null` when off), and so are the
+   * two options it auto-defaults. Two activations that would mount different
+   * ladders on one root must not silently reuse one mount.
+   */
+  const tiered = resolveOpencodeTieredCompaction(options.tieredCompaction);
   return {
     excludeTools: [...(options.excludeTools ?? [])].sort(),
-    askGrammar: options.askGrammar ?? null,
+    askGrammar: askGrammarOf(options.askGrammar)
+      ?? (tiered === null ? null : OPENCODE_ASK_GRAMMAR),
+    askScope: askScopeOf(options.askScope) ?? (tiered === null ? null : 'expanded'),
+    tieredCompaction: tiered,
     contextWindowTokens: options.contextWindowTokens ?? null,
-    pruneThresholdTokens: options.pruneThresholdTokens ?? null,
+    /**
+     * `createOpencodeMount` reads an absent bar as the ladder's own default
+     * (`tier-config`, the same fallback at :2917), so the identity must
+     * resolve it the same way: `{tieredCompaction: true}` and
+     * `{tieredCompaction: true, pruneThresholdTokens: <default>}` describe one
+     * mount and must not report a false mismatch.
+     */
+    pruneThresholdTokens: options.pruneThresholdTokens
+      ?? (tiered !== null ? tiered.pruneThresholdTokens : null),
     dedupeClasses: canonicalDedupeClasses(options.dedupeClasses),
     askTimeoutMs: options.askTimeoutMs ?? null,
   };
@@ -5370,6 +9757,10 @@ function sharedPolicyMismatch(
     out.push('excludeTools');
   }
   if (first.askGrammar !== next.askGrammar) out.push('askGrammar');
+  if (first.askScope !== next.askScope) out.push('askScope');
+  if (JSON.stringify(first.tieredCompaction) !== JSON.stringify(next.tieredCompaction)) {
+    out.push('tieredCompaction');
+  }
   if (first.contextWindowTokens !== next.contextWindowTokens) out.push('contextWindowTokens');
   if (first.pruneThresholdTokens !== next.pruneThresholdTokens) out.push('pruneThresholdTokens');
   if (JSON.stringify(first.dedupeClasses) !== JSON.stringify(next.dedupeClasses)) {
@@ -5396,7 +9787,27 @@ interface SharedMountLease {
   readonly sinkKey: string | null;
   /** The host's `session.generate` for this location, when the ask lane is on. */
   readonly askGenerate: ((input: OpencodeGenerateInput) => Promise<OpencodeGenerateOutput>) | null;
-  readonly resolveModelWindow: ((ref: OpencodeModelRef) => number | null) | null;
+  /**
+   * The host's `session.compact` for this location, when it exposes one
+   * (ADR-0089 decision 1); the record ask of the lease's sessions routes here.
+   */
+  readonly sessionCompact:
+    ((input: OpencodeCompactInput) => Promise<OpencodeCompactOutput>) | null;
+  /**
+   * The host's `session.context` for this location, when it exposes one
+   * (ADR-0089 decision 3); the record claim of the lease's sessions reads the
+   * running row here.
+   */
+  readonly sessionContext:
+    ((input: { readonly sessionID: string }) => Promise<unknown>) | null;
+  /**
+   * The host's `session.get` for this location, when it exposes one
+   * (ISSUE-735); the fork detection at a session open reads the parent id here.
+   */
+  readonly sessionGet:
+    ((input: { readonly sessionID: string }) => Promise<unknown>) | null;
+  readonly resolveModelWindow:
+    ((ref: OpencodeModelRef) => number | null | Promise<number | null>) | null;
   /**
    * This activation's own RPC event channel (ADR-0073), or null when its
    * registration answered none. The shared mount has one emitter slot, so the
@@ -5607,9 +10018,59 @@ function sharedGenerateFor(
   return generate(input);
 }
 
+/**
+ * The record seam for one session: the same lease `sharedGenerateFor` picks.
+ * A group created by an activation without the seam serves no record ask until
+ * a lease that carries one is joined — the ask then routes to it.
+ */
+function sharedCompactFor(
+  group: SharedMountGroup, input: OpencodeCompactInput,
+): Promise<OpencodeCompactOutput> {
+  const owner = group.sessionLease.get(input.sessionID);
+  const lease = owner === undefined ? undefined : group.leases.get(owner);
+  const compact = lease?.sessionCompact ?? sharedPrimaryLease(group)?.sessionCompact;
+  if (compact === undefined || compact === null) {
+    return Promise.reject(new Error(
+      'cremator: no session.compact seam is available for this session'));
+  }
+  return compact(input);
+}
+
+/**
+ * The record claim's row-read seam for one session: the same lease
+ * `sharedCompactFor` picks. A group where no lease carries the seam reads no
+ * rows — the asked flag stays the only claim (ADR-0089 decision 3); the
+ * claim's own read treats a non-array answer as no row.
+ */
+function sharedContextFor(
+  group: SharedMountGroup, input: { readonly sessionID: string },
+): Promise<unknown> {
+  const owner = group.sessionLease.get(input.sessionID);
+  const lease = owner === undefined ? undefined : group.leases.get(owner);
+  const context = lease?.sessionContext ?? sharedPrimaryLease(group)?.sessionContext;
+  if (context === undefined || context === null) return Promise.resolve(null);
+  return context(input);
+}
+
+/**
+ * The fork lane's parent-id read for one session: the same lease
+ * `sharedContextFor` picks. A group where no lease carries the seam answers
+ * nothing — a session open then reads no parent and stays parentless
+ * (ISSUE-735).
+ */
+function sharedGetFor(
+  group: SharedMountGroup, input: { readonly sessionID: string },
+): Promise<unknown> {
+  const owner = group.sessionLease.get(input.sessionID);
+  const lease = owner === undefined ? undefined : group.leases.get(owner);
+  const get = lease?.sessionGet ?? sharedPrimaryLease(group)?.sessionGet;
+  if (get === undefined || get === null) return Promise.resolve(null);
+  return get(input);
+}
+
 function sharedResolveWindowFor(
   group: SharedMountGroup, ref: OpencodeModelRef,
-): number | null {
+): number | null | Promise<number | null> {
   const first = sharedPrimaryLease(group);
   const resolveWindow = first?.resolveModelWindow ?? null;
   return resolveWindow === null ? null : resolveWindow(ref);
@@ -5681,6 +10142,14 @@ async function sharedAcquire(
     readonly lease: Omit<SharedMountLease, 'disposed' | 'idleHookRegistered'>;
   },
 ): Promise<{ readonly group: SharedMountGroup; readonly lease: SharedMountLease }> {
+  /**
+   * ADR-0095 (design §3): the ladder is resolved before the mount is created,
+   * so its auto-set ask grammar is servable. A tiered activation with no
+   * explicit `crematorAskGrammar` still needs the host's `session.generate`
+   * bound as the mount's ask seam, or `createOpencodeMount` would refuse the
+   * auto-set grammar at startup.
+   */
+  const tiered = resolveOpencodeTieredCompaction(params.options.tieredCompaction);
   for (;;) {
     const existing = sharedMountState.groups.get(params.root);
     if (existing === undefined) break;
@@ -5719,8 +10188,27 @@ async function sharedAcquire(
       // One fan-out for every activation's journal; the mount's own lines are
       // written once per distinct sink, never once per location.
       journal: record => { sharedEmit(group, record); },
-      ...(params.options.askGrammar === undefined
-        ? {} : { askGenerate: (input) => sharedGenerateFor(group, input) }),
+      ...(params.options.askGrammar !== undefined || tiered !== null
+        ? { askGenerate: (input) => sharedGenerateFor(group, input) } : {}),
+      // ISSUE-772: the option may be unset while the lease still carries the
+      // host's own `session.compact` (setup binds it there). Supplying the
+      // fan-out only for the option left the record ask reading `no-seam` on
+      // a real host; "no-seam" is the truth only when the lease has none too.
+      ...(params.options.sessionCompact === undefined
+        && params.lease.sessionCompact === null
+        ? {} : { sessionCompact: (input) => sharedCompactFor(group, input) }),
+      // ISSUE-775: the same mirror as ISSUE-772. The option is unset on a real
+      // host while the lease carries the host's own `session.context`, so the
+      // row read (the claim's safety net and the landing read-back) was absent
+      // on the shared path.
+      ...(params.options.sessionContext === undefined
+        && params.lease.sessionContext === null
+        ? {} : { sessionContext: (input) => sharedContextFor(group, input) }),
+      // ISSUE-775: the same mirror for `session.get`; the fork lane read no
+      // parent on a real host because the option is unset there.
+      ...(params.options.sessionGet === undefined
+        && params.lease.sessionGet === null
+        ? {} : { sessionGet: (input) => sharedGetFor(group, input) }),
       resolveModelWindow: ref => sharedResolveWindowFor(group, ref),
     });
   } catch (error) {
@@ -5743,6 +10231,18 @@ async function sharedAcquire(
  * and closes every owned ledger.
  */
 export function createOpencodePlugin(options: OpencodeMountOptions = {}): OpencodePluginDefinition {
+  /**
+   * ISSUE-933, ISSUE-1082: the record of the `necromancy` registration per host
+   * and storage root. The host rebuilds every transformable registry from an
+   * empty base on each read and replays each transform (2.4.0 `state.ts`
+   * `get`), so the transform callback must add the tool on every invocation.
+   * This record only points that one registration at the newest activation's
+   * mount: a retry after a failed setup adds the tool again under the same
+   * effective name, and the host's name-keyed commit keeps exactly one.
+   */
+  const toolRegistrations = new WeakMap<
+    OpencodePluginContext, Map<string, { target: OpencodeMount }>
+  >();
   return Object.freeze({
     id: OPENCODE_PLUGIN_NAME,
     setup: async (context: OpencodePluginContext) => {
@@ -5755,6 +10255,13 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
           && typeof context.location?.directory === 'string'
           && context.location.directory.length > 0
           ? { workspaceRoot: context.location.directory } : {}) };
+      /**
+       * ADR-0095 (design §3): the ladder is resolved BEFORE the shared-mount
+       * decision and the lease's `sessionCompact` selection. A tiered mount
+       * always needs an ask seam (its grammar is auto-set), and never uses the
+       * record/`session.compact` lane.
+       */
+      const tiered = resolveOpencodeTieredCompaction(merged.tieredCompaction);
       // A caller-supplied seam (a test) wins; otherwise the host's own
       // `session.generate`. An enabled ask without either is a mount bug, not a
       // silent absence: this host must answer the question the run says it
@@ -5762,14 +10269,91 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
       const askGenerate = merged.askGenerate
         ?? (typeof context.session.generate === 'function'
           ? context.session.generate.bind(context.session) : undefined);
-      if (merged.askGrammar !== undefined && askGenerate === undefined) {
-        throw new TypeError('cremator: crematorAskGrammar is on but this host exposes no '
-          + 'session.generate; the bench-only ask cannot be mounted');
+      if ((merged.askGrammar !== undefined || tiered !== null) && askGenerate === undefined) {
+        throw new TypeError(merged.askGrammar !== undefined
+          ? 'cremator: crematorAskGrammar is on but this host exposes no '
+            + 'session.generate; the bench-only ask cannot be mounted'
+          : 'cremator: crematorTieredCompaction is on but this host exposes no '
+            + 'session.generate; the ladder cannot be mounted');
       }
+      // The record ask's seam (ADR-0089 decision 1), the same way: a
+      // caller-supplied seam wins, else the host's own `session.compact`.
+      // Absent mounts fine — the pending units stay for the request-only
+      // fallback, and no record is asked. ADR-0095 turns the record lane off
+      // whole in tiered mode (design §3): the lease carries no seam, so the
+      // shared mount's createOpencodeMount force is not the only gate.
+      const sessionCompact = tiered !== null ? undefined
+        : merged.sessionCompact
+          ?? (typeof context.session.compact === 'function'
+            ? context.session.compact.bind(context.session) : undefined);
+      // The record claim's row-read seam (ADR-0089 decision 3), the same way:
+      // the host's own `session.context` when it exists. Absent leaves the
+      // asked flag the only claim.
+      const sessionContext = merged.sessionContext
+        ?? (typeof context.session.context === 'function'
+          ? context.session.context.bind(context.session) : undefined);
+      // The fork lane's parent-id seam (ISSUE-735), the same way: the host's
+      // own `session.get` when it exists. Absent, no session is a fork.
+      const sessionGet = merged.sessionGet
+        ?? (typeof context.session.get === 'function'
+          ? context.session.get.bind(context.session) : undefined);
       // ISSUE-432: the host's model catalog names the window a newly selected
       // model declares, so a mid-session switch can be journalled with it. The
       // operator's configured window is still authoritative and is not replaced.
+      /**
+       * ISSUE-887 (real 2.4.0): `context.model` exposes `list()` (async) and no
+       * `get()`. `await list()` answers `{location, data: [...]}` on a real
+       * host (a bare array or `{models: [...]}` on some builds), and an empty
+       * list at setup. A sync `get` keeps its direct lookup; a `list`-only
+       * catalog resolves asynchronously, and the parsed map is cached ONLY once
+       * a non-empty list answered — an early empty list is retried on the next
+       * hook instead of pinning "no window" for the session.
+       */
       const catalog = context.model;
+      let catalogWindowMap: Map<string, number> | null = null;
+      /**
+       * ISSUE-919: one catalog fetch at a time. A model missing from a cached
+       * non-empty list still fetches again — the host's list can gain it after
+       * setup — and resolutions that arrive while a fetch runs share it, so
+       * the retry is bounded to one call per boundary rather than one per
+       * waiting session. The retries stop once the model resolves.
+       */
+      let catalogFetch: Promise<Map<string, number>> | null = null;
+      const catalogList = typeof catalog?.list === 'function' ? catalog.list : null;
+      const catalogWindowKey = (provider: string, model: string): string =>
+        `${provider}\u0000${model}`;
+      const fetchCatalogWindows = (): Promise<Map<string, number>> => {
+        if (catalogFetch !== null) return catalogFetch;
+        const started = (async (): Promise<Map<string, number>> => {
+          if (catalogList === null) return new Map();
+          const raw = await catalogList();
+          const list: readonly unknown[] = Array.isArray(raw)
+            ? raw
+            : isRecord(raw) && Array.isArray(raw['data'])
+              ? raw['data']
+              : isRecord(raw) && Array.isArray(raw['models']) ? raw['models'] : [];
+          const parsed = new Map<string, number>();
+          for (const item of list) {
+            if (!isRecord(item)) continue;
+            const providerID = item['providerID'];
+            const limit = isRecord(item['limit']) ? item['limit'] : null;
+            const declared = limit === null ? undefined : limit['context'];
+            if (typeof providerID !== 'string' || typeof declared !== 'number'
+              || !Number.isSafeInteger(declared) || declared <= 0) continue;
+            const modelID = typeof item['modelID'] === 'string' ? item['modelID'] : null;
+            const id = typeof item['id'] === 'string' ? item['id'] : null;
+            if (modelID !== null) {
+              parsed.set(catalogWindowKey(providerID, modelID), declared);
+            }
+            if (id !== null && id !== modelID) {
+              parsed.set(catalogWindowKey(providerID, id), declared);
+            }
+          }
+          return parsed;
+        })();
+        catalogFetch = started.finally(() => { catalogFetch = null; });
+        return catalogFetch;
+      };
       const resolveModelWindow = merged.resolveModelWindow
         ?? (typeof catalog?.get === 'function'
           ? (ref: OpencodeModelRef): number | null => {
@@ -5778,7 +10362,21 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
             return typeof declared === 'number' && Number.isSafeInteger(declared) && declared > 0
               ? declared : null;
           }
-          : undefined);
+          : catalogList !== null
+            ? async (ref: OpencodeModelRef): Promise<number | null> => {
+              if (ref.provider === null || ref.model === null) return null;
+              const key = catalogWindowKey(ref.provider, ref.model);
+              const cached = catalogWindowMap?.get(key);
+              if (cached !== undefined) return cached;
+              try {
+                const parsed = await fetchCatalogWindows();
+                if (parsed.size > 0) catalogWindowMap = parsed;
+                return parsed.get(key) ?? null;
+              } catch {
+                return null;
+              }
+            }
+            : undefined);
       /**
        * One sink for every line this activation writes itself (registration
        * outcomes, event-loop failures). The mount's own lines go through the
@@ -5821,6 +10419,9 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
                 ? sharedSinkKeyOf(merged.journal)
                 : `file:${resolve(merged.journalFile ?? '')}`),
             askGenerate: askGenerate ?? null,
+            sessionCompact: sessionCompact ?? null,
+            sessionContext: sessionContext ?? null,
+            sessionGet: sessionGet ?? null,
             resolveModelWindow: resolveModelWindow ?? null,
             rpcEmit: null,
           },
@@ -5833,6 +10434,9 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
         mount = createOpencodeMount({
           ...merged, journal: emit,
           ...(askGenerate === undefined ? {} : { askGenerate }),
+          ...(sessionCompact === undefined ? {} : { sessionCompact }),
+          ...(sessionContext === undefined ? {} : { sessionContext }),
+          ...(sessionGet === undefined ? {} : { sessionGet }),
           ...(resolveModelWindow === undefined ? {} : { resolveModelWindow }),
         });
       }
@@ -5886,7 +10490,32 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
         });
         try {
           await context.tool.transform((editor) => {
-            editor.add(mount.tool);
+            if (inert()) return;
+            /**
+             * ISSUE-1082: the host rebuilds the registry from an empty base
+             * on every read and replays every transform, so this callback must
+             * add the tool on every invocation. The per-host record points
+             * that one registration at the mount this activation opened; a
+             * retry adds again under the same effective name and the host's
+             * name-keyed commit replaces the first, so exactly one
+             * `necromancy` stands (ISSUE-933).
+             */
+            const registrationRoot = selection.kind === 'durable'
+              ? selection.root : ':memory:';
+            const perHost = toolRegistrations.get(context);
+            const byRoot = perHost ?? new Map<string, { target: OpencodeMount }>();
+            const registration = byRoot.get(registrationRoot) ?? { target: mount };
+            registration.target = mount;
+            const registered: OpencodeToolDefinition = Object.freeze({
+              ...mount.tool,
+              execute: (input: unknown, toolContext: OpencodeToolContext) =>
+                inert()
+                  ? Promise.resolve(disposedToolResult)
+                  : registration.target.tool.execute(input, toolContext),
+            });
+            editor.add(registered);
+            byRoot.set(registrationRoot, registration);
+            if (perHost === undefined) toolRegistrations.set(context, byRoot);
           });
         } catch (error) {
           // The passive seams still work without the tool; say so instead of
@@ -5927,6 +10556,75 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
                   return { ok: true, ...(await mount.cremate(id)) };
                 } catch {
                   return { ok: false, fired: false, reason: 'error', rows: 0 };
+                }
+              },
+              cremateT2: async (input: unknown) => {
+                if (inert()) {
+                  return { ok: false, fired: false, reason: 'closing', rows: 0 };
+                }
+                const id = isRecord(input) && typeof input['sessionID'] === 'string'
+                  ? input['sessionID'] : '';
+                if (id === '') {
+                  return { ok: false, fired: false, reason: 'no-session', rows: 0 };
+                }
+                try {
+                  return { ok: true, ...(await mount.cremateT2(id)) };
+                } catch {
+                  return { ok: false, fired: false, reason: 'error', rows: 0 };
+                }
+              },
+              /**
+               * ISSUE-1192 / ADR-0110: the pill's two methods. `get` answers the
+               * effective policy (mount config or stored record); `set` writes
+               * and applies one session's record, and answers the values that
+               * took effect. A refusal carries the reason and changes nothing.
+               */
+              // ISSUE-1199: the host calls `handler(...).then(...)`; a plain
+              // object throws "t(l).then is not a function" and turns the RPC
+              // into an HTTP 500. Every handler in this map must be async.
+              [CREMATE_RPC_METHOD_POLICY_GET]: async (input: unknown) => {
+                if (inert()) {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'closing' };
+                }
+                const id = isRecord(input) && typeof input['sessionID'] === 'string'
+                  ? input['sessionID'] : '';
+                if (id === '') {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'no-session' };
+                }
+                try {
+                  return mount.policyGet(id);
+                } catch {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'error' };
+                }
+              },
+              [CREMATE_RPC_METHOD_POLICY_SET]: async (input: unknown) => {
+                if (inert()) {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'closing' };
+                }
+                const id = isRecord(input) && typeof input['sessionID'] === 'string'
+                  ? input['sessionID'] : '';
+                if (id === '') {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'no-session' };
+                }
+                try {
+                  return mount.policySet(id, input);
+                } catch {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'error' };
+                }
+              },
+              [CREMATE_RPC_METHOD_POLICY_SET_DEFAULTS]: async (input: unknown) => {
+                if (inert()) {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'closing' };
+                }
+                const id = isRecord(input) && typeof input['sessionID'] === 'string'
+                  ? input['sessionID'] : '';
+                if (id === '') {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'no-session' };
+                }
+                try {
+                  return mount.policySetDefaults(id, input);
+                } catch {
+                  return { ok: false, tiered: false, autoPrune: false, maxPercent: {}, reason: 'error' };
                 }
               },
             });
@@ -5987,6 +10685,9 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
           'session.idle',
           'session.deleted',
           'session.step.ended',
+          // ISSUE-848: provider refusals arrive as step failures; the mount
+          // reads them to withhold reasoning removal after `reasoning_content`.
+          'session.step.failed',
           // ISSUE-413: the host's interrupt notice is the ask's cancellation
           // seam (the generate call itself takes no AbortSignal).
           'session.execution.interrupted',
@@ -6079,7 +10780,9 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
          * units this product already removed — the summary can bring one back
          * in summarized form and the ask pays for its bytes. Each hook runs the
          * request-only apply: settled removals only, no table, no model call,
-         * no latch/meter/ask-state movement, `result` never set.
+         * no latch/meter/ask-state movement; `result` stays unset unless the
+         * running compaction is the record the mount asked for, for which it is
+         * always set (ADR-0089 decision 4).
          *
          * A host that predates either hook refuses its registration. The mount
          * keeps working with the `context` hook alone: the refusal is journalled

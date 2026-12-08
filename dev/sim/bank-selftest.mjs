@@ -42,7 +42,6 @@ const CONFIG = {
   freshZone: { maxNodes: null, maxBytes: null },
   sealMode: "append",
   enableSpans: false,
-  validationFailureLimit: 2,
   protocol: {
     barBytes: BAR_BYTES,
     advertisedLabelLimit: 40,
@@ -200,7 +199,6 @@ async function approvedApplication({ sessionId, text, verdict }) {
 
   const validation = await new Guard({
     ledger: NO_LEDGER,
-    initialState: { consecutiveValidationFailures: 0, disabled: false },
   }).validate({
     input: {
       kind: "prune", eventId: "sim-event", round: pass.round, verdicts: document,

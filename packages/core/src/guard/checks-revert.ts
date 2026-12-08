@@ -55,7 +55,7 @@ export function checkRevertApplication(c: CheckContext, candidate: Candidate): v
   const report = reporter(c, null, null);
   const revert = candidate.revert;
   if (revert === null) {
-    report("invalid-plan", "A verdict application carries no revert plan");
+    report("invalid-plan", "A decision application holds no revert plan");
     return;
   }
   const nodes = c.value.snapshot.nodes;
@@ -78,7 +78,7 @@ export function checkRevertApplication(c: CheckContext, candidate: Candidate): v
   for (const index of forgotten.keys()) {
     if (index >= plan.cutIndex) continue;
     report("unaccounted-removal",
-      "A declared verdict removal lies before the cut and would not be applied", nodeIdAt(nodes, index));
+      "A declared decision removal lies before the cut and would not be applied", nodeIdAt(nodes, index));
   }
 
   const expectedSurvivors = nodes.slice(plan.cutIndex)
@@ -119,11 +119,11 @@ function forgottenUnits(
     const index = source === undefined ? -1 : nodes.findIndex(node => node.id === source.source.nodeId);
     const receipt = receipts.get(renderedNoteId(c.value, plan.ruleId, op.noteId));
     if (source === undefined || index < 0 || receipt === undefined) {
-      report("invalid-note", `A ${op.kind} removal lacks its node or its rendered receipt`, source?.source.nodeId ?? null);
+      report("invalid-note", `A ${op.kind} removal lacks its node or its rendered tombstone`, source?.source.nodeId ?? null);
       return null;
     }
     if (result.has(index)) {
-      report("invalid-plan", "Two reverted units share one node; a revert anchors one receipt per node",
+      report("invalid-plan", "Two reverted units share one node; a revert anchors one tombstone per node",
         nodes[index]?.id ?? null);
       return null;
     }
@@ -154,17 +154,17 @@ function checkAppends(
   const rendered = new Set(candidate.appendRecords.map(record => record.recordId));
   for (const append of plan.appends) {
     if (!rendered.has(append.noteId)) {
-      report("invalid-note", "A revert append names no rendered receipt record", append.afterNodeId);
+      report("invalid-note", "A revert append names no rendered tombstone", append.afterNodeId);
     }
   }
   if (!sameIds(plan.appends.map(append => append.noteId), expected.map(append => append.noteId))) {
-    report("invalid-note", "A revert plan must anchor exactly one receipt per forgotten node after the cut");
+    report("invalid-note", "A revert plan must anchor exactly one tombstone per forgotten node after the cut");
     return;
   }
   if (!sameIds(plan.appends.map(append => append.afterNodeId ?? ""),
     expected.map(append => append.afterNodeId ?? ""))) {
     report("adjacency-changed",
-      "Receipt anchors differ from the survivors and prefix tail the cut leaves in place");
+      "The tombstones differ from the survivors and the prefix tail the cut leaves in place");
   }
 }
 
@@ -196,11 +196,11 @@ function checkPerNode(
     return;
   }
   if (!sameIds(perNode.map(entry => entry.noteId), expected.map(([, unit]) => unit.receipt.recordId))) {
-    report("invalid-note", "A per-node replacement does not carry its own node's receipt");
+    report("invalid-note", "A per-node replacement does not hold its own node's tombstone");
     return;
   }
   if (!sameIds(perNode.map(entry => entry.noteId), plan.appends.map(append => append.noteId))) {
-    report("invalid-plan", "The per-node shape and the batched appends must name the same receipts");
+    report("invalid-plan", "The per-node shape and the batched appends must name the same tombstones");
   }
 }
 
@@ -229,19 +229,19 @@ function checkCost(
 ): void {
   const cost: unknown = plan.cost;
   if (typeof cost !== "object" || cost === null) {
-    report("invalid-plan", "A revert plan must carry a cost");
+    report("invalid-plan", "A revert plan must have a cost");
     return;
   }
   const fields = cost as Readonly<Record<string, unknown>>;
   for (const key of ["cutIndex", "freedBytes", "keptBytes", "receiptBytes", "netFreedBytes"]) {
     if (typeof fields[key] !== "number" || !Number.isSafeInteger(fields[key])) {
-      report("invalid-plan", `A revert cost must carry an integral ${key}`);
+      report("invalid-plan", `A revert cost must have an integral ${key}`);
       return;
     }
   }
   for (const key of ["freedBytes", "keptBytes", "receiptBytes"]) {
     if ((fields[key] as number) < 0) {
-      report("invalid-plan", `A revert cost must not carry a negative ${key}`);
+      report("invalid-plan", `A revert cost must not have a negative ${key}`);
       return;
     }
   }

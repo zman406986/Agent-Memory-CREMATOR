@@ -116,10 +116,12 @@ export function readForgetArgs(args: unknown): ForgetRequest {
  * request over the same unit is the same event; the unit is content-addressed,
  * so two different requests cannot share one.
  *
- * A resolved unit still clears the two retention rules before it is scheduled
- * (ISSUE-519): a manual forget never targets the recall tool's own answer, and
+ * A resolved unit still clears the retention rules before it is scheduled
+ * (ISSUE-519): a manual forget never targets the product's own receipt line, and
  * never targets a result another live result already contains. The refusal
- * carries the marker, so the model reads why the bytes stay.
+ * carries the marker, so the model reads why the bytes stay. A recall answer is
+ * not one of them: the agent may forget the bytes a recall just restored
+ * (ADR-0118).
  */
 export function decideForget(input: {
   readonly snapshot: SessionSnapshot;
@@ -147,9 +149,9 @@ export function decideForget(input: {
 /** The refusal one retention verdict answers a manual forget with (ISSUE-519). */
 export function retentionRefusal(verdict: DshRetentionVerdict): DshForgetRefusal {
   return { status: 'refused', code: verdict.code, reason: 'retained',
-    detail: verdict.code === 'recall-answer-retained'
-      ? "the unit is the necromancy tool's own answer; the product never removes its"
-        + ' restore payload'
+    detail: verdict.code === 'receipt-text-retained'
+      ? 'the unit is the tombstone the product wrote for an earlier removal; a tombstone is the'
+        + " product's own record, not content"
       : "the unit's exact result text is contained in the live result "
         + `${String(verdict.containedInNodeId)}` };
 }
@@ -230,5 +232,5 @@ export function forgetAnswerText(value: unknown): string {
     return `${String(item.startLine)}–${String(item.endLine)}`;
   }).join(', ')}`;
   return `forget scheduled for ${path}${span}: the removal applies at the next step boundary`
-    + ' if the guard approves it, and its receipt line then names the recall id.';
+    + ' if the guard approves it, and its tombstone then names the recall id.';
 }

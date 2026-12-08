@@ -11,7 +11,11 @@
  *
  * Mapping, one row per host element:
  *   - `user` message → one `MessageNode` (role `user`), bytes = its text parts
- *     joined in content order;
+ *     joined in content order. The one exception is a user message the adapter
+ *     itself put on the request — a record, a `racoons-window:` receipt, or a
+ *     `racoons-tier:` folded/summary splice: it keeps its node and bytes but
+ *     opens no turn, because it is the product's text and not a prompt
+ *     (ISSUE-973);
  *   - `system` message → one `MessageNode` (role `system`), bytes = its text
  *     parts joined; it opens no turn and advances no step;
  *   - assistant `text` / `reasoning` part → one `MessageNode` each, verbatim;
@@ -40,7 +44,14 @@
  *     recognised by either carrier: the `racoonsRecordId` marker field, or a
  *     message whose `id` starts `racoons-record:` (`recordIdOf`). The id is the
  *     second carrier so a host that rebuilds the message and drops the marker
- *     field still has its own receipt read as a record, not as a prompt.
+ *     field still has its own receipt read as a record, not as a prompt;
+ *   - a unit call's `input` → one `tool-call-arguments` scope node, and an
+ *     assistant message's non-blank `reasoning` parts → one
+ *     `assistant-reasoning` scope node (ADR-0079; ISSUE-716). Both live in
+ *     `scopeNodes`, never in `nodes`, and enter no digest: the declaration
+ *     digest already covers the arguments, and the reasoning text is a message
+ *     node's bytes, so the revision stays today's. A body under the product
+ *     floor (512 bytes) mints no node — it could never become a unit.
  *
  * Two facts the mapping leaves open, decided here and asserted in tests:
  *   - **Call declarations.** The core guard requires every tool-result node to be
@@ -49,7 +60,8 @@
  *     are declared on its first message node; when its first tool-call precedes
  *     every message part (or it has no message part at all), one entry-level
  *     `MessageNode` with empty bytes is emitted first to carry them.
- *   - **Ordinals.** A user message after the first opens the next turn (0-based);
+ *   - **Ordinals.** A user message after the first opens the next turn (0-based),
+ *     except the adapter's own receipt and splice messages (ISSUE-973);
  *     every assistant message is one model step. A `role: "tool"` message keeps
  *     the step of the call it answers and never advances it. Steps are global and
  *     never restart per turn, because the core requires both ordinals to be
@@ -74,12 +86,12 @@
  */
 
 import {
-  sha256Sync, splitLineOffsets, toBytes,
+  DEFAULT_CONFIG, sha256Sync, splitLineOffsets, toBytes,
 } from '@cremator/core';
 import type {
-  CacheState, MessageNode, NodeId, PathEvidence, RacoonsRecordNode,
-  RetentionEvidence, Revision, SearchTarget, SessionSnapshot, Sha256, ToolEvidence,
-  ToolResultNode, TranscriptNode,
+  AssistantReasoningNode, CacheState, MessageNode, NodeId, PathEvidence,
+  RacoonsRecordNode, RetentionEvidence, Revision, SearchTarget, SessionSnapshot,
+  Sha256, ToolCallArgumentsNode, ToolEvidence, ToolResultNode, TranscriptNode,
 } from '@cremator/core';
 import { createOpencodeToolClassifier } from './classifier.js';
 import type { OpencodeToolClassifier } from './classifier.js';
@@ -100,6 +112,28 @@ export const OPENCODE_RECORD_ID_FIELD = 'racoonsRecordId';
 /** Every receipt entry id starts here, so the projection reads it as a record. */
 export const OPENCODE_RECORD_PREFIX = 'racoons-record:';
 
+/**
+ * The id prefixes of the other user messages the adapter itself puts on a
+ * request, all of them the product's text rather than a prompt: the window
+ * fallback's receipt (`window.ts`'s `racoons-window:<recallId>`) and the tier
+ * lane's folded and summary splices (`tier-config.ts`'s `racoons-tier:`).
+ * `deriveOpencodeSnapshot` opens no turn for any of them, so the ordinal it
+ * reports is the real prompts' last turn (ISSUE-973) — the same fact the idle
+ * records as the turn end, and the one the completed-through clamp compares
+ * with the rebuilt array.
+ */
+const ADAPTER_RECEIPT_ID_PREFIXES: readonly string[] = [
+  OPENCODE_RECORD_PREFIX, 'racoons-window:', 'racoons-tier:',
+];
+
+/** True when this user message is the adapter's own, never a prompt. */
+function isAdapterOwnedUserMessage(message: OpencodeMessage): boolean {
+  const id = message.id;
+  return typeof message.racoonsRecordId === 'string'
+    || (typeof id === 'string'
+      && ADAPTER_RECEIPT_ID_PREFIXES.some(prefix => id.startsWith(prefix)));
+}
+
 /** The prefix every derived node id carries, so a mixed array cannot alias. */
 export const OPENCODE_NODE_PREFIX = 'oc';
 
@@ -119,6 +153,26 @@ export function opencodePartNodeId(
 export function opencodeToolNodeId(sessionId: string, callId: string): NodeId {
   return `${OPENCODE_NODE_PREFIX}:${sessionId}:tool:${callId}`;
 }
+
+/** `oc:<sessionId>:args:<callId>` — one per tool-call-arguments scope node. */
+export function opencodeArgumentsNodeId(sessionId: string, callId: string): NodeId {
+  return `${OPENCODE_NODE_PREFIX}:${sessionId}:args:${callId}`;
+}
+
+/** `oc:<sessionId>:reason:<messageKey>` — one per assistant-reasoning scope node. */
+export function opencodeReasoningNodeId(sessionId: string, messageKey: string): NodeId {
+  return `${OPENCODE_NODE_PREFIX}:${sessionId}:reason:${messageKey}`;
+}
+
+/**
+ * The floor a scope body must reach to become a node: the product's 512-byte
+ * bar — the same source `ask.ts` names `OPENCODE_ASK_FLOOR_BYTES` (core's
+ * `DEFAULT_CONFIG.protocol.barBytes`; ADR-0088 decision 10 keeps it). `ask.ts`
+ * already imports this module, so the constant is taken from its own source
+ * here rather than imported across the cycle. A body under it could never mint
+ * a unit, so it mints no node.
+ */
+const OPENCODE_SCOPE_FLOOR_BYTES = DEFAULT_CONFIG.protocol.barBytes;
 
 /** The key a message node uses: the host id, else its position (ADR-0044). */
 export function opencodeMessageKey(message: OpencodeMessage, index: number): string {
@@ -289,9 +343,10 @@ function buildUnits(messages: readonly OpencodeMessage[]): {
 /**
  * The text the host's normalizer substitutes for an empty tool result: its
  * `EMPTY_TOOL_OUTPUT` constant in `@opencode/ai`'s `dist/tool-history.js`
- * (line 2, applied at lines 86-94). An empty `text` value, an empty `error`
+ * (line 2, applied at lines 75-88). An empty `text` value, an empty `error`
  * value, and a `content` array with no surviving entry all become this literal
- * before the request reaches the wire.
+ * before the request reaches the wire — unless the part is provider-executed,
+ * which the normalizer skips (`tool-history.js:62`; ISSUE-1088).
  */
 const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
 
@@ -301,17 +356,19 @@ const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
  * function the containment rules and the partial-keep lowering already read:
  *
  *   - `text`: a string `value` verbatim (an empty one is the host's
- *     `(no tool output)` rewrite); a non-string is its JSON text;
+ *     `(no tool output)` rewrite, unless the part is provider-executed); a
+ *     non-string is `String(value)` — `[object Object]`, `1,2`, `undefined` —
+ *     the host's own `text` lowering (`protocols/shared.js:225-233`);
  *   - `json`: always its JSON text. **A `json` result is JSON text whatever its
  *     value's type**: a string value is `"abc"`, not `abc`, because the host
  *     lowers the `json` tag with `JSON.stringify` (audit F1). Only `text`/`error`
  *     read a string verbatim;
- *   - `error`: a string verbatim (empty is the rewrite); a structured value (an
- *     object or array) is its JSON text; any other value is `String(value)`, the
- *     host's own split;
+ *   - `error`: a string verbatim (empty is the rewrite, unless the part is
+ *     provider-executed); a structured value (an object or array) is its JSON
+ *     text; any other value is `String(value)`, the host's own split;
  *   - `content`: its non-empty `text` entries joined with `'\n'`, with the host's
- *     own emptiness test (no survivor is the same rewrite, and a file-only array
- *     joins to `''`);
+ *     own emptiness test (no survivor is the same rewrite, unless the part is
+ *     provider-executed, and a file-only array joins to `''`);
  *   - anything else: its JSON text.
  *
  * This lives here rather than being imported from `apply.ts` because `apply.ts`
@@ -329,11 +386,16 @@ const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
  */
 export function opencodeUnitText(part: OpencodeToolResultPart): string {
   const value = part.result.value;
+  // The rewrite is the host normalizer's, and it skips a provider-executed part
+  // (`tool-history.js:62`), so those keep the empty form on the wire (ISSUE-1088).
+  const normalized = part.providerExecuted !== true;
   if (part.result.type === 'text') {
     if (typeof value === 'string') {
-      return value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
     }
-    return JSON.stringify(value) ?? '';
+    // The host's `text` lowering is `String(value)`, never JSON
+    // (`protocols/shared.js:225-233`; ISSUE-1088).
+    return String(value);
   }
   if (part.result.type === 'json') {
     // A JSON value is always its JSON text: `'abc'` is `"abc"` on the wire.
@@ -341,20 +403,21 @@ export function opencodeUnitText(part: OpencodeToolResultPart): string {
   }
   if (part.result.type === 'error') {
     if (typeof value === 'string') {
-      return value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
     }
     // The host's own split (`archivedResultWireText`): a bare error value is its
     // string form; an object or array is its JSON text.
     return isStructuredValue(value) ? JSON.stringify(value) ?? '' : String(value);
   }
   if (part.result.type === 'content' && Array.isArray(value)) {
-    // The host's own emptiness test (tool-history.js:92): every entry that is
+    // The host's own emptiness test (tool-history.js:85-87): every entry that is
     // not a text entry with empty text survives, and no survivor means the
     // result is rewritten. A file entry survives, so a file-only array is not
-    // this case and keeps the join's empty text.
+    // this case and keeps the join's empty text. A provider-executed part skips
+    // the rewrite, so its no-survivor result keeps the join's empty text.
     const survives = value.some(entry =>
       !(isRecord(entry) && entry['type'] === 'text' && entry['text'] === ''));
-    if (!survives) return HOST_EMPTY_TOOL_OUTPUT;
+    if (!survives) return normalized ? HOST_EMPTY_TOOL_OUTPUT : '';
     const texts: string[] = [];
     for (const entry of value) {
       if (isRecord(entry) && entry['type'] === 'text'
@@ -691,6 +754,8 @@ export function deriveOpencodeSnapshot(
   const classify = options.classifier ?? createOpencodeToolClassifier();
   const { units } = buildUnits(messages);
   const emitted: Emitted[] = [];
+  /** The two scope kinds (ADR-0079): beside `nodes`, never in it, never hashed into the revision. */
+  const scopeNodes: (ToolCallArgumentsNode | AssistantReasoningNode)[] = [];
   const nodeIds = new Set<string>();
   const consumedResults = new Set<string>();
   const addNode = (node: TranscriptNode): void => {
@@ -736,7 +801,7 @@ export function deriveOpencodeSnapshot(
             + 'only assistant and tool messages do');
         }
       }
-      if (message.role === 'user') {
+      if (message.role === 'user' && !isAdapterOwnedUserMessage(message)) {
         if (prompts > 0) turn += 1;
         prompts += 1;
       }
@@ -783,6 +848,16 @@ export function deriveOpencodeSnapshot(
     const firstUnitPart = content.findIndex(part => isToolCall(part) && units.has(part.id));
     const needsEntryNode = callIds.length > 0
       && (firstMessagePart === -1 || (firstUnitPart !== -1 && firstUnitPart < firstMessagePart));
+    /**
+     * The node of `nodes` whose block declares this message's calls: the entry
+     * stand-in, else the first text/reasoning part node. A scope node's
+     * `parentMessageNodeId` names it, so the call, its arguments and its result
+     * keep one identity chain (ADR-0079). `null` only for a message that emits
+     * no node at all — a shape that mints no scope node either.
+     */
+    const blockHead: NodeId | null = needsEntryNode
+      ? opencodeMessageNodeId(sessionId, key)
+      : (firstMessagePart === -1 ? null : opencodePartNodeId(sessionId, key, firstMessagePart));
     let declared = false;
     if (needsEntryNode) {
       addNode(messageNode(opencodeMessageNodeId(sessionId, key), 'assistant', callIds,
@@ -825,6 +900,46 @@ export function deriveOpencodeSnapshot(
       }
       addEvidence(part, partIndex);
     });
+
+    // The two scope kinds (ADR-0079; ISSUE-716), minted after the walk above so
+    // `blockHead` is settled. One `assistant-reasoning` node per message: the
+    // non-blank reasoning parts' text joined with a newline, `blockOrdinals`
+    // the part indices read, in order. One `tool-call-arguments` node per unit
+    // call: the observed `input` as `JSON.stringify` gives it — the bytes a
+    // later removal addresses, never a re-render of the parsed input. A body
+    // under the product floor mints no node: the tracker could never cut a
+    // unit from it (ADR-0088 decision 10 keeps the floor at 512 bytes).
+    if (blockHead !== null) {
+      const reasoningBlocks = content
+        .map((part, partIndex) => ({ part, partIndex }))
+        .filter(entry => entry.part.type === 'reasoning'
+          && typeof entry.part['text'] === 'string'
+          && (entry.part['text'] as string).trim().length > 0);
+      if (reasoningBlocks.length > 0) {
+        const bytes = toBytes(
+          reasoningBlocks.map(entry => entry.part['text'] as string).join('\n'));
+        if (bytes.byteLength >= OPENCODE_SCOPE_FLOOR_BYTES) {
+          scopeNodes.push({
+            kind: 'assistant-reasoning', id: opencodeReasoningNodeId(sessionId, key),
+            parentMessageNodeId: blockHead,
+            blockOrdinals: reasoningBlocks.map(entry => entry.partIndex),
+            turnOrdinal: turn, stepOrdinal: step, bytes,
+            byteLength: bytes.byteLength, sha256: sha256Sync(bytes),
+          });
+        }
+      }
+      for (const part of content) {
+        if (!isToolCall(part) || !units.has(part.id)) continue;
+        const bytes = toBytes(JSON.stringify(part['input']) ?? '');
+        if (bytes.byteLength < OPENCODE_SCOPE_FLOOR_BYTES) continue;
+        scopeNodes.push({
+          kind: 'tool-call-arguments', id: opencodeArgumentsNodeId(sessionId, part.id),
+          callId: part.id, parentMessageNodeId: blockHead,
+          turnOrdinal: turn, stepOrdinal: step, bytes,
+          byteLength: bytes.byteLength, sha256: sha256Sync(bytes),
+        });
+      }
+    }
   });
 
   const { attached, unanchored } = attach(emitted);
@@ -872,6 +987,10 @@ export function deriveOpencodeSnapshot(
     completedThroughTurnOrdinal,
     currentStepOrdinal: step,
     nodes,
+    // The scope kinds ride beside `nodes`, never in it (ADR-0079 decision 3).
+    // Absent when the array carried neither kind, so a scope-less array's
+    // snapshot stays exactly today's — the shipped "no scope nodes" reading.
+    ...(scopeNodes.length > 0 ? { scopeNodes } : {}),
     cache: options.cache ?? { kind: 'unknown' },
     retentionEvidence: options.retentionEvidence ?? [],
   };

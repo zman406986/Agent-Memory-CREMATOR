@@ -1,6 +1,5 @@
 import type { UnitId } from "../types/identity.js";
 import { normalizeActionKey } from "./action-keys.js";
-import { descriptorIssue, RECEIPT_DESCRIPTOR_WORD_LIMIT } from "./labels.js";
 import { normalizeKeptSpans } from "./plan.js";
 import type { KeptLineSpan, Verdict } from "./types.js";
 
@@ -13,9 +12,9 @@ import type { KeptLineSpan, Verdict } from "./types.js";
  *
  * ```
  * {"keepall":true}
- * {"keeplines":[[start,end],...,"summary of the dropped lines, <= 25 words"]}
- * {"forgetlines":[[start,end],...,"summary of the dropped lines, <= 25 words"]}
- * {"forgetall":"summary, <= 25 words"}
+ * {"keeplines":[[start,end],...,"summary of the dropped lines"]}
+ * {"forgetlines":[[start,end],...,"summary of the dropped lines"]}
+ * {"forgetall":"summary"}
  * ```
  *
  * `keeplines` names the lines that STAY; `forgetlines` names the lines that
@@ -59,6 +58,7 @@ export type WireVerdictErrorCode =
   | "invalid-span"
   | "empty-ranges"
   | "summary-missing"
+  // Retired 2026-12-08 (ADR-0124): no length is refused. Kept for old journals.
   | "summary-too-long"
   | "invalid-forgetall";
 
@@ -81,19 +81,22 @@ export class WireVerdictError extends Error {
 }
 
 const MESSAGES: Readonly<Record<WireVerdictErrorCode, string>> = {
-  "invalid-stamp": "The stamp carries a non-empty unit id and a safe integer round.",
-  "not-an-object": "A wire verdict is a JSON object.",
-  "mixed-keys": "A wire verdict carries exactly one action key, and a partial one may add one forgotten value.",
-  "both-forgotten-and-summary": "A wire verdict carries forgotten or its legacy alias summary, never both.",
-  "unknown-action": `The wire action is not one of ${WIRE_ACTIONS.join(", ")}.`,
-  "invalid-keepall": "keepall carries the boolean true and nothing else.",
-  "invalid-keeplines": "keeplines carries an array of [start,end] pairs and a trailing forgotten string.",
-  "invalid-forgetlines": "forgetlines carries an array of [start,end] pairs and a trailing forgotten string.",
+  "invalid-stamp": "The stamp has a non-empty unit id and a safe integer round.",
+  "not-an-object": "A decision in the answer is a JSON object.",
+  "mixed-keys": "A decision in the answer has exactly one action key, and a partial one may add one forgotten value.",
+  "both-forgotten-and-summary": "A decision in the answer has forgotten or its legacy alias summary, never both.",
+  "unknown-action": `The decision's action is not one of ${WIRE_ACTIONS.join(", ")}.`,
+  "invalid-keepall": "keepall has the boolean true and nothing else.",
+  "invalid-keeplines": "keeplines has an array of [start,end] pairs and a trailing forgotten string.",
+  "invalid-forgetlines": "forgetlines has an array of [start,end] pairs and a trailing forgotten string.",
   "invalid-span": "Every span is a [start,end] pair of integers with 1 <= start <= end.",
   "empty-ranges": "keeplines names at least one [start,end] pair.",
-  "summary-missing": "A partial verdict carries one forgotten value: a trailing string or a sibling forgotten key (legacy summary accepted).",
-  "summary-too-long": `A forgotten value stays within ${String(RECEIPT_DESCRIPTOR_WORD_LIMIT)} words.`,
-  "invalid-forgetall": "forgetall carries its forgotten string as the value.",
+  "summary-missing": "A partial decision has one forgotten value: a trailing string or a sibling forgotten key (legacy summary accepted).",
+  // Retired 2026-12-08 (ADR-0124): the product accepts a forgotten value of any
+  // length, so nothing raises this code. The name stays in the vocabulary because
+  // a journal written before that ruling still carries it.
+  "summary-too-long": "No length is refused: a forgotten value may be any length.",
+  "invalid-forgetall": "forgetall has its forgotten string as the value.",
 };
 
 function refuse(code: WireVerdictErrorCode): never {
@@ -129,8 +132,8 @@ function bareWholeUnit(value: unknown): unknown {
  * Refused whole (a `WireVerdictError`, never a partial reading): a non-object,
  * zero or several top-level keys, an action outside the four, `keepall` whose
  * value is not `true`, a `keeplines` or `forgetlines` payload that is not a list
- * of pairs plus a trailing summary, an empty span list, a reversed or fractional
- * span, and a summary past the 25-word cap.
+ * of pairs plus a trailing summary, an empty span list, and a reversed or
+ * fractional span. A summary has no length rule (ADR-0124).
  *
  * Two spellings, one answer, and only for the whole-unit actions (ADR-0039): a
  * bare `"keepall"` reads as `{"keepall":true}` and a bare `"forgetall"` as
@@ -290,9 +293,8 @@ function readFlatDescriptor(record: Record<string, unknown>): FlatDescriptor {
   };
 }
 
-/** One summary string under the 25-word cap; returned so the caller decides its home. */
+/** One summary string of any length; the caller decides its home. */
 function readSummary(value: unknown, wrongType: WireVerdictErrorCode): string {
   if (typeof value !== "string") refuse(wrongType);
-  if (descriptorIssue(value) !== null) refuse("summary-too-long");
   return value;
 }

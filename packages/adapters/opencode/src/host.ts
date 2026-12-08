@@ -111,6 +111,13 @@ export interface OpencodeToolResultPart extends OpencodeContentPart {
   readonly name: string;
   readonly namespace?: string;
   readonly result: OpencodeToolResultValue;
+  /**
+   * The provider ran this call itself. The host's normalizer skips such a part
+   * (`@opencode/ai` 2.4.0 `dist/tool-history.js:62`), so its empty result is
+   * never rewritten to `(no tool output)`; the unit text reads the flag
+   * (ISSUE-1088).
+   */
+  readonly providerExecuted?: boolean;
 }
 
 /** A provider context checkpoint. Never a node; evidence only. */
@@ -163,12 +170,17 @@ export interface OpencodeSessionContext {
 /**
  * The `compaction` hook's payload (`SessionCompaction` in 2.4.0):
  * `SessionContext` plus the host's own summary slot. Setting `result` supplies
- * the summary and skips the model call — the one thing this product must never
- * do — so the mount reads the field never and sets it never (ADR-0074 decision
- * 5). The type states it so the omission is deliberate, not an oversight.
+ * the summary and skips the model call. ADR-0074 decision 5 (never set) holds
+ * for every compaction the mount did not ask for; for the one record the mount
+ * asked for, `result` is always set — the window or the array unchanged —
+ * because an unset `result` would make the host summarize (ADR-0089 decision
+ * 4). The type states it so the omission is deliberate, not an oversight.
  */
 export interface OpencodeCompactionContext extends OpencodeSessionContext {
-  /** The host's summary override. Never read, never set. */
+  /**
+   * The host's summary override. Read never; set once, for the record the
+   * mount asked for (ADR-0089 decision 4).
+   */
   readonly result?: unknown;
 }
 
@@ -304,6 +316,32 @@ export interface OpencodeGenerateOutput {
 }
 
 /**
+ * One record ask (`session.compact` in 2.4.0's promise API; ADR-0089 decision
+ * 1): the host admits one compaction inbox item under the caller's `id` and
+ * takes it at the next step boundary when `delivery` is `"steer"`. The mount
+ * only ever sends `"steer"`; the host's own input also allows `"queue"`.
+ */
+export interface OpencodeCompactInput {
+  readonly sessionID: string;
+  /** The caller's own record id; the host refuses one already used. */
+  readonly id: string;
+  readonly delivery: 'steer';
+}
+
+/**
+ * What `session.compact` answers. The host returns the same id while our item
+ * is the pending compaction; a compaction already pending in the session's
+ * inbox makes it return that older item's id instead, which the mount reads as
+ * a refusal (`SessionInboxCompaction` in 2.4.0; the probe saw the same id
+ * returned in four runs).
+ */
+export interface OpencodeCompactOutput {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly [field: string]: unknown;
+}
+
+/**
  * One manual command invocation (`context.command.execute` in 2.4.0). The host
  * names the live session; `prompt` and `delivery` are the host's own payload
  * and are never read by this adapter.
@@ -367,7 +405,9 @@ export interface OpencodeRpcDomain {
   register(
     definition: Readonly<Record<string, unknown>>,
     handlers: Readonly<Record<string,
-      (input: unknown, context: unknown) => Promise<unknown> | unknown>>,
+      // ISSUE-1199: the 2.4.x host calls `.then` on every handler's return, so
+      // the seam requires a Promise; a synchronous plain object is a 500.
+      (input: unknown, context: unknown) => Promise<unknown>>>,
   ): Promise<OpencodeRpcRegistration>;
 }
 
@@ -394,10 +434,25 @@ export interface OpencodeModelInfo {
  * the context window a newly selected model declares (ISSUE-432); it never
  * overrides a window the operator configured. Optional: a host that lacks it
  * mounts and still observes a switch.
+ *
+ * A real 2.4.0 host exposes only `list()` (async), while an older host exposes
+ * `get()`. Both shapes are accepted, so a `list`-only host is still a catalog.
+ * The two members stay a union rather than one all-optional interface because
+ * `plugin.ts` reads the catalog through a closure over the narrowed `get`; a
+ * narrowed optional property is not visible inside that closure, and the
+ * required-`get` member keeps that call compiling.
  */
-export interface OpencodeModelCatalog {
-  get(providerID: string, modelID: string): OpencodeModelInfo | undefined;
-}
+export type OpencodeModelCatalog =
+  | {
+    readonly get: (providerID: string, modelID: string) => OpencodeModelInfo | undefined;
+    /** 2.4.0's catalog; a host that exposes both answers both. */
+    readonly list?: () => Promise<unknown> | unknown;
+  }
+  | {
+    /** A host without `get` (real 2.4.0) is a catalog through `list`. */
+    readonly get?: undefined;
+    readonly list: () => Promise<unknown> | unknown;
+  };
 
 /**
  * The location one plugin activation serves (`Context.location` in 2.4.0).
@@ -439,7 +494,8 @@ export interface OpencodePluginContext {
      * 2.4.0's checkpoint-summary hook (`SessionHooks['compaction']`, ADR-0074).
      * The payload is the same `SessionContext` plus the host's `result` slot;
      * the mount applies settled removals to `messages` and leaves `result`
-     * unset, so the host's own summary prompt and model still run.
+     * unset unless the running compaction is the record it asked for, for
+     * which `result` is always set (ADR-0089 decision 4).
      */
     hook(
       name: 'compaction',
@@ -468,6 +524,28 @@ export interface OpencodePluginContext {
     generate?(
       input: OpencodeGenerateInput,
     ): Promise<OpencodeGenerateOutput>;
+    /**
+     * 2.4.0's compaction-record seam (`session.compact`); absent on a host
+     * that predates it. The record ask needs it: a host without it leaves the
+     * pending units to the request-only fallback and never asks.
+     */
+    compact?(
+      input: OpencodeCompactInput,
+    ): Promise<OpencodeCompactOutput>;
+    /**
+     * 2.4.0's session read (`session.context`): the session's rows, the
+     * compaction rows among them. The record claim's safety net reads the
+     * newest `compaction` row through it (ADR-0089 decision 3); absent on a
+     * host that predates it, the asked flag is then the only claim.
+     */
+    context?(input: { readonly sessionID: string }): Promise<unknown>;
+    /**
+     * 2.4.0's session record read (`session.get`): the session's own info,
+     * whose `parentID` names the fork parent (ISSUE-735). Read once at session
+     * open; absent on a host that predates it, a mount without it treats every
+     * session as parentless.
+     */
+    get?(input: { readonly sessionID: string }): Promise<unknown>;
   };
   readonly tool: {
     transform(callback: (editor: OpencodeToolEditor) => Promise<void> | void): Promise<unknown>;

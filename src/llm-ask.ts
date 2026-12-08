@@ -1,11 +1,16 @@
 /**
  * One wire answer from the host's model seam (ISSUE-022 chunk 5; ADR-0028).
  *
- * Both surviving ask shapes in this package end the same way: one system slot,
- * one user message, no tools, and a joined `text-delta` stream read against one
- * deadline — the entry checkpoint's anchored ask and the bulk prune's table
- * ask. They decode the text differently; the stream loop is one function here,
- * because a second copy of it would be the thing that drifts.
+ * Every ask shape this seam serves ends the same way: one stream read against
+ * one deadline and a joined `text-delta` answer. The shapes build their messages
+ * differently; the stream loop is one function here, because a second copy of it
+ * would be the thing that drifts.
+ *
+ * The request an ask sends is a fork of main's conversation (ADR-0010): when the
+ * fork's seed is a request this process captured, the ask sends main's own
+ * message records with its own turn appended, so the provider serves the prefix
+ * it already cached (`sendMessages`, `./fork-prefix.ts`). A fork that can claim
+ * no such seed is re-rendered from its `{role, text}` turns.
  *
  * Fail-open is structural. Every failure that is not a joined text answer — no
  * route, a thrown stream, an aborted or errored finish, a truncated `max-tokens`
@@ -17,10 +22,16 @@ import {
 } from '@cremator/core';
 import type { ApiUsage, Sha256 } from '@cremator/core';
 import type { DshLlmChunk, DshLlmService, DshLlmStreamOptions } from './plugin.js';
+import type { ForkPrefix } from './fork-prefix.js';
+import { forkPrefixFor } from './fork-prefix.js';
 import { readAssistantUsage } from './usage.js';
 
-/** The one default deadline shared by the entry ask and the prune ask (120 s, ISSUE-126). */
-export const DEFAULT_ASK_TIMEOUT_MS = 120_000;
+/**
+ * The one default deadline every ask uses (300 s). The owner ruled the answer
+ * limit on 2026-12-07: "120-second answer limit in the product -> 300 seconds";
+ * the 120 s this replaces was ISSUE-126.
+ */
+export const DEFAULT_ASK_TIMEOUT_MS = 300_000;
 
 /**
  * The largest delay the platform timers accept (`2^31-1` ms, about 24.9 days).
@@ -33,7 +44,7 @@ export const MAX_ASK_DEADLINE_MS = 2_147_483_647;
 
 /**
  * The process-local mark every ask from this package carries. The mount's
- * `llm/stream` observer uses it to tell a racoons ask (entry, prune) from
+ * `llm/stream` observer uses it to tell a racoons ask (the prune table) from
  * main's requests: an ask must never become the next fork seed. A symbol, so
  * nothing reaches a provider body.
  */
@@ -53,7 +64,11 @@ export type StreamFailureReason =
 export interface AskFailure<Reason extends string> {
   readonly status: 'refused';
   readonly reason: Reason;
-  /** The wire parser's stable code on a `wire-refusal`; null otherwise. */
+  /**
+   * The wire parser's stable code on a `wire-refusal`; the provider's own
+   * failure code when a stream finish chunk names one (`finish` reason
+   * `{kind:'error'|'aborted', failure:{code}}`, ISSUE-891); null otherwise.
+   */
   readonly code: string | null;
   readonly message: string;
   /**
@@ -85,6 +100,14 @@ export interface StreamAskOptions {
   readonly timeoutMs?: number;
   readonly maxTokens?: number;
   readonly signal?: AbortSignal;
+  /**
+   * The host session this ask belongs to (ISSUE-891). A gateway that routes by
+   * session refuses an ask without it (`400 MissingSessionID`, the
+   * `x-opencode-session` header), so the mount forwards the id it already holds.
+   * Sent verbatim, and only when it is a non-empty string: an absent or empty
+   * id leaves the field off exactly as before.
+   */
+  readonly sessionId?: string;
 }
 
 /** One answered stream: the joined text and the host's finish kind. */
@@ -142,6 +165,30 @@ function finishKind(reason: unknown): string {
   return 'unknown';
 }
 
+/** The provider's own statement of a failed finish, when it made one. */
+export interface FinishFailure {
+  readonly message?: string;
+  readonly code?: string;
+}
+
+/**
+ * Read the `failure` object a host puts on an `error`/`aborted` finish reason
+ * (ISSUE-891): `{kind:'error', failure:{message, code}}`. The provider's own
+ * sentence and code are the only diagnosis a refused ask carries, so they are
+ * kept verbatim; an absent or non-string field is no claim and stays off.
+ */
+export function readFinishFailure(reason: unknown): FinishFailure {
+  if (!isRecord(reason)) return {};
+  const failure = reason['failure'];
+  if (!isRecord(failure)) return {};
+  const message = failure['message'];
+  const code = failure['code'];
+  return {
+    ...(typeof message === 'string' && message.length > 0 ? { message } : {}),
+    ...(typeof code === 'string' && code.length > 0 ? { code } : {}),
+  };
+}
+
 /**
  * The ask's cost, read off one `{type:'usage'}` chunk by the ONE arithmetic the
  * package already ships for host usage (`readAssistantUsage`, `./usage.ts`).
@@ -176,33 +223,78 @@ function nextWithin(iterator: AsyncIterator<DshLlmChunk>,
 }
 
 /**
- * One wire-shaped ask (ISSUE-026 chunk 3): the full request a fork carries —
- * `system`, `tools` and every message — sent as it stands.
+ * The fork's own turn, projected into the host's request shape: each
+ * `{role, text}` becomes a text content block. Nothing is joined, reordered or
+ * truncated, and `system` is sent only when it is non-empty.
  *
- * The fork's messages are turned into the host's request shape with the one
- * mapping this seam has: each `{role, text}` becomes a text content block.
- * Nothing is joined, reordered or truncated, and `system` is sent only when it
- * is non-empty.
- *
- * A `tool` turn goes out as `user`: a text-projected seed carries no
+ * A `tool` turn goes out as `user`: a text-projected turn carries no
  * `tool_use` block, and a provider rejects a `tool_result` whose id names no
- * call. The fork keeps its own role for hashing; only this projection is the
- * host's, and the module note says why the projection exists at all.
+ * call.
  *
  * An `assistant` turn carries a `source`. The host requires one on every
  * assistant message: its replay filter reads `message.source.replayState` and
- * throws on an assistant message with no source (probe:
- * `scratchpad/probe-llm/outcomes.jsonl`, every assistant-bearing shape without
- * one failed with `Cannot read properties of undefined (reading
- * 'replayState')`). The seed keeps only `{role, text}` — the capture drops the
- * host's original source — so this projection supplies the source the host
- * writes for a routed answer: this ask's own provider and model, and no
- * `replayState`, which is the field that would make the host try to replay a
- * response this ask never received.
+ * throws on an assistant message with no source (probe: every
+ * assistant-bearing shape without one failed with `Cannot read properties of
+ * undefined (reading 'replayState')`). A fork turn keeps only `{role, text}`,
+ * so this projection supplies the source the host writes for a routed answer:
+ * this ask's own
+ * provider and model, and no `replayState`, which is the field that would make
+ * the host try to replay a response this ask never received.
+ */
+function projectTurn(message: { readonly role: string; readonly text: string },
+  options: StreamAskOptions): Readonly<Record<string, unknown>> {
+  const role = message.role === 'tool' ? 'user' : message.role;
+  return {
+    role,
+    ...(role === 'assistant'
+      ? { source: { kind: 'model', provider: options.provider.trim(),
+        model: options.model.trim() } }
+      : {}),
+    content: [{ type: 'text', text: message.text }],
+  };
+}
+
+/**
+ * The messages one ask sends (ADR-0010, ISSUE-026).
+ *
+ * The fork's seed is main's last captured request. When this process saw that
+ * request dispatched and the fork's seed still projects to it, the ask sends
+ * main's OWN message objects — same records, same content blocks, `reasoning`
+ * and `tool-call` included — and appends only the turns the fork grew since
+ * (`forkPrefixFor`, `./fork-prefix.ts`). That is the fork ADR-0010 rules: the
+ * provider sees its own cached prefix again and bills the appended ask fresh.
+ *
+ * With no claimable prefix — a fork seeded from the surface projection, a
+ * capture a newer request replaced, a host this process never observed an ask
+ * from — every turn is re-rendered by `projectTurn`, which is what this seam
+ * sent before the fork existed. That path is a re-render and is not byte-equal
+ * to anything the harness sent; it is kept only because a lost ask is worse
+ * than a cold prefix.
+ */
+function sendMessages(prefix: ForkPrefix | null,
+  messages: readonly { readonly role: string; readonly text: string }[],
+  options: StreamAskOptions): readonly Readonly<Record<string, unknown>>[] {
+  if (prefix === null) return messages.map(message => projectTurn(message, options));
+  return [...prefix.messages,
+    ...messages.slice(prefix.projectedCount).map(message => projectTurn(message, options))];
+}
+
+/**
+ * One wire-shaped ask (ISSUE-026 chunk 3, ADR-0010): the full request a fork
+ * carries — `system`, `tools` and every message — sent as it stands.
+ *
+ * The messages are main's own when the fork can prove its seed is a request
+ * this process captured (`sendMessages`); otherwise each `{role, text}` turn is
+ * re-rendered as one text content block. The one mapping this seam has, and
+ * why a projected `tool` turn rides as `user` and a projected `assistant` turn
+ * carries a `source`, are stated on `projectTurn`.
  *
  * That is the honest limit of this seam: the host hands the adapter the request
  * OBJECT, and the adapter maps it to the provider's HTTP body; no code here sees
- * those HTTP bytes.
+ * those HTTP bytes. What the code guarantees is narrower and exact — the same
+ * message records, in the same order, with the same system bytes and the same
+ * tool list, go back out through the same provider route, so the adapter's
+ * serialisation of the prefix is identical to the one it produced for main.
  *
  * A reply is text or nothing: a tool call, an empty stream, a cap and a dead
  * socket are all typed refusals.
@@ -211,27 +303,27 @@ function nextWithin(iterator: AsyncIterator<DshLlmChunk>,
  * when `expected` carries the fork's recorded hashes, the system bytes and the
  * tool list are hashed again and a mismatch throws the fork's typed
  * `ForkError` (`system-hash-drift` / `tools-hash-drift`) instead of sending a
- * drifted prefix (CRITIC-026 P3#7). That throw is a caller-contract failure,
- * not a stream refusal; the caller decides how to fail open.
+ * drifted prefix (CRITIC-026 P3#7).
  */
 export async function askWire(llm: DshLlmService,
   request: WireAskRequest,
   options: StreamAskOptions): Promise<StreamOutcome> {
   assertWireAskIntact(request);
+  const prefix = forkPrefixFor(options.sessionId, request);
   return askRequest(llm, {
     ...(request.system === '' ? {} : { system: request.system }),
     ...(request.tools.length === 0 ? {} : { tools: request.tools }),
-    messages: request.messages.map(message => {
-      const role = message.role === 'tool' ? 'user' : message.role;
-      return {
-        role,
-        ...(role === 'assistant'
-          ? { source: { kind: 'model', provider: options.provider.trim(),
-            model: options.model.trim() } }
-          : {}),
-        content: [{ type: 'text', text: message.text }],
-      };
-    }),
+    // Main's own tool history rides with main's own messages: it decides what
+    // the host does with the `developer` turns of the list, so leaving it off
+    // would project them out of the ask and break the prefix there.
+    ...(prefix === null || prefix.toolHistory === undefined
+      ? {} : { toolHistory: prefix.toolHistory }),
+    // ISSUE-1281: main's reasoning level is request state, not a message byte.
+    // Leaving it off sends the adapter's default level for the same prefix, so
+    // the ask's call is not main's call; it rides only a claimed prefix.
+    ...(prefix === null || prefix.reasoningEffort === undefined
+      ? {} : { reasoningEffort: prefix.reasoningEffort }),
+    messages: sendMessages(prefix, request.messages, options),
   }, options);
 }
 
@@ -252,11 +344,24 @@ async function askRequest(llm: DshLlmService, fields: {
   readonly system?: string;
   readonly tools?: readonly unknown[];
   readonly messages: readonly Readonly<Record<string, unknown>>[];
+  /**
+   * Main's tool history, forwarded only by a claimed raw prefix. The host folds
+   * it into the `developer` turns of the request (`dsh-llm` `content.ts`'s
+   * `projectToolUpdates`); absent, the host drops those turns, so an ask that
+   * carries main's messages must carry main's history with them.
+   */
+  readonly toolHistory?: unknown;
+  /**
+   * The reasoning level main's request was dispatched with (ISSUE-1281). The host
+   * maps it to the route's own parameter, so an ask that states it is dispatched
+   * under the same call parameters as the request it extends.
+   */
+  readonly reasoningEffort?: unknown;
 }, options: StreamAskOptions): Promise<StreamOutcome> {
   const provider = options.provider.trim();
   const model = options.model.trim();
   if (provider === '' || model === '') {
-    return refuse('not-configured', 'no provider/model route for the ask');
+    return refuse('not-configured', 'no provider/model for the ask');
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
   // ISSUE-344: validate the load-bearing numeric config at the boundary. `??`
@@ -294,6 +399,9 @@ async function askRequest(llm: DshLlmService, fields: {
     deadline !== null && signal.aborted && signal.reason === deadline.reason;
   let text = '';
   let finish: string | null = null;
+  // The full finish reason, so a provider's `failure.message`/`failure.code`
+  // survives into the refusal instead of dying at the seam (ISSUE-891).
+  let finishReason: unknown;
   // The host's own accounting for this call, when it reports one. The chunk is
   // `{type:'usage', usage: TokenUsage}` and arrives before `finish`; it used to
   // be discarded here (ISSUE-056 C6a), which left every ask's cost estimated.
@@ -303,8 +411,17 @@ async function askRequest(llm: DshLlmService, fields: {
       provider, model,
       ...fields.system === undefined ? {} : { system: fields.system },
       ...fields.tools === undefined ? {} : { tools: fields.tools },
+      ...fields.toolHistory === undefined ? {} : { toolHistory: fields.toolHistory },
+      ...fields.reasoningEffort === undefined
+        ? {} : { reasoningEffort: fields.reasoningEffort },
       messages: fields.messages,
       ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+      // ISSUE-891: the host session identity, verbatim. A gateway routes by
+      // session and refuses an ask without it; an absent or empty id is no
+      // claim, so the field stays off rather than sending `''`.
+      ...(typeof options.sessionId === 'string' && options.sessionId.length > 0
+        ? { sessionId: options.sessionId }
+        : {}),
       signal,
     };
     (request as unknown as Record<symbol, unknown>)[CREMATOR_ASK_MARK] = true;
@@ -326,6 +443,7 @@ async function askRequest(llm: DshLlmService, fields: {
         continue;
       }
       if (isRecord(chunk) && chunk['type'] === 'finish') {
+        finishReason = chunk['reason'];
         finish = finishKind(chunk['reason']);
         break;
       }
@@ -344,13 +462,27 @@ async function askRequest(llm: DshLlmService, fields: {
     return { ...refuse('stream-error', messageOf(error)), ...paid };
   }
   const paid = usage === undefined ? {} : { usage };
+  // ISSUE-1083: a stream can answer the deadline with its own finish chunk
+  // instead of throwing, and the fired deadline is the reason the ask failed.
+  if (timedOut()) {
+    return { ...refuse('timeout',
+      `the ask stream produced no answer within ${String(timeoutMs)} ms`), ...paid };
+  }
   if (finish === 'error' || finish === 'aborted') {
-    return { ...refuse('stream-error', `the ask stream finished with ${finish}`), ...paid };
+    // ISSUE-891: the host's finish reason is the only place a gateway states
+    // WHY it refused (`400 MissingSessionID`, `UNSUPPORTED_CONTENT`, …). The
+    // provider's sentence replaces the generic line and its code rides the
+    // refusal; a bare `'error'`/`'aborted'` string keeps today's message and
+    // `code: null` byte for byte.
+    const failure = readFinishFailure(finishReason);
+    return { ...refuse('stream-error',
+      failure.message ?? `the ask stream finished with ${finish}`,
+      failure.code ?? null), ...paid };
   }
   if (finish === 'max-tokens') {
     return { ...refuse('stream-truncated',
       'the answer hit the token cap and may be incomplete'), ...paid };
   }
-  if (text.trim() === '') return { ...refuse('no-text', 'the ask stream carried no text'), ...paid };
+  if (text.trim() === '') return { ...refuse('no-text', 'the ask stream had no text'), ...paid };
   return { status: 'answered', text, finish, ...paid };
 }

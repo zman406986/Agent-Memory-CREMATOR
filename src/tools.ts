@@ -9,12 +9,22 @@ import type { DshForgetValue } from './forget-tool.js';
 
 /**
  * The core copy names what the tool does; the adapter appends how to read an
- * answer with one part and with several. The core literal stays first so the
- * model-facing inventory owns the sentence it pins.
+ * answer with one part and with several, and how a part whose bytes are not
+ * UTF-8 text still hands back exactly those bytes (ISSUE-1240). The core
+ * literal stays first so the model-facing inventory owns the sentence it pins.
  */
 const RECALL_TOOL_DESCRIPTION_DSH = RECALL_TOOL_DESCRIPTION
   + ' One part returns its exact bytes in `text`; several parts return one entry each in'
-  + ' `parts`, and `text` is null.';
+  + ' `parts`, and `text` is null. A part whose bytes are not UTF-8 text also leaves `text`'
+  + ' null: its `encoding` says `base64` and its `text` is those exact stored bytes, base64.'
+  // ADR-0084 decision 5: the tool's own description is the only place the model
+  // learns what the tool is for, so it is also the place the exact call is
+  // spelled. A tombstone or a removal marker prints an id, never a call; a
+  // model that copies the marker's payload here gets its bytes back instead of
+  // a host refusal (ISSUE-1278, ISSUE-874).
+  + ' Call it as {"id":"<the id a tombstone or a removal marker names>"}. A removal'
+  + ' marker\'s payload — {"cremator":"removed","v":1,"recall":"<id>"} — is accepted as'
+  + ' it stands, and so is the bare 64-character hex id.';
 
 /**
  * The recall tool's inventory name. One spelling, read by the spec that
@@ -22,6 +32,28 @@ const RECALL_TOOL_DESCRIPTION_DSH = RECALL_TOOL_DESCRIPTION
  * (ISSUE-519).
  */
 export const DSH_RECALL_TOOL_NAME = 'necromancy';
+
+/**
+ * The whole answer a recall gives when this version holds no copy for the
+ * asked id (ADR-0084 decision 4). Old-version ledgers are abandoned, so an old
+ * id, an unknown id, a missing blob, a missing session directory and a failed
+ * ledger open are all this one line: the step continues, nothing throws and
+ * nothing retries.
+ */
+export const RECALL_MISSING_LINE = 'no stored copy';
+
+/** The recall answer when nothing is stored: one line, never bytes. */
+export interface DshRecallMissing {
+  readonly recallId: null;
+  readonly text: typeof RECALL_MISSING_LINE;
+  readonly byteLength: 0;
+  readonly parts: readonly [];
+}
+
+/** The one missing answer, built fresh so no caller mutates a shared value. */
+export function recallMissing(): DshRecallMissing {
+  return { recallId: null, text: RECALL_MISSING_LINE, byteLength: 0, parts: [] };
+}
 
 /**
  * The two additive tools the contract names (`ToolSpec`). Nothing here
@@ -57,9 +89,22 @@ export const DSH_TOOL_SPECS: readonly ToolSpec[] = Object.freeze([
     description: RECALL_TOOL_DESCRIPTION_DSH,
     parameters: {
       type: 'object',
-      properties: { id: { type: 'string',
-        description: 'the necromancy id a marker or receipt names; a bare 64-character hex id is accepted too' } },
-      required: ['id'], additionalProperties: false,
+      // ISSUE-1278: the id is read under either name the product's own text
+      // uses. A tombstone prints `necromancy <id>`, so `id` is the shipped
+      // spelling; a removal marker writes the same id under `recall`. Neither
+      // key is required and unknown keys are allowed, because the exception is
+      // a model copying the marker wholesale: with `required: ['id']` and
+      // `additionalProperties: false` the host refuses that payload before
+      // `execute` ever sees it, which is the failure this leg measured six
+      // times (ISSUE-874). A payload that names no id at all still answers the
+      // one line `no stored copy` (ADR-0084 decision 4).
+      properties: {
+        id: { type: 'string',
+          description: 'the necromancy id a marker or tombstone names; a bare 64-character hex id is accepted too' },
+        recall: { type: 'string',
+          description: "the same id under the name a removal marker writes it" },
+      },
+      additionalProperties: true,
     } },
 ]);
 
@@ -71,7 +116,8 @@ export const DSH_TOOL_SPECS: readonly ToolSpec[] = Object.freeze([
  */
 export interface DshToolRegistration {
   readonly spec: ToolSpec;
-  execute(args: unknown, context?: unknown): Promise<DshRecallOutput | DshForgetValue>;
+  execute(args: unknown, context?: unknown):
+    Promise<DshRecallOutput | DshRecallMissing | DshForgetValue>;
 }
 
 /** The host's additive registration seam: `ctx.tools.register` returns an unregister. */
@@ -95,15 +141,27 @@ export interface DshRecallPart {
   readonly nodeId: NodeId;
   readonly byteLength: number;
   readonly sha256: string;
+  /**
+   * How `text` carries this part's stored bytes: `utf-8` is the bytes
+   * themselves as text, `base64` is the bytes exactly, encoded, for a part
+   * whose bytes are not UTF-8 text (a binary result, a UTF-16 file). Every
+   * stored byte survives either way (ISSUE-1240).
+   */
+  readonly encoding: DshRecallEncoding;
   readonly text: string;
 }
+
+/** The two lossless readings a recall part's `text` can carry (ISSUE-1240). */
+export type DshRecallEncoding = 'utf-8' | 'base64';
 
 /**
  * The restored record, one part at a time. `parts` is the restore: each entry
  * carries that part's `nodeId`, `sha256`, `byteLength` and its exact bytes
- * decoded as UTF-8, and no entry spans two parts. `text` repeats the body when
- * the record has exactly one part and is `null` when it has several, so nothing
- * returned ever claims bytes no single part held (ADR-0003).
+ * (`encoding: 'utf-8'` when they are UTF-8 text, otherwise `encoding: 'base64'`
+ * with the same bytes encoded), and no entry spans two parts. `text` repeats the
+ * body when the record has exactly one part that is UTF-8 text and is `null`
+ * otherwise, so nothing returned ever claims bytes no single part held
+ * (ADR-0003), and no decoding ever spends a stored copy (ISSUE-1240).
  */
 export interface DshRecallOutput {
   readonly recallId: RecallId;
@@ -112,12 +170,32 @@ export interface DshRecallOutput {
   readonly parts: readonly DshRecallPart[];
 }
 
+/** The one strict UTF-8 reader: it throws instead of substituting a character. */
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * One part's bytes as the answer carries them, byte-exact either way. UTF-8
+ * text rides as itself; anything else rides as base64, so a binary part, a
+ * UTF-16 file or a broken sequence is restored instead of being answered as a
+ * missing copy (ISSUE-1240). `ignoreBOM` keeps a leading U+FEFF in the text, so
+ * the UTF-8 reading re-encodes to the same bytes.
+ */
+function restoredText(bytes: Uint8Array): { readonly encoding: DshRecallEncoding;
+  readonly text: string } {
+  try {
+    return { encoding: 'utf-8', text: utf8.decode(bytes) };
+  } catch {
+    return { encoding: 'base64', text: Buffer.from(bytes).toString('base64') };
+  }
+}
+
 /**
  * Delegates verification to the core recall API (`ledger.recall` proves the
  * manifest hash, every body and every removed range) and only checks that the
- * record it received is the one asked for. Decoding is lossless: invalid UTF-8
- * throws rather than substituting replacement characters, so a model never
- * reads bytes that are not the original.
+ * record it received is the one asked for. Nothing here throws on the bytes:
+ * UTF-8 is read strictly and any other bytes are carried as base64, so a model
+ * never reads a replacement character and never loses a stored copy
+ * (ISSUE-1240).
  */
 export function recallText(record: RecallRecord, expected: RecallId): DshRecallOutput {
   const manifestSha = sha256Sync(canonicalManifestBytes(record.manifest));
@@ -125,13 +203,13 @@ export function recallText(record: RecallRecord, expected: RecallId): DshRecallO
     || record.manifestSha256 !== manifestSha) {
     throw new Error('recall returned a record that is not the requested archive');
   }
-  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const parts = record.parts.map(part => ({ nodeId: part.source.nodeId,
-    byteLength: part.bytes.length, sha256: part.source.sha256, text: decoder.decode(part.bytes) }));
+    byteLength: part.bytes.length, sha256: part.source.sha256, ...restoredText(part.bytes) }));
   // Restore per part: each entry's text is one part's archived bytes. A join
   // would hand back bytes that belong to no single part, so `text` is only
-  // populated when there is exactly one body to name.
-  const only = parts.length === 1 ? parts[0]?.text : undefined;
+  // populated when there is exactly one body to name, and that body is text.
+  const single = parts.length === 1 ? parts[0] : undefined;
+  const only = single !== undefined && single.encoding === 'utf-8' ? single.text : undefined;
   return { recallId: record.id, text: only ?? null,
     byteLength: parts.reduce((sum, part) => sum + part.byteLength, 0), parts };
 }
@@ -145,9 +223,45 @@ function recallIdArg(args: unknown): RecallId {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) {
     throw new Error('recall expects an object with an id');
   }
-  const id = (args as Record<string, unknown>)['id'];
-  if (typeof id !== 'string' || id.length === 0) throw new Error('recall expects a non-empty id');
-  return normalizeRecallId(id);
+  const fields = args as Record<string, unknown>;
+  // ISSUE-1278: two names for one thing. A tombstone prints the id after the
+  // tool's name, so the shipped key is `id`; a removal marker writes the same
+  // id under `recall`. Reading both costs nothing and stops a copied marker
+  // from being answered as if the model had asked for something else.
+  const stated = fields['id'] ?? fields['recall'];
+  if (typeof stated !== 'string' || stated.length === 0) {
+    throw new Error('recall expects a non-empty id (or the marker key recall)');
+  }
+  return normalizeRecallId(stated);
+}
+
+/**
+ * The recall registration on its own, so a mount can register it apart from
+ * `forget`; the inventory carries both from mount in every session (ADR-0084
+ * decision 5, owner ruling 2026-12-07). `execute`
+ * never throws: every failure of the read — an invalid id, an unknown id, a
+ * missing blob, a missing ledger directory, a failed open, a closing mount —
+ * is the one `no stored copy` answer, and the step continues. That list is the
+ * record's own and stays closed (ADR-0084 decision 4); bytes that cannot be
+ * read as UTF-8 are not on it, because such a copy is stored intact and is
+ * answered exactly (ISSUE-1240).
+ */
+export function createDshRecallTool(sources: DshToolSources): DshToolRegistration {
+  const spec = DSH_TOOL_SPECS.find(candidate => candidate.name === DSH_RECALL_TOOL_NAME);
+  if (spec === undefined) throw new Error('The recall spec left the inventory');
+  return { spec,
+    execute: async (args, context) => {
+      try {
+        const id = recallIdArg(args);
+        return recallText(await sources.recall(id, context), id);
+      } catch {
+        // ADR-0084 decision 4: every failure of the read — an invalid id, an
+        // unknown id, a missing blob, a missing ledger directory, a failed
+        // open, a closing mount, no live session, an ambiguous call — is the
+        // one line, so the step continues and nothing throws, retries or blocks.
+        return recallMissing();
+      }
+    } };
 }
 
 /**
@@ -156,8 +270,6 @@ function recallIdArg(args: unknown): RecallId {
  * that wires no manual-forget path never offers the tool.
  */
 export function createDshTools(sources: DshToolSources): readonly DshToolRegistration[] {
-  const recallSpec = DSH_TOOL_SPECS.find(spec => spec.name === DSH_RECALL_TOOL_NAME);
-  if (recallSpec === undefined) throw new Error('The recall spec left the inventory');
   const forget = sources.forget;
   const forgetSpec = DSH_TOOL_SPECS.find(spec => spec.name === 'forget');
   if (forget !== undefined && forgetSpec === undefined) {
@@ -167,11 +279,7 @@ export function createDshTools(sources: DshToolSources): readonly DshToolRegistr
     ...(forget === undefined || forgetSpec === undefined ? [] : [{ spec: forgetSpec,
       execute: async (args: unknown, context?: unknown): Promise<DshForgetValue> =>
         forget(readForgetArgs(args), context) }]),
-    { spec: recallSpec,
-      execute: async (args, context) => {
-        const id = recallIdArg(args);
-        return recallText(await sources.recall(id, context), id);
-      } },
+    createDshRecallTool(sources),
   ];
 }
 

@@ -57,7 +57,7 @@ export function runTransaction<T>(db: TransactionConnection, operation: () => T)
         // cannot report its transaction state (Node < 22.16.0, any 23.x) the
         // state stays unknown here, and unknown refuses the same way (ISSUE-621).
         throw new LedgerError("storage",
-          "Trash ledger transaction could not be rolled back; reopen the ledger",
+          "The trash backup transaction could not be rolled back; reopen the backup",
           { cause: error });
       }
     }

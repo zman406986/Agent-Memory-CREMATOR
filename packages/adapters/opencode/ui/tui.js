@@ -8,9 +8,10 @@
  *
  * The same part observes the manual pass: it subscribes to the RPC's lifecycle
  * events and shows started, ended and failed as toasts, keeps the last applied
- * pass in an in-memory store, and puts that pass (or the current context fill)
- * in the command's title. Reading the store and the routed session inside the
- * keymap factory is what makes the title update without a re-registration.
+ * pass in an in-memory store keyed by session, and puts that pass (or the
+ * current context fill) in the command's title. Reading the store and the
+ * routed session inside the keymap factory is what makes the title update
+ * without a re-registration.
  */
 
 import status from './status.cjs';
@@ -23,6 +24,36 @@ const EVENTS = Object.freeze({
   failed: 'rpc.cremator-opencode.failed',
   applied: 'rpc.cremator-opencode.applied',
 });
+
+/**
+ * One bounded retry for a cold-location RPC. The server boots a location lazily
+ * and can dispatch the command before the CREMATOR plugin registers its method.
+ */
+const CREMATE_RPC_RETRY_MS = 250;
+const CREMATE_RPC_RETRY_LIMIT = 10;
+
+function cremateUnavailable(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('rpc is unavailable');
+}
+
+async function callCremate(context, sessionID) {
+  let last = null;
+  for (let attempt = 1; attempt <= CREMATE_RPC_RETRY_LIMIT; attempt += 1) {
+    try {
+      return await context.client.rpc.call({
+        rpcID: 'cremator-opencode',
+        method: 'cremate',
+        input: { sessionID },
+      });
+    } catch (error) {
+      last = error;
+      if (!cremateUnavailable(error) || attempt === CREMATE_RPC_RETRY_LIMIT) break;
+      await new Promise((resolve) => setTimeout(resolve, CREMATE_RPC_RETRY_MS));
+    }
+  }
+  throw last;
+}
 
 /** One event's `data` object; an unexpected payload reads as empty, never throws. */
 function payload(event) {
@@ -53,11 +84,40 @@ function modelLimit(context, session) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+/** One session's entry; a shared default keeps reads from creating state. */
+const EMPTY_ENTRY = Object.freeze({ running: false, last: null, expectApplied: false });
+
+/** The one session's entry, or the read-only default. */
+function entryOf(store, sessionID) {
+  const bySession = store === null || typeof store !== 'object' ? undefined : store.bySession;
+  if (bySession === null || typeof bySession !== 'object') return EMPTY_ENTRY;
+  if (typeof sessionID !== 'string' || sessionID === '') return EMPTY_ENTRY;
+  const entry = bySession[sessionID];
+  return entry === null || typeof entry !== 'object' ? EMPTY_ENTRY : entry;
+}
+
+/**
+ * Edits one session's entry, creating the slot the first time (ISSUE-950). A
+ * pass on one session never touches another session's entry: the store is keyed
+ * by the `sessionID` every lifecycle event carries, like the desktop part's.
+ */
+function update(setStore, sessionID, mutate) {
+  if (typeof sessionID !== 'string' || sessionID === '') return;
+  setStore((draft) => {
+    if (draft.bySession === null || typeof draft.bySession !== 'object') draft.bySession = {};
+    const current = draft.bySession[sessionID];
+    if (current === null || typeof current !== 'object') {
+      draft.bySession[sessionID] = { running: false, last: null, expectApplied: false };
+    }
+    mutate(draft.bySession[sessionID]);
+  });
+}
+
 /** The command title: in-flight pass, then the last applied pass, then fill. */
-function commandTitle(store, sessionID, fill) {
-  if (store.running === true) return 'Cremating memory trash…';
-  if (store.last !== null && store.last !== undefined) {
-    return `${BASE_TITLE} · ${status.passLabel(store.last)}`;
+function commandTitle(entry, sessionID, fill) {
+  if (entry.running === true) return 'Cremating memory trash…';
+  if (entry.last !== null && entry.last !== undefined) {
+    return `${BASE_TITLE} · ${status.passLabel(entry.last)}`;
   }
   if (sessionID !== null && fill.percent !== null) return `${BASE_TITLE} · ${fill.percent}% ctx`;
   return BASE_TITLE;
@@ -67,7 +127,7 @@ export default {
   id: 'cremator-opencode-tui',
   setup(context) {
     const [store, setStore] = context.storage.memory('cremator-status', {
-      initial: { running: false, last: null, expectApplied: false },
+      initial: { bySession: {} },
     });
 
     const unsubscribe = [];
@@ -76,19 +136,23 @@ export default {
       const data = payload(event);
       // Only a manual pass is published on this channel; anything else is not ours.
       if (data.trigger !== 'manual') return;
-      setStore((draft) => {
-        draft.running = true;
-        draft.expectApplied = true;
+      update(setStore, data.sessionID, (entry) => {
+        entry.running = true;
+        entry.expectApplied = true;
       });
       context.ui.toast.show({ message: 'Cremating memory trash…', variant: 'info' });
     }));
 
     unsubscribe.push(context.data.on(EVENTS.ended, (event) => {
       const data = payload(event);
-      setStore((draft) => {
-        draft.running = false;
+      const fired = data.fired === true;
+      update(setStore, data.sessionID, (entry) => {
+        entry.running = false;
+        // ISSUE-926: an ended that stored nothing clears the expectation, or a
+        // later unrelated pass toasts a false "Removed…" for this session.
+        if (!fired) entry.expectApplied = false;
       });
-      if (data.fired === true) {
+      if (fired) {
         context.ui.toast.show({
           message: `Cremation asked ${whole(data.rows)} row(s); removals apply at the next step.`,
           variant: 'info',
@@ -97,20 +161,20 @@ export default {
       }
       context.ui.toast.show({
         message: status.refusalText(words(data.reason, 'no-fire')),
-        variant: 'info',
+        variant: words(data.reason, 'no-fire') === 'ask-failed' ? 'error' : 'info',
       });
     }));
 
     unsubscribe.push(context.data.on(EVENTS.failed, (event) => {
       const data = payload(event);
-      setStore((draft) => {
-        draft.running = false;
-        draft.expectApplied = false;
+      update(setStore, data.sessionID, (entry) => {
+        entry.running = false;
+        entry.expectApplied = false;
       });
       // A refusal is a normal outcome, not an error: "no rows" means the pass
-      // ran and found nothing. Only the thrown-pass reason is a failure.
+      // ran and found nothing. A thrown pass or a failed ask is a failure.
       const reason = words(data.reason, 'no reason given');
-      const failure = reason === 'error';
+      const failure = reason === 'error' || reason === 'ask-failed';
       context.ui.toast.show({
         message: failure ? 'Cremation failed.' : status.refusalText(reason),
         variant: failure ? 'error' : 'info',
@@ -119,11 +183,11 @@ export default {
 
     unsubscribe.push(context.data.on(EVENTS.applied, (event) => {
       const data = payload(event);
-      const expected = store.expectApplied === true;
+      const expected = entryOf(store, data.sessionID).expectApplied === true;
       const last = { removals: whole(data.removals), bytes: whole(data.bytes) };
-      setStore((draft) => {
-        draft.last = last;
-        draft.expectApplied = false;
+      update(setStore, data.sessionID, (entry) => {
+        entry.last = last;
+        entry.expectApplied = false;
       });
       // An auto pass applies too; only a pass the user asked for is announced.
       if (!expected) return;
@@ -133,6 +197,7 @@ export default {
     context.keymap.layer(() => {
       const route = context.ui.router.current();
       const sessionID = route.type === 'session' ? route.sessionID : null;
+      const entry = entryOf(store, sessionID);
       const session = sessionID === null ? undefined : context.data.session.get(sessionID);
       const boundary = session === undefined || session.revert === undefined
         ? undefined
@@ -146,7 +211,7 @@ export default {
         mode: 'global',
         commands: [{
           id: 'cremator-opencode.cremate',
-          title: commandTitle(store, sessionID, fill),
+          title: commandTitle(entry, sessionID, fill),
           description: 'Run one CREMATOR table pass now.',
           group: 'CREMATOR',
           palette: true,
@@ -158,11 +223,7 @@ export default {
               return;
             }
             try {
-              await context.client.rpc.call({
-                rpcID: 'cremator-opencode',
-                method: 'cremate',
-                input: { sessionID: current.sessionID },
-              });
+              await callCremate(context, current.sessionID);
             } catch (error) {
               context.ui.toast.show({
                 message: `Cremation failed: ${error instanceof Error ? error.message : String(error)}`,

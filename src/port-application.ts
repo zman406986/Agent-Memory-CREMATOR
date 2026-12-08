@@ -16,10 +16,8 @@ export function stageApplication(
 ): DshTranscriptItem[] {
   const application = request.application;
   if (application.mode === 'revert') throw new Error('A revert stages through the host append, not this path');
-  // The entry mode has no staging path any more: an answered checkpoint is
-  // applied by the port's own rewind-and-append host write (ISSUE-058 chunk
-  // P3a; ADR-0022 §12), never by a pre-landing replacement of a node. Only the
-  // append mode reaches this builder.
+  // Only the append mode reaches this builder: a node is never replaced in
+  // place, and a revert stages through the host append.
   if (application.mode !== 'append' || application.replacements.length > 0) {
     throw new Error('Application does not match an available M1 seam');
   }
@@ -67,7 +65,7 @@ export function checkRevertPlan(
     }
     const record = byId.get(entry.noteId);
     if (record === undefined || hashBody(record.bytes) !== record.sha256) {
-      return 'A revert append names no intact shipped receipt';
+    return 'A revert append names no intact shipped tombstone';
     }
     cursor += 1;
   }
@@ -95,8 +93,8 @@ export function stageRevert(
     .filter(entry => (entry.afterNodeId ?? null) === anchor)
     .map(entry => {
       const record = byId.get(entry.noteId);
-      if (record === undefined) throw new Error(`Revert append ${entry.noteId} names no shipped receipt`);
-      if (hashBody(record.bytes) !== record.sha256) throw new Error('Receipt hash changed');
+    if (record === undefined) throw new Error(`Revert append ${entry.noteId} names no shipped tombstone`);
+      if (hashBody(record.bytes) !== record.sha256) throw new Error('The hash of the tombstone changed');
       return createDshRecord({ kind: 'racoons-record', id: record.recordId,
         recordId: record.recordId, bytes: record.bytes, sha256: record.sha256,
         byteLength: record.bytes.byteLength, turnOrdinal: context.currentTurnOrdinal,

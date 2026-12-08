@@ -1,16 +1,16 @@
 import { splitLineOffsets } from "../util/lines.js";
-import type { ToolResultNode } from "../types/transcript.js";
+import type { TranscriptNode } from "../types/transcript.js";
 import type { UnitSegmenter, UnitSpan } from "./types.js";
 
 /**
- * Treats one tool result as one unit. No parsing, no AST: the whole-result
+ * Treats one candidate node as one unit. No parsing, no AST: the whole-result
  * granularity is the declared fallback for every content type (PRD §7).
  *
  * The bar comparison is `>=`: a node exactly at the bar yields one unit, and a
  * node below it yields none.
  */
 export class WholeResultSegmenter implements UnitSegmenter {
-  split(node: ToolResultNode, barBytes: number): readonly UnitSpan[] {
+  split(node: TranscriptNode, barBytes: number): readonly UnitSpan[] {
     if (!Number.isSafeInteger(barBytes) || barBytes < 0) return [];
     // An empty body has no removable span: `endByteExclusive > startByte` is
     // what every Removal range must satisfy.

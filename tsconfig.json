@@ -23,12 +23,8 @@
     }
   },
   "include": [
-    "examples/**/*.ts",
     "src/**/*.ts",
-    "test/**/*.ts",
     "packages/core/src/**/*.ts",
-    "packages/core/test/**/*.ts",
-    "packages/adapters/opencode/src/**/*.ts",
-    "packages/adapters/opencode/test/**/*.ts"
+    "packages/adapters/opencode/src/**/*.ts"
   ]
 }

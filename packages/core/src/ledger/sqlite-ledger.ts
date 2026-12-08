@@ -52,7 +52,7 @@ export class SqliteLedger implements Ledger {
       return new SqliteLedger(db, options);
     } catch (error) {
       db?.close();
-      throw storageError(error, "Cannot open trash ledger");
+      throw storageError(error, "Cannot open the trash backup");
     }
   }
 
@@ -128,7 +128,7 @@ export class SqliteLedger implements Ledger {
       await publishArchiveBlobs(verified.blobs, this.#store);
       this.#assertOpen();
       return this.#transaction(() => commitArchive(this.#db, verified.document));
-    } catch (error) { throw storageError(error, "Cannot hydrate ledger archive"); }
+    } catch (error) { throw storageError(error, "Cannot hydrate the backup archive"); }
   }
 
   async close(): Promise<void> {
@@ -136,11 +136,11 @@ export class SqliteLedger implements Ledger {
     try {
       this.#db.close();
       this.#closed = true;
-    } catch (error) { throw storageError(error, "Cannot close trash ledger"); }
+    } catch (error) { throw storageError(error, "Cannot close the trash backup"); }
   }
 
   #assertOpen(): void {
-    if (this.#closed) throw new LedgerError("storage", "Trash ledger is closed");
+    if (this.#closed) throw new LedgerError("storage", "The trash backup is closed");
   }
 
   #transaction<T>(operation: () => T): T {

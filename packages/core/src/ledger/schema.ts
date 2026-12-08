@@ -128,13 +128,24 @@ export function initializeSchema(db: DatabaseSync): void {
   const version = pragmaValue(db, "user_version");
   if (version !== 0 && version !== SCHEMA_VERSION) {
     throw new LedgerError("unsupported-schema", version === LEGACY_SCHEMA_VERSION
-      ? "Legacy trash ledger schema 1 can only be rebuilt through SqliteLedger.open"
+      ? "Legacy trash backup schema 1 can only be rebuilt through SqliteLedger.open"
       : version === PREVIOUS_SCHEMA_VERSION
-        ? "Trash ledger schema 2 can only be rebuilt through SqliteLedger.open"
-        : `Unsupported trash ledger schema ${String(version)}`);
+        ? "Trash backup schema 2 can only be rebuilt through SqliteLedger.open"
+        : `Unsupported trash backup schema ${String(version)}`);
   }
   db.exec("BEGIN IMMEDIATE");
   try {
+    // Re-read under the write lock (ISSUE-912). Two builds can open the same new
+    // file: each reads version 0 above, one takes the lock and stamps its
+    // version, and the other would then create nothing and stamp its own over
+    // it. The lock makes the header stable, so a version that moved since the
+    // check above is refused by name instead of overwritten.
+    const locked = pragmaValue(db, "user_version");
+    if (locked !== version) {
+      throw new LedgerError("unsupported-schema",
+        `Trash backup schema changed from ${String(version)} to ${String(locked)} while opening`
+        + "; reopen the file");
+    }
     for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
     // v1 wrote user_version 1 and no application id; anything else claiming a
     // version is not this ledger. Checked inside the transaction so a refusal
@@ -142,7 +153,7 @@ export function initializeSchema(db: DatabaseSync): void {
     const applicationId = pragmaValue(db, "application_id");
     if (applicationId !== 0 && applicationId !== LEDGER_APPLICATION_ID) {
       throw new LedgerError("unsupported-schema",
-        `Database is not a CREMATOR trash ledger (application id ${String(applicationId)})`);
+        `Database is not a CREMATOR trash backup (application id ${String(applicationId)})`);
     }
     assertCheckAdmitsOperations(db);
     db.exec(`PRAGMA application_id = ${LEDGER_APPLICATION_ID}`);
@@ -150,7 +161,7 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
-    throw storageError(error, "Cannot initialize trash ledger schema");
+    throw storageError(error, "Cannot initialize trash backup schema");
   }
 }
 

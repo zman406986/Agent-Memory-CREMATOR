@@ -1,14 +1,12 @@
 import { negativeFact, receiptLine } from "../rules/assets.js";
 import type { Note } from "../rules/types.js";
 import { freedBytesOf, revertCost } from "../revert/cost.js";
-import type { RevertAppend, RevertNodeAppend, RevertPlan } from "../revert/types.js";
+import type { RevertAppend, RevertNodeAppend } from "../revert/types.js";
 import type { NodeId, NoteId, UnitId } from "../types/identity.js";
 import type { CheckContext } from "./context.js";
 import type { RevertApplication } from "./checks-revert.js";
-import { join } from "./bytes.js";
-import { makeRecall, makeRecallOver } from "./recall.js";
+import { makeRecall } from "./recall.js";
 import { renderRecords, renderedNoteId } from "./render.js";
-import { renderShapeTurn, shapeTurnMatches } from "./shape-turn.js";
 import type { ProofReceiptAssets, ReceiptAssets, RecordAssets } from "./render.js";
 import type { ArchiveRecord, RenderedRecord, Replacement } from "./types.js";
 import type { RecallRecord } from "../ledger/manifest.js";
@@ -51,51 +49,7 @@ export async function buildCandidate(c: CheckContext): Promise<Candidate> {
     // The entry-time cap has no materialization arm: ADR-0014 (2026-10-23)
     // scrapped it. A `cap` operation falls through to the unsupported-operation
     // refusal below, so no rule can put an in-place rewrite on the path.
-    if (op.kind === "shape") {
-      // A shaped entry, landed-node contract (ISSUE-056 chunk C4, reworked by
-      // ISSUE-058 chunk P3b; ADR-0022 §12–§13). The answer judged a result that
-      // already landed; applying it rewinds past that result's turn and appends
-      // ONE new turn. So this arm carries the new turn's bytes as the
-      // replacement of the landed node and banks the ORIGINAL body the port
-      // holds — never the shaped one — so recall is byte-exact.
-      //
-      // The op states everything: `unitId`, `keptRanges` over `originalBytes`,
-      // and the exact `replacementBytes`. This arm turns those claims into the
-      // candidate and decides nothing: no range, no marker byte, no recall id.
-      const removal = plan.removals.find(r => r.id === op.removalId), source = removal?.sources[0];
-      const node = source === undefined ? undefined : c.nodes.get(source.source.nodeId);
-      if (removal === undefined || source === undefined || node === undefined || node.kind !== "tool-result") {
-        throw new Error("Missing checked shape source");
-      }
-      // The landed result is the entry event's own node. A shape never addresses
-      // another node: the answer was about the result immediately above the ask.
-      if (c.value.input.kind !== "entry" || c.value.input.result.id !== node.id) {
-        throw new Error("A shape operation applies only to the landed entry result");
-      }
-      const original = op.originalBytes;
-      const turn = renderShapeTurn({ source: source.source, original,
-        keptRanges: op.keptRanges, sessionId: c.value.snapshot.sessionId });
-      if (turn === null || !shapeTurnMatches(turn, op.replacementBytes)) {
-        throw new Error("A shape's replacement bytes differ from its plan");
-      }
-      const recall = await makeRecallOver(c, removal, original);
-      // The archive kind vocabulary is the durable schema's (ledger/schema.ts
-      // admits seven kinds and this chunk may not widen it): a shaped entry is
-      // recorded as the agent decision it is, and the row's own `ruleId`
-      // (`entry-shape`) names the lane precisely.
-      archives.push({ ruleId: plan.ruleId, removalId: removal.id, operationKind: "verdict",
-        episodeId: null, title: removal.title, recall });
-      // The guard compares the JOINED generated ranges against this value, so
-      // the expectation is the marker once per dropped gap — one slice of the
-      // turn per gap, which is exactly what the renderer placed.
-      const markerBytes = join(turn.generatedRanges.map(range =>
-        turn.bytes.slice(range.startByte, range.endByteExclusive)));
-      expectedGenerated.set(node.id, markerBytes);
-      replacements.push({ source: { ...source.source }, bytes: turn.bytes.slice(),
-        sha256: turn.sha256, retainedCopies: turn.retainedCopies.map(copy => ({ ...copy })),
-        generatedRanges: turn.generatedRanges.map(range => ({ ...range })),
-        evidenceRecallId: recall.id });
-    } else if (op.kind === "seal" && op.mode === "append") {
+    if (op.kind === "seal" && op.mode === "append") {
       const episode = c.episodes.find(e => e.id === op.episodeId);
       if (episode === undefined) throw new Error("Missing checked episode");
       const data = { target: episode.target.label, entries: episode.paths.filter(p => p.outcome === "miss") };
@@ -113,7 +67,7 @@ export async function buildCandidate(c: CheckContext): Promise<Candidate> {
       const removal = plan.removals.find(r => r.id === op.removalId), source = removal?.sources[0];
       const node = source === undefined ? undefined : c.nodes.get(source.source.nodeId);
       if (removal === undefined || source === undefined || node === undefined || node.kind !== "tool-result") {
-        throw new Error("Missing checked verdict source");
+        throw new Error("Missing checked decision source");
       }
       if (forgotten.has(node.id)) throw new Error("Two reverted removals share one node");
       const recall = await makeRecall(c, removal);
@@ -141,13 +95,13 @@ export async function buildCandidate(c: CheckContext): Promise<Candidate> {
 
 /** The receipt line a forgotten unit leaves: path, ranges, optional label, recall id. */
 function renderVerdictReceipt(note: Note, recall: RecallRecord): { record: RenderedRecord; expected: Uint8Array } {
-  if (note.kind !== "receipt") throw new Error("A verdict operation requires a receipt note");
+  if (note.kind !== "receipt") throw new Error("A decision operation requires a tombstone");
   const receipt: ReceiptAssets = { path: note.path, ranges: note.ranges, label: note.label,
     recallId: recall.id };
   const rendered = renderRecords([note], {
     negative: new Map(), receipt: new Map<string, ReceiptAssets>([[note.id, receipt]]),
   })[0];
-  if (rendered === undefined) throw new Error("Missing verdict receipt");
+  if (rendered === undefined) throw new Error("Missing decision tombstone");
   // Independent re-encoding from the receipt's inputs (ISSUE-314): the output
   // check's expected bytes never come from the rendered buffer itself.
   return { record: rendered, expected: new TextEncoder().encode(receiptLine(receipt)) };
@@ -158,13 +112,13 @@ function renderVerdictReceipt(note: Note, recall: RecallRecord): { record: Rende
  * note has no label slot, so nothing can be described into the line (ADR-0018).
  */
 function renderProofReceipt(note: Note, recall: RecallRecord): { record: RenderedRecord; expected: Uint8Array } {
-  if (note.kind !== "proof-receipt") throw new Error("A proof operation requires a proof receipt note");
+  if (note.kind !== "proof-receipt") throw new Error("A proof operation requires a proof tombstone");
   const receipt: ProofReceiptAssets = { path: note.path, ranges: note.ranges, recallId: recall.id };
   const rendered = renderRecords([note], {
     negative: new Map(), receipt: new Map(),
     proof: new Map<string, ProofReceiptAssets>([[note.id, receipt]]),
   })[0];
-  if (rendered === undefined) throw new Error("Missing proof receipt");
+  if (rendered === undefined) throw new Error("Missing proof tombstone");
   return { record: rendered, expected: new TextEncoder().encode(receiptLine({
     path: receipt.path, ranges: receipt.ranges, label: null, recallId: receipt.recallId })) };
 }

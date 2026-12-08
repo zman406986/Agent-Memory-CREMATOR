@@ -145,7 +145,7 @@ export function partialKeepsFromArchives(archives: readonly ArchiveRecord[]): Ds
     for (const part of archive.recall.parts) {
       const nodeId = part.source.nodeId;
       if (keeps.has(nodeId)) {
-        return { status: 'invalid', detail: `Two verdict archives name ${nodeId}` };
+        return { status: 'invalid', detail: `Two archived decisions name ${nodeId}` };
       }
       if (part.bytes.length !== part.source.byteLength
         || sha256Sync(part.bytes) !== part.source.sha256) {
@@ -275,7 +275,7 @@ export function planRevertAppend(
   ]);
   if (unbalanced !== null) return refused('tool-pair-imbalance', unbalanced);
   const data = replacementData(start, rebuilt.blocks);
-  if (data === null) return refused('plan-shape', `A ${start.type} node carries no message payload`);
+  if (data === null) return refused('plan-shape', `A ${start.type} node holds no message payload`);
 
   return { status: 'planned', append: { type: start.type, data,
     surfaceOp: { op: 'replace', startSeq, endSeq },
@@ -307,11 +307,11 @@ function resolveSpan(
   }
   const keptByNode = partialKeeps.keeps;
   const first = revert.appends[0];
-  if (first === undefined) return refused('plan-shape', 'A revert carries at least one receipt append');
+  if (first === undefined) return refused('plan-shape', 'A revert holds at least one tombstone');
   const records = new Map(receipts.map(record => [record.recordId, record]));
   for (const entry of revert.appends) {
     if (!records.has(entry.noteId)) {
-      return refused('plan-shape', `Receipt ${entry.noteId} is not part of the application`);
+      return refused('plan-shape', `Tombstone ${entry.noteId} is not part of the application`);
     }
   }
 
@@ -325,7 +325,7 @@ function resolveSpan(
   if (start === undefined) return refused('span-out-of-range', 'The cut names no surface node');
   const tail = first.afterNodeId;
   if (tail !== null && indexById.get(tail) !== startIdx - 1) {
-    return refused('plan-shape', `Receipt ${first.noteId} does not anchor on the prefix tail`);
+    return refused('plan-shape', `Tombstone ${first.noteId} does not anchor on the prefix tail`);
   }
 
   const survivors = new Set(revert.survivors);
@@ -343,7 +343,7 @@ function resolveSpan(
   const shadowed = surface.slice(startIdx, endIdx + 1);
   const forgotten = shadowed.filter(node => !survivors.has(node.id));
   if (revert.appends.length !== forgotten.length) {
-    return refused('plan-shape', 'A revert carries exactly one receipt per forgotten surface node');
+    return refused('plan-shape', 'A revert holds exactly one tombstone per forgotten surface node');
   }
   // A partial keep names a forgotten node inside the span. A keep for a
   // survivor would re-emit bytes the plan says stay in place, and a keep for a
@@ -390,7 +390,7 @@ export function planRevertPerNode(
   if ('code' in resolved) return resolved;
   const { shadowed, forgotten, records, keptByNode } = resolved;
   if (!Array.isArray(revert.perNode) || revert.perNode.length !== forgotten.length) {
-    return refused('plan-shape', 'A per-node fallback carries one replacement per forgotten node');
+    return refused('plan-shape', 'A per-node fallback holds one replacement per forgotten node');
   }
   const start = shadowed[0];
   if (start === undefined) return refused('plan-shape', 'The span is empty');
@@ -414,7 +414,7 @@ export function planRevertPerNode(
     }
     if (entry.noteId !== revert.appends[forgottenIndex]?.noteId) {
       return refused('plan-shape',
-        `The per-node replacement for ${node.id} does not carry its own receipt`);
+        `The per-node replacement for ${node.id} does not hold its own tombstone`);
     }
     if (node.type === 'assistant/message') {
       return refused('assistant-replacement', 'dsh never accepts an assistant/message replacement');
@@ -426,7 +426,7 @@ export function planRevertPerNode(
     const content = perNodeBlocks(node, entry.noteId, records, keptByNode);
     if ('code' in content) return content;
     const data = replacementData(node, content.blocks);
-    if (data === null) return refused('plan-shape', `A ${node.type} node carries no message payload`);
+    if (data === null) return refused('plan-shape', `A ${node.type} node holds no message payload`);
     appends.push({ type: node.type, data,
       surfaceOp: { op: 'replace', startSeq: node.seq, endSeq: node.seq },
       sourceEventSeqs: [node.seq] });
@@ -452,7 +452,7 @@ function perNodeBlocks(
   keptByNode: ReadonlyMap<NodeId, DshPartialKeep>,
 ): { readonly blocks: readonly DshContentBlock[] } | DshAppendRefusal {
   const record = records.get(noteId);
-  if (record === undefined) return refused('plan-shape', `Receipt ${noteId} is missing`);
+  if (record === undefined) return refused('plan-shape', `Tombstone ${noteId} is missing`);
   const blocks: DshContentBlock[] = [];
   const keptDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const keep = keptByNode.get(node.id);
@@ -506,10 +506,10 @@ function placeReceipts(
     const node = forgotten[index];
     const record = records.get(entry.noteId);
     if (node === undefined) {
-      return refused('plan-shape', 'A revert carries a receipt for no forgotten node');
+      return refused('plan-shape', 'A revert holds a tombstone for no forgotten node');
     }
-    if (record === undefined) return refused('plan-shape', `Receipt ${entry.noteId} is missing`);
-    if (receiptOf.has(node.id)) return refused('plan-shape', `Two receipts name ${node.id}`);
+    if (record === undefined) return refused('plan-shape', `Tombstone ${entry.noteId} is missing`);
+    if (receiptOf.has(node.id)) return refused('plan-shape', `Two tombstones name ${node.id}`);
     receiptOf.add(node.id);
     const anchor = entry.afterNodeId;
     let group: DshContentBlock[];
@@ -519,7 +519,7 @@ function placeReceipts(
       const anchorIndex = indexById.get(anchor);
       if (anchorIndex === undefined || anchorIndex < startIdx || anchorIndex > endIdx
         || !survivors.has(anchor)) {
-        return refused('plan-shape', `Receipt ${entry.noteId} anchors outside the replaced span`);
+        return refused('plan-shape', `Tombstone ${entry.noteId} anchors outside the replaced span`);
       }
       const existing = anchored.get(anchor);
       if (existing === undefined) {
@@ -552,7 +552,7 @@ function placeReceipts(
     for (const block of node.blocks) {
       if (block.type !== 'text' || typeof block.text !== 'string') {
         return refused('unsupported-content',
-          `Survivor ${node.id} carries a ${block.type} block a rebuilt message cannot hold`);
+          `Survivor ${node.id} has a ${block.type} block a rebuilt message cannot hold`);
       }
       blocks.push({ type: 'text', text: block.text });
     }
@@ -600,7 +600,7 @@ function pairingFailure(nodes: readonly DshPairView[]): string | null {
       const calls = new Set<string>();
       for (const block of node.blocks) {
         if (block.type !== 'tool-call') continue;
-        if (typeof block.id !== 'string' || block.id.length === 0) return 'A tool call carries no id';
+        if (typeof block.id !== 'string' || block.id.length === 0) return 'A tool call has no id';
         if (calls.has(block.id)) return `Tool call ${block.id} is duplicated`;
         calls.add(block.id);
       }
@@ -642,7 +642,7 @@ function textOnly(
   for (const block of node.blocks) {
     if (block.type !== 'text' || typeof block.text !== 'string') {
       return refused('unsupported-content',
-        `Node ${node.id} carries a ${block.type} block a partial keep cannot hold`);
+        `Node ${node.id} has a ${block.type} block a partial keep cannot hold`);
     }
     parts.push(block.text);
   }
@@ -728,6 +728,6 @@ export function applyValidatedRevert(
     issued.push(append);
   }
   const last = issued[issued.length - 1];
-  if (last === undefined) return refused('plan-shape', 'A per-node fallback carries at least one append');
+  if (last === undefined) return refused('plan-shape', 'A per-node fallback holds at least one append');
   return { status: 'applied', seq: lastSeq, appends: issued, append: last, surface: session.surface() };
 }

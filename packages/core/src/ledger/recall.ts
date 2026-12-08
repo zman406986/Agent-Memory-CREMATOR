@@ -13,12 +13,13 @@ import { asRow, asRows, integer, text } from "./rows.js";
 export async function readRecall(
   db: DatabaseSync, store: BlobStore, id: RecallId, options?: RecallOptions,
 ): Promise<RecallRecord> {
-  // The lookup stays strict: an accepted alternate spelling names the same
-  // archive only after the adapter normalizes it, and `readRecall` itself
-  // resolves nothing but the canonical id.
-  if (normalizeRecallId(id) !== id) {
-    throw new LedgerError("not-found", `Invalid recall id ${id}`);
-  }
+  // A stated id may be the canonical `recall:sha256:<hex>`, the receipt form
+  // `sha256:<hex>`, or the bare hex; all three name one archive, so the reader
+  // normalizes before any lookup instead of making the caller do it. Every
+  // other spelling — a wrong length, uppercase hex, stray whitespace, another
+  // prefix — is refused here with the ledger's own `not-found`, so the tool
+  // keeps one error vocabulary.
+  id = normalizeRecallId(id);
   const row = db.prepare("SELECT * FROM recalls WHERE recall_id = ?").get(id);
   // One narrow gate: only an absent row is a miss. A row that exists but whose
   // manifest or body is gone is corruption, and the fallback never touches it.

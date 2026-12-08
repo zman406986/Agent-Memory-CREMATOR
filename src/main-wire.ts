@@ -23,8 +23,33 @@
  * - `tools` is the request's tool schema list, copied whole.
  * - every message whose role is `system`, `user`, `assistant` or `tool` stays a
  *   message, in order: its text blocks joined, a tool-call block rendered as one
- *   bracketed line. Non-text blocks and roles the fork cannot carry (`developer`,
- *   anything unknown) are counted as dropped, never invented.
+ *   bracketed line. A `system` or `assistant` message whose raw `content` is
+ *   empty is the host's own delete idiom and is skipped silently, exactly as the
+ *   host's `deriveEventMessage` projects it to no model message (ISSUE-891);
+ *   `user` and `tool` are kept unconditionally, because the host keeps them too.
+ *   Non-text blocks and roles the fork cannot carry (`developer`, anything
+ *   unknown) are counted as dropped, never invented. The surface projection also
+ *   skips a raw-empty `developer` node before wrapping it, because the host
+ *   projects that node to no message either; here a `developer` role is always
+ *   an uncarried role and is counted.
+ *
+ * A raw-empty check reads the RAW `content` — an empty array, an empty string,
+ * or absent — never the joined text. An assistant turn that produced only
+ * thinking, only an image, only whitespace, or a tool call whose arguments do
+ * not serialize still carries content, and dropping it would delete a turn the
+ * host sends.
+ *
+ * What that projected list is FOR, now that an ask no longer sends it: the
+ * fork's shape and its hashes (core's `WireMessage` is a role and a text turn),
+ * the two drop counters the `prune-seed` line reports, and the page the surface
+ * seed is projected through. The request's own message objects are kept
+ * alongside it (`createMainWireCapture`'s `note` → `rememberForkPrefix`,
+ * `./fork-prefix.ts`), and an ask whose fork was seeded from this capture sends
+ * those objects byte for byte — reasoning and tool-call blocks included — with
+ * its own turn appended (ADR-0010; ISSUE-026). So the projection is the seed's
+ * own record of the request and the fallback an ask sends when it can claim no
+ * raw prefix (a surface seed, a newer capture, a host with no observed
+ * request); it is no longer the shape of a captured seed's ask.
  *
  * A request this package sent itself (an entry or a prune ask) is skipped: it is
  * not main, and seeding from it would replay the wrong conversation.
@@ -40,6 +65,7 @@
  */
 import type { Sha256, WireMessage, WireRequest, WireTool } from '@cremator/core';
 import { wireRequestHash } from '@cremator/core';
+import { forgetForkPrefix, rememberForkPrefix } from './fork-prefix.js';
 import { isRacoonsAskRequest } from './llm-ask.js';
 
 /** One captured request, plus what the capture had to drop to shape it. */
@@ -56,26 +82,62 @@ export interface CapturedMainRequest {
   readonly droppedBlocks: number;
   /**
    * The route this request was dispatched under, when the host names one
-   * (ISSUE-432). The seed is a message list, but a mid-session model switch
-   * makes a captured prefix belong to the old model; both ask lanes compare
-   * these against the live route and refuse a stale seed by name instead of
-   * serving it silently (ISSUE-432, ISSUE-470). `null` means the request stated
-   * no provider/model.
+   * (ISSUE-432). The seed is a message list, so a mid-session model switch
+   * leaves this prefix belonging to the old model; the seed still states the
+   * route it was captured under, and no lane refuses it for that: the request
+   * goes to the live route and the checks at apply time decide (ADR-0128).
+   * `null` means the request stated no provider/model.
    */
   readonly provider: string | null;
   readonly model: string | null;
+  /**
+   * The reasoning level the request was dispatched with, when it stated one
+   * (ISSUE-1281). The loop spreads its resolved call config onto every main
+   * request (`dsh-agent-loop` `agent.ts:709-723`, the run's `request/header`
+   * `config`), so a request that names none is a route whose level is the
+   * adapter's default. It is not a message byte, so it moves no prefix hash; it
+   * IS request state the provider reads, and an ask that leaves it off is not
+   * main's request.
+   */
+  readonly reasoningEffort?: unknown;
+  /**
+   * The request's own message objects, when every one of them is a message this
+   * host would send again (ADR-0010's byte-copied prefix). `null` when the list
+   * is not host-shaped — the surface seed passes rebuilt records with no
+   * `source`, which the host's replay filter refuses — so a fork seeded from
+   * one re-renders instead of sending records it cannot vouch for.
+   */
+  readonly rawMessages: readonly Readonly<Record<string, unknown>>[] | null;
+  /**
+   * The request's `toolHistory`, when it carried one. It is not a message, but
+   * the host folds it into the `developer` turns of the request, so a fork that
+   * sends main's messages must send this with them or those turns vanish.
+   */
+  readonly toolHistory?: unknown;
 }
 
 /**
- * True when a capture names a route the live route contradicts (ISSUE-432,
- * ISSUE-470). One rule for both ask lanes: a capture that states no route (an
- * older host) stays usable, because absence is not evidence.
+ * The request's message objects, or `null` when they are not the host's own.
+ *
+ * A real dispatched request is built from `session.deriveMessages()`, so every
+ * message carries a role, a content array and — for `assistant` turns — the
+ * `source` the host's replay filter reads (`dsh-llm`'s per-adapter filter throws
+ * on an assistant message with no `source`). Anything short of that is a
+ * rebuild, and a rebuild re-rendered by `messageText` must not be sent back as
+ * if it were sent bytes.
  */
-export function seedRouteStale(captured: CapturedMainRequest,
-  route: { readonly provider: string; readonly model: string } | null): boolean {
-  if (route === null) return false;
-  return (captured.provider !== null && captured.provider !== route.provider)
-    || (captured.model !== null && captured.model !== route.model);
+function hostMessages(raw: unknown): readonly Readonly<Record<string, unknown>>[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  for (const message of raw) {
+    if (!isRecord(message)) return null;
+    if (typeof message['role'] !== 'string') return null;
+    if (!Array.isArray(message['content'])) return null;
+    if (message['role'] === 'assistant') {
+      const source = message['source'];
+      if (!isRecord(source) || typeof source['kind'] !== 'string') return null;
+    }
+  }
+  return raw as readonly Readonly<Record<string, unknown>>[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -118,6 +180,20 @@ function messageText(content: unknown): { text: string; dropped: number } {
 const SEED_ROLES: ReadonlySet<string> = new Set(['system', 'user', 'assistant', 'tool']);
 
 /**
+ * True when a message's RAW content is empty, the one shape the host's
+ * `deriveEventMessage` projects to no model message for `system`, `developer`
+ * and `assistant` (ISSUE-891). The check reads the content as the host wrote
+ * it; it never reads the seed's joined text, so thinking-only, image-only,
+ * whitespace-only and unserializable tool-call turns are not mistaken for an
+ * empty one. Exported so the mount's surface projection applies the same rule.
+ */
+export function isRawEmptyContent(content: unknown): boolean {
+  if (Array.isArray(content)) return content.length === 0;
+  if (typeof content === 'string') return content.length === 0;
+  return content === undefined || content === null;
+}
+
+/**
  * Main's role, copied verbatim. The fork's `WireMessage` role is the ask
  * history's vocabulary — `user`, `assistant`, `tool` — and has no `system`,
  * while main's list can carry one. Nothing in the fork reads a role on seed (it
@@ -156,6 +232,16 @@ export function captureMainRequest(options: unknown): CapturedMainRequest | null
   for (const message of messages) {
     if (!isRecord(message)) { droppedMessages += 1; continue; }
     const role = message['role'];
+    // ISSUE-891: a raw-empty `system` or `assistant` message is the host's own
+    // delete idiom, which `deriveEventMessage` projects to no model message. It
+    // is skipped without counting a drop: nothing the host would have sent is
+    // lost. A `developer` role never reaches here as a message (it is not in
+    // `SEED_ROLES`); the surface projection skips an empty one before wrapping
+    // it, mirroring the host. A `user` or `tool` turn is kept unconditionally,
+    // because the host keeps those roles whatever their content.
+    if ((role === 'system' || role === 'assistant') && isRawEmptyContent(message['content'])) {
+      continue;
+    }
     // A `system`-role message is main's prompt or main's state; either way it
     // stays a message in the list. The raw list is preserved: no lift, no drop.
     if (typeof role !== 'string' || !SEED_ROLES.has(role)) {
@@ -170,7 +256,17 @@ export function captureMainRequest(options: unknown): CapturedMainRequest | null
   return { wire, seedHash: wireRequestHash(wire), systemFromMessage: false,
     droppedMessages, droppedBlocks,
     provider: typeof options['provider'] === 'string' ? options['provider'] : null,
-    model: typeof options['model'] === 'string' ? options['model'] : null };
+    model: typeof options['model'] === 'string' ? options['model'] : null,
+    // ISSUE-1281: the level main was dispatched with rides the claimed prefix, so
+    // the ask's request carries the same call parameters main's did. Only a
+    // string is a level; anything else is left to the adapter's default.
+    ...(typeof options['reasoningEffort'] === 'string'
+      ? { reasoningEffort: options['reasoningEffort'] } : {}),
+    // ADR-0010's prefix: the request's own objects, kept only when the host
+    // could send them back (`hostMessages`). The projection above stays the
+    // seed's shape; these are what an ask actually repeats to the provider.
+    rawMessages: hostMessages(options['messages']),
+    ...(options['toolHistory'] === undefined ? {} : { toolHistory: options['toolHistory'] }) };
 }
 
 /** The per-session store of the last request main dispatched. */
@@ -199,6 +295,13 @@ export interface MainWireCapture {
  * loop stamps every main request, so the map holds one entry per conversation.
  * A request with no session id is ignored: without the key, an ask could
  * only guess whose conversation it is holding.
+ *
+ * `note` also hands the request's own message objects to `rememberForkPrefix`
+ * (`./fork-prefix.ts`), so the ask seeded from this capture can send main's
+ * messages as they were dispatched instead of the text projection. Only
+ * host-shaped records are handed over (`hostMessages`): `captureMainRequest` is
+ * also used for the surface seed, whose messages are rebuilt records the host
+ * would refuse, and those must never pass for sent bytes.
  */
 export function createMainWireCapture(): MainWireCapture {
   const bySession = new Map<string, CapturedMainRequest>();
@@ -210,12 +313,18 @@ export function createMainWireCapture(): MainWireCapture {
       const id = options['sessionId'];
       if (typeof id !== 'string' || id === '') return;
       bySession.set(id, captured);
+      rememberForkPrefix(id, { system: captured.wire.system, tools: captured.wire.tools,
+        projected: captured.wire.messages, raw: captured.rawMessages,
+        toolHistory: captured.toolHistory, reasoningEffort: captured.reasoningEffort });
     },
     last(sessionId) {
       return bySession.get(sessionId) ?? null;
     },
     evict(sessionId) {
       bySession.delete(sessionId);
+      // The raw request goes with the capture: a later session reusing the id
+      // must not inherit another conversation's bytes.
+      forgetForkPrefix(sessionId);
     },
     sessionIds() {
       return [...bySession.keys()];

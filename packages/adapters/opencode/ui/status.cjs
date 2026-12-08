@@ -150,6 +150,8 @@ const REFUSAL_TEXT = Object.freeze({
   'request-unreadable': 'The saved request could not be read.',
   'closing': 'Cremation is shutting down.',
   'no-fire': 'Nothing was removed.',
+  'ask-failed': 'The cremation ask failed; nothing was removed.',
+  'busy': 'A cremation is already running.',
 });
 
 function refusalText(reason) {

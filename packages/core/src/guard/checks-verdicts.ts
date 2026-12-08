@@ -7,10 +7,7 @@ import type { TranscriptNode } from "../types/transcript.js";
 import { UnitTracker } from "../units/tracker.js";
 import type { ProcessingUnit } from "../units/types.js";
 import {
-  descriptorIssue, RECEIPT_DESCRIPTOR_WORD_LIMIT,
-} from "../verdicts/labels.js";
-import {
-  complementLineSpans, deriveVerdictRemoval, normalizeKeptSpans, receiptLabelFor, VERDICT_RULE_ID,
+  deriveVerdictRemoval, keepsEveryLine, normalizeKeptSpans, receiptLabelFor, VERDICT_RULE_ID,
 } from "../verdicts/plan.js";
 import type { KeptLineSpan, Verdict, VerdictBatch } from "../verdicts/types.js";
 import type { CheckContext } from "./context.js";
@@ -26,9 +23,9 @@ import { reporter } from "./context.js";
  * here from the node's own line offsets. Perturbing one span therefore breaks
  * the plan.
  *
- * One validation exists only here. A descriptor past the 25-word cap would put
- * a paragraph into a receipt, so it is `descriptor-too-long`. It is never
- * silently trimmed or rewritten; all-or-nothing rejects the pass.
+ * This check never looks at a descriptor's length: the owner ruled on
+ * 2026-12-08 that the product accepts any length (ADR-0124). What it does check
+ * is the answer's shape, and a shape it cannot read rejects the whole pass.
  *
  * A verdict plan applies on a prune pass and only there; it is the application
  * of one merged pass document, not a rule pass. The document is read as one
@@ -43,21 +40,22 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
     // A verdict plan outside a prune event is a rule trying to cast a vote.
     for (const plan of verdictPlans) {
       reporter(c, plan.ruleId, null)("invalid-plan",
-        "A verdict plan applies only on a prune pass");
+        "A decision plan applies only on a cremation pass");
     }
     return;
   }
   const batch: unknown = pruneVerdicts(input);
   if (!isBatch(batch)) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-plan",
-      "A prune event must carry a round and a list of verdicts");
+      "A cremation event must have a round and a list of decisions");
     return;
   }
-  if (!Number.isSafeInteger(input.window) || input.window <= 0) {
-    // The bound is what the pass was planned against; without it the event
-    // cannot say whether its removals were inside any window at all.
+  if (input.window !== null && (!Number.isSafeInteger(input.window) || input.window <= 0)) {
+    // A named window must be a real bound. `null` is the unknown-window pass and
+    // is accepted (ADR-0130): the removals are already decided, and the guard
+    // re-derives them from the snapshot's bytes, not from the window.
     reporter(c, VERDICT_RULE_ID, null)("invalid-plan",
-      "A prune event must name the positive context window its pass was planned against");
+      "A cremation event names a positive context window or none at all");
   }
   for (const plan of plans) {
     // A proof plan on a prune pass is the superseded-read dedupe's (ADR-0037): its
@@ -65,7 +63,7 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
     // foreign rule id is still a rule trying to cast one.
     if (plan.ruleId !== VERDICT_RULE_ID && !isProofRuleId(plan.ruleId)) {
       reporter(c, plan.ruleId, null)("wrong-rule",
-        "A prune event carries verdict plans and the proofs it re-derives only");
+        "A cremation event holds decision plans and the proofs it re-derives only");
     }
   }
   const units = windowUnits(c, pruneWindow(input));
@@ -73,7 +71,7 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
   const pointed = batch.round >= 1;
   if (!pointed) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-plan",
-      "A verdict batch must name the pass round it settles");
+      "A decision batch must name the pass round it settles");
   }
 
   const answered = new Map<UnitId, Verdict>();
@@ -81,22 +79,22 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
     const verdict = readVerdict(raw);
     if (verdict === null) {
       reporter(c, VERDICT_RULE_ID, null)("invalid-plan",
-        "A verdict needs a unit id, one of keepall/keeplines/forgetall, its payload and an integral round");
+        "A decision needs a unit id, one of keepall/keeplines/forgetall, its payload and an integral round");
       continue;
     }
     const unit = units.get(verdict.unitId);
     if (answered.has(verdict.unitId)) {
       reporter(c, VERDICT_RULE_ID, null)("conflicting-operations",
-        "One unit carries more than one verdict", unit?.nodeId ?? null);
+        "One unit has more than one decision", unit?.nodeId ?? null);
       continue;
     }
     answered.set(verdict.unitId, verdict);
     if (unit === undefined) {
-      reporter(c, VERDICT_RULE_ID, null)("unknown-unit", "Verdict names a unit outside the window");
+      reporter(c, VERDICT_RULE_ID, null)("unknown-unit", "A decision names a unit outside the window");
     }
     if (pointed && (verdict.answeredInRound < 1 || verdict.answeredInRound > batch.round)) {
       reporter(c, VERDICT_RULE_ID, null)("unknown-unit",
-        `Verdict answers round ${String(verdict.answeredInRound)}, which this pass never assigned`,
+        `The decision answers round ${String(verdict.answeredInRound)}, which this pass never assigned`,
         unit?.nodeId ?? null);
     }
     checkAnswerShape(c, verdict, unit);
@@ -111,7 +109,7 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
       const report = reporter(c, plan.ruleId, index);
       const unit = units.get(op.unitId);
       if (unit === undefined) {
-        report("unknown-unit", "A verdict removal names a unit outside the window");
+        report("unknown-unit", "A decision removal names a unit outside the window");
         return;
       }
       if (forgotten.has(op.unitId)) {
@@ -121,17 +119,17 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
       forgotten.add(op.unitId);
       const verdict = answered.get(op.unitId);
       if (verdict === undefined) {
-        report("incomplete-verdicts", "A forgotten unit has no verdict in this batch", unit.nodeId);
+        report("incomplete-verdicts", "A forgotten unit has no decision in this batch", unit.nodeId);
         return;
       }
       if (verdict.action === "keepall") {
-        report("invalid-plan", "A keepall verdict cannot produce a removal", unit.nodeId);
+        report("invalid-plan", "A keepall decision cannot produce a removal", unit.nodeId);
         return;
       }
       const expected = deriveVerdictRemoval(unit, verdict, nodeBytesOf(c, unit));
       if (expected === null || !declaresExactly(plan, op.removalId, unit, expected.byteRanges)) {
         report("invalid-plan",
-          "A verdict removal must archive exactly the ranges its answer gives up", unit.nodeId);
+          "A decision removal must archive exactly the ranges its answer gives up", unit.nodeId);
         return;
       }
       // The receipt is the only model-facing artifact a verdict produces. Its
@@ -140,13 +138,13 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
       const receipt = plan.notes.find(note => note.id === op.noteId);
       if (receipt === undefined || receipt.kind !== "receipt") return; // `checkOperations` speaks.
       if (receipt.path !== (unit.path ?? unit.nodeId)) {
-        report("invalid-note", "A receipt names a path other than its unit's", unit.nodeId);
+        report("invalid-note", "A tombstone names a path other than its unit's", unit.nodeId);
       }
       if (receipt.label !== receiptLabelFor(verdict)) {
-        report("invalid-note", "A receipt label differs from its verdict's descriptor", unit.nodeId);
+        report("invalid-note", "The tombstone differs from the one the decision gave", unit.nodeId);
       }
       if (!sameLines(receipt.ranges, expected.receiptRanges)) {
-        report("invalid-note", "A receipt names ranges other than the ones the answer gives up", unit.nodeId);
+        report("invalid-note", "A tombstone names ranges other than the ones the answer gives up", unit.nodeId);
       }
     });
   }
@@ -154,34 +152,43 @@ export function checkVerdicts(c: CheckContext, plans: readonly RulePlan[]): void
     if (verdict.action === "keepall" || forgotten.has(unitId)) continue;
     const unit = units.get(unitId);
     if (unit === undefined) continue; // Already reported as `unknown-unit`.
-    reporter(c, VERDICT_RULE_ID, null)("incomplete-verdicts",
-      "A forgetting verdict reached no verdict plan", unit.nodeId);
+    // ADR-0131: a decision this pass turned into no removal is ignored, never a
+    // refused pass. Nothing is removed for the row, the rest of the answer
+    // applies as it stands, and the mount writes one journal row naming it. A
+    // `keeplines` that keeps every line is the answer's own keep and is named
+    // as a keep, not as an ignored row.
+    c.unapplied.push({ unitId, action: verdict.action,
+      keepsWhole: keepsEveryLine(verdict, unit) });
   }
 }
 
 /**
  * The answer's own shape, independent of any plan. A `keeplines` or
- * `forgetlines` answer must name legal spans that leave something on both sides
- * (ISSUE-017 §3; ADR-0026 §5): naming every line is a `keepall` and naming none
- * is a `forgetall` without a descriptor, and both are refused rather than
- * reinterpreted. An out-of-bounds span is refused, never clamped. Which side a
- * named span falls on depends on the action; the validation of the NAMED spans
- * is the same arithmetic either way. A `forgetall` descriptor must fit the
- * 25-word cap.
+ * `forgetlines` answer must name legal spans: naming none is a `forgetall`
+ * without a descriptor, and a `forgetlines` naming every line is one too, and
+ * both are refused rather than reinterpreted (ISSUE-017 §3; ADR-0026 §5). A
+ * `keeplines` naming every line is the third side of that rule and is NOT a
+ * refusal: it is a keep, and ADR-0131 reads it as one, so the row is listed in
+ * the context's `unapplied` and nothing is removed for it. An out-of-bounds
+ * span is refused, never clamped. Which side a named span falls on depends on
+ * the action; the validation of the NAMED spans is the same arithmetic either
+ * way. A `forgetall` descriptor has no length rule: any length is accepted
+ * (ADR-0124).
+ *
+ * ADR-0127: a `keeplines` whose span ends past the unit's last line is the
+ * answer gate's whole-row case and is answered before a plan exists; a plan that
+ * still carries one is a plan defect, and refusing it leaves the row whole,
+ * which is the outcome that record names. Its sentence says so instead of
+ * claiming a clamp that never happens. `forgetlines` is a removal and keeps the
+ * arithmetic refusal by its own wording.
  */
 function checkAnswerShape(c: CheckContext, verdict: Verdict, unit: ProcessingUnit | undefined): void {
-  if (verdict.action === "forgetall" && verdict.summary !== null
-    && descriptorIssue(verdict.summary) === "descriptor-too-long") {
-    reporter(c, VERDICT_RULE_ID, null)("descriptor-too-long",
-      `A receipt descriptor must stay within ${String(RECEIPT_DESCRIPTOR_WORD_LIMIT)} words`,
-      unit?.nodeId ?? null);
-  }
   if (verdict.action !== "keeplines" && verdict.action !== "forgetlines") return;
   const named = normalizeKeptSpans(verdict.ranges);
   const name = verdict.action;
   if (named === null) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-line-span",
-      `A ${name} verdict needs spans of at least one line, each within its own bounds`,
+      `A ${name} decision needs spans of at least one line, each within its own bounds`,
       unit?.nodeId ?? null);
     return;
   }
@@ -190,8 +197,8 @@ function checkAnswerShape(c: CheckContext, verdict: Verdict, unit: ProcessingUni
     // degenerate case in its own words.
     reporter(c, VERDICT_RULE_ID, null)("invalid-line-span",
       name === "keeplines"
-        ? "A keeplines verdict that keeps no line is a forgetall without a descriptor; it must name spans"
-        : "A forgetlines verdict that names no line gives up nothing; it must name spans",
+        ? "A keeplines decision that keeps no line is a forgetall without a descriptor; it must name spans"
+        : "A forgetlines decision that names no line gives up nothing; it must name spans",
       unit?.nodeId ?? null);
     return;
   }
@@ -199,30 +206,32 @@ function checkAnswerShape(c: CheckContext, verdict: Verdict, unit: ProcessingUni
   const lines = unit.span.lineRange;
   if (lines === null) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-line-span",
-      `A ${name} verdict needs a line-addressable unit`, unit.nodeId);
+      `A ${name} decision needs a line-addressable unit`, unit.nodeId);
     return;
   }
   const count = lines.endLineInclusive - lines.startLine + 1;
   const last = named[named.length - 1];
   if (last !== undefined && last.to > count) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-line-span",
-      `A ${name} span runs past the unit's ${String(count)} lines; spans are never clamped`,
+      name === "keeplines"
+        ? `A keeplines span ends past the unit's ${String(count)} lines, so the row is kept whole`
+        : `A forgetlines span runs past the unit's ${String(count)} lines; spans are never clamped`,
       unit.nodeId);
     return;
   }
-  // Both-ends rule. `keeplines` names what stays, so naming every line gives up
-  // nothing (`keepall`); `forgetlines` names what leaves, so naming every line
-  // gives up the whole unit (`forgetall`). Same refusal, opposite side.
+  // Both-ends rule, one side each (ISSUE-017 §3; ADR-0026 §5; ADR-0131).
+  // `keeplines` names what stays, so naming every line gives up nothing: that
+  // row is a keep, it is no refusal, and the caller names it once instead.
+  // `forgetlines` names what leaves, so naming every line gives up the whole
+  // unit — a `forgetall` without a descriptor — and that is still refused.
   const namesEverything = named.length === 1 && named[0]?.from === 1 && named[0]?.to === count;
-  const complement = complementLineSpans(named, count);
-  if (namesEverything || (verdict.action === "keeplines" && complement.length === 0)) {
+  if (verdict.action === "forgetlines" && namesEverything) {
     reporter(c, VERDICT_RULE_ID, null)("invalid-line-span",
-      verdict.action === "keeplines"
-        ? "A keeplines verdict that keeps every line gives up nothing; it is a keepall"
-        : "A forgetlines verdict that names every line is a forgetall without a descriptor",
+      "A forgetlines decision that names every line is a forgetall without a descriptor",
       unit.nodeId);
   }
 }
+
 
 /**
  * The removal a verdict must declare. The declared ranges must be exactly the

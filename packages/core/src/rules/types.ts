@@ -4,7 +4,6 @@ import type { Episode } from "../episodes/types.js";
 import type { MeterReading } from "../meter/token-meter.js";
 import type {
   ByteRange,
-  Bytes,
   EpisodeId,
   LineRange,
   NodeId,
@@ -64,36 +63,10 @@ export function isProofRuleId(ruleId: string): ruleId is ProofRuleId {
   return (PROOF_RULE_IDS as readonly string[]).includes(ruleId);
 }
 
-/**
- * The rule id the entry checkpoint's shape plans carry (ISSUE-056 chunk C4;
- * ADR-0022 §Consequences). It is not `cap`: a `cap` operation said "a size rule
- * decided", and this one says "an answer did". The registry entry exists so the
- * guard's rule vocabulary is complete; the plan itself comes from
- * `engine/planning.ts` on an answered entry event, never from the rule pass,
- * because core holds no protocol state.
- */
-export const ENTRY_SHAPE_RULE_ID = "entry-shape";
-
 export type Note =
   | {
       readonly id: NoteId;
       readonly kind: "cap-marker";
-      readonly removalId: RemovalId;
-    }
-  /**
-   * The one line a shaped entry splices in where the dropped bytes were
-   * (ISSUE-056 chunk C4; design §1 "Marker text"). The note declares the marker
-   * the plan accounts for; the rendered bytes come from `shapeMarker`, so the
-   * receipt a shaped result lands with is the marker itself and no appended
-   * record is owed.
-   *
-   * The answer's own summary is not on this note: it is the appended turn's
-   * other part (ADR-0022 §12) and `EntryShapePlan` carries it for the mount,
-   * which composes the turn. The plan schema here stays the marker's own claim.
-   */
-  | {
-      readonly id: NoteId;
-      readonly kind: "shape-marker";
       readonly removalId: RemovalId;
     }
   | {
@@ -110,7 +83,7 @@ export type Note =
       readonly path: string;
       /** Line ranges of the forgotten span; empty when the whole node went. */
       readonly ranges: readonly LineRange[];
-      /** Null ships the floor line without a topic label. */
+      /** Null ships the floor line without the model's description. */
       readonly label: string | null;
     }
   /**
@@ -135,40 +108,6 @@ export interface CapOp {
   readonly kind: "cap";
   readonly removalId: RemovalId;
   readonly keepHeadEndByte: number;
-  readonly noteId: NoteId;
-}
-
-/**
- * One shaped entry (ISSUE-056 chunk C4, reworked to the landed-node contract by
- * ISSUE-058 chunk P3b; ADR-0022 §12–§13).
- *
- * Under the corrected protocol the tool result LANDED first, in its own turn,
- * and the answer applied afterwards by rewinding past that turn and appending
- * ONE new turn. So this op is not an in-place rewrite of a node on its way in:
- * it names the LANDED unit the answer judged, and it carries the two byte
- * facts the append needs — the kept byte ranges of the unit's ORIGINAL body and
- * the bytes of the one turn that replaces the result turn (the kept partials
- * with one marker in each dropped gap).
- *
- * - `unitId` comes IN from the caller (the mount's own stamp over the landed
- *   node); it is never re-derived from an un-landed result.
- * - `keptRanges` are whole-line byte ranges of `originalBytes`; the removal it
- *   names is exactly their complement, so the bank holds precisely the bytes
- *   the marker says left.
- * - `replacementBytes` is the shaped turn's whole body. The guard re-derives it
- *   byte for byte from `originalBytes` + `keptRanges` + the archive's recall id
- *   (`renderShaped`), so a builder that miscounts is caught.
- * - `originalBytes` is the port/ledger-held original the archive is banked over
- *   and the render is proved against. It is the only copy the guard trusts:
- *   the landed node in the snapshot already holds the SHAPED bytes.
- */
-export interface ShapeOp {
-  readonly kind: "shape";
-  readonly removalId: RemovalId;
-  readonly unitId: UnitId;
-  readonly keptRanges: readonly ByteRange[];
-  readonly replacementBytes: Bytes;
-  readonly originalBytes: Bytes;
   readonly noteId: NoteId;
 }
 
@@ -207,7 +146,7 @@ export interface ProofOp {
   readonly noteId: NoteId;
 }
 
-export type Operation = CapOp | SealOp | VerdictOp | ProofOp | ShapeOp;
+export type Operation = CapOp | SealOp | VerdictOp | ProofOp;
 
 export interface RulePlan {
   readonly ruleId: RuleId;

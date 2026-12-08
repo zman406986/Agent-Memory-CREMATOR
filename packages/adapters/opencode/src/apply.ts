@@ -87,12 +87,18 @@
  * **Refusals, every one decided before any write.** `plan-sha-mismatch`,
  * `intent-conflict`, `stale-revision`, `node-missing`, `tool-pair-split`,
  * `unknown-part-shape`, `system-head`, `reasoning-loss`,
- * `recall-answer-retained`, `contained-in-live-result`, `error-result-retained`,
+ * `contained-in-live-result`, `error-result-retained`,
  * `partial-keep-non-text`, `partial-keep-unrepresentable`,
  * `partial-keep-unusable`.
  *
- * The three retention rules — `recall-answer-retained`,
- * `contained-in-live-result` and `error-result-retained` — gate a **first-time
+ * **A recall answer is a normal tool result (ADR-0118).** Which tool produced a
+ * result is not a rule: the `necromancy` tool's own answer clears the retention
+ * rules like any other result and may be planned, removed and banked. The
+ * retired `recall-answer-retained` code is named only so a reader who finds an
+ * old journal row knows what it meant.
+ *
+ * The two retention rules — `contained-in-live-result` and
+ * `error-result-retained` — gate a **first-time
  * offer** only. The host rebuilds every request from its own store, so a unit a
  * prior pass removed is present again in the next array and the mount re-derives
  * its removal. That derivation is a re-application of a banked removal, not a
@@ -341,7 +347,7 @@ function restoreEpochOf(
  * so the record id (`receipts[i]`) changes on every pass while the recall id
  * does not. Keying on the record id made the lookup miss on every
  * re-application and fall back to the current intent id, which is the churn the
- * pre-1e gate measured (`scratchpad/launch/2026-11-11-pre-1e-gate`). The index
+ * pre-1e gate measured. The index
  * is this process's read cache of the ledger's applied rows, in the order those
  * passes landed (`port.ts` `appliedPlanOf`), and `recalls` names the recall ids
  * each pass applied. The earliest match is the pass that first inserted the
@@ -405,11 +411,10 @@ interface ExistingReceipt {
  * each one names. **The line's own shape is the identity**, not the marker
  * field: the host keeps a receipt message's bytes when it rebuilds the request
  * but drops `racoonsRecordId` and the `racoons-record:` id, and a lookup that
- * required either one missed every earlier line (`scratchpad/launch/
- * 2026-11-11-diagnose-1e`). A line qualifies only when the whole message is the
- * product's receipt line, so a prompt or a tool result that quotes one is not
- * copied. The first line for a recall id in array order wins: it is the line
- * the first pass wrote.
+ * required either one missed every earlier line. A line qualifies only when
+ * the whole message is the product's receipt line, so a prompt or a tool
+ * result that quotes one is not copied. The first line for a recall id in
+ * array order wins: it is the line the first pass wrote.
  *
  * A line this intent wrote (recognisable while its record id survives) is
  * skipped: the idempotency check owns that case and must still refuse an entry
@@ -550,13 +555,6 @@ export type OpencodeDerivationCode =
    */
   | 'error-result-retained'
   /**
-   * The plan names the `necromancy` tool's own answer (ISSUE-259). That result is
-   * the product's restore payload; removing it makes the unit it restored look
-   * never-sent and makes a later restore proof demand a restore for the result
-   * that was itself the restore.
-   */
-  | 'recall-answer-retained'
-  /**
    * The plan names a unit whose exact result text is a proper substring of
    * another live result's exact text (ISSUE-259). Every byte the removal takes
    * is still in the request, so the removal buys no context and makes the unit
@@ -627,7 +625,7 @@ export interface OpencodeDerivationRefusal {
 export type OpencodeDerivation = OpencodeDerivedArray | OpencodeDerivationRefusal;
 
 /** Where one snapshot node came from in the host messages. */
-interface NodeLocation {
+export interface NodeLocation {
   readonly nodeId: string;
   readonly entryIndex: number;
   readonly kind: 'entry' | 'declaration' | 'part' | 'unit';
@@ -783,17 +781,20 @@ function buildSites(messages: readonly OpencodeMessage[]): {
 /**
  * The text the host's normalizer substitutes for an empty tool result: its
  * `EMPTY_TOOL_OUTPUT` constant in `@opencode/ai`'s `dist/tool-history.js`
- * (line 2, applied at lines 86-94). An empty `text` value, an empty `error`
+ * (line 2, applied at lines 75-88). An empty `text` value, an empty `error`
  * value, and a `content` array with no surviving entry all become this literal
- * before the request reaches the wire.
+ * before the request reaches the wire — unless the part is provider-executed,
+ * which the normalizer skips (`tool-history.js:62`; ISSUE-1088).
  */
 const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
 
 /**
  * The exact text one tool result carries (ISSUE-259). It is the host's own wire
- * lowering, byte for byte (the bench's `archivedResultWireText`):
+ * lowering (the bench's `archivedResultWireText` mirrors the same rule on the
+ * shapes its archive pins):
  *
- *   - a `text` value is the string verbatim;
+ *   - a `text` value is the string verbatim; a non-string is `String(value)`,
+ *     the host's own `text` lowering (`protocols/shared.js:225-233`), never JSON;
  *   - a `json` value is its JSON text, so the string `'abc'` lowers to `"abc"`,
  *     never to the bare bytes `abc`;
  *   - an `error` value is the string verbatim when it is a bare value, and its
@@ -805,18 +806,25 @@ const HOST_EMPTY_TOOL_OUTPUT = '(no tool output)';
  * The host's normalizer also rewrites an empty `text` or `error` value and a
  * `content` array with no surviving entry to `(no tool output)`, so this
  * lowering returns that same literal: the live request carries it, and a `''`
- * candidate could never be found inside it. The canonical
+ * candidate could never be found inside it. The normalizer skips a part whose
+ * `providerExecuted` is true (`tool-history.js:62`), so such a part keeps the
+ * empty form (ISSUE-1088). The canonical
  * `{name,input,result}` envelope is deliberately not used for the containment
  * comparison: its JSON escaping would hide a verbatim occurrence of one result
  * text inside another.
  */
 export function opencodeResultText(part: OpencodeToolResultPart): string {
   const value = part.result.value;
+  // The rewrite is the host normalizer's, and it skips a provider-executed part
+  // (`tool-history.js:62`), so those keep the empty form on the wire (ISSUE-1088).
+  const normalized = part.providerExecuted !== true;
   if (part.result.type === 'text') {
     if (typeof value === 'string') {
-      return value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
     }
-    return JSON.stringify(value) ?? '';
+    // The host's `text` lowering is `String(value)`, never JSON
+    // (`protocols/shared.js:225-233`; ISSUE-1088).
+    return String(value);
   }
   if (part.result.type === 'json') {
     // A JSON value is always its JSON text: `'abc'` is `"abc"` on the wire.
@@ -824,20 +832,21 @@ export function opencodeResultText(part: OpencodeToolResultPart): string {
   }
   if (part.result.type === 'error') {
     if (typeof value === 'string') {
-      return value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
+      return normalized && value === '' ? HOST_EMPTY_TOOL_OUTPUT : value;
     }
     // The host's own split (`archivedResultWireText`): a bare error value is its
     // string form; an object or array is its JSON text.
     return isStructuredValue(value) ? JSON.stringify(value) ?? '' : String(value);
   }
   if (part.result.type === 'content' && Array.isArray(value)) {
-    // The host's own emptiness test (tool-history.js:92): every entry that is
+    // The host's own emptiness test (tool-history.js:85-87): every entry that is
     // not a text entry with empty text survives, and no survivor means the
     // result is rewritten. A file entry survives, so a file-only array is not
-    // this case and keeps the join's empty text.
+    // this case and keeps the join's empty text. A provider-executed part skips
+    // the rewrite, so its no-survivor result keeps the join's empty text.
     const survives = value.some(entry =>
       !(isRecord(entry) && entry['type'] === 'text' && entry['text'] === ''));
-    if (!survives) return HOST_EMPTY_TOOL_OUTPUT;
+    if (!survives) return normalized ? HOST_EMPTY_TOOL_OUTPUT : '';
     const texts: string[] = [];
     for (const entry of value) {
       if (isRecord(entry) && entry['type'] === 'text'
@@ -1357,12 +1366,12 @@ export function opencodeLiveResults(
 
 /** The three retention rules a removal candidate must clear (ISSUE-259; 1f FIX 2). */
 export type OpencodeRetentionCode =
-  | 'recall-answer-retained' | 'contained-in-live-result' | 'error-result-retained';
+  | 'contained-in-live-result' | 'error-result-retained';
 
 /** One candidate the retention rules keep, with the fact that kept it. */
 export interface OpencodeRetentionVerdict {
   readonly code: OpencodeRetentionCode;
-  /** The live result whose exact text contains the candidate; null for a recall answer. */
+  /** The live result whose exact text contains the candidate; null otherwise. */
   readonly containedInNodeId: NodeId | null;
 }
 
@@ -1373,8 +1382,6 @@ export interface OpencodeRetentionVerdict {
  *     envelope (`opencodeIsErrorResult`): a failure statement the model may need,
  *     with no second result of its tool to control the removal. Never eligible
  *     (1f diagnosis FIX 2);
- *   - `recall-answer-retained` — a result the `necromancy` tool produced is the
- *     product's own restore payload, so it is never eligible;
  *   - `contained-in-live-result` — the candidate's exact result text is a
  *     proper substring of another live result's exact text. Equality is not
  *     containment: a byte-identical duplicate is removable, and one plan may
@@ -1383,6 +1390,11 @@ export interface OpencodeRetentionVerdict {
  *     every removed copy stays restorable byte-exact whether or not a duplicate
  *     survives (ADR-0037 decision 4). Identical bytes never share an id: the
  *     recall manifest names its source node, which differs per copy.
+ *
+ * **A recall answer is not a case here (ADR-0118).** A result the `necromancy`
+ * tool produced is an ordinary tool result: it clears these rules like any
+ * other result and may be tabled, planned and removed. Which tool produced a
+ * result is not a rule.
  *
  * A node that is not a live tool result is not this rule's subject and clears.
  *
@@ -1400,9 +1412,6 @@ export function opencodeRetentionOf(
   if (self === undefined) return null;
   if (self.errorEnvelope) {
     return { code: 'error-result-retained', containedInNodeId: null };
-  }
-  if (self.toolName === OPENCODE_RECALL_TOOL_NAME) {
-    return { code: 'recall-answer-retained', containedInNodeId: null };
   }
   if (self.text.length === 0) return null;
   const container = live.find(result => result.callId !== self.callId
@@ -1713,7 +1722,7 @@ const WRITE_TARGET_INPUT_KEYS: readonly string[] = ['path', 'filePath', 'file_pa
 
 /** What a write-side unit's call named. */
 interface WriteTarget {
-  /** The path exactly as the call argument carried it, collapsed to one line. */
+  /** The path the call argument carried, one line, its receipt separator neutralized. */
   readonly path: string;
 }
 
@@ -1724,7 +1733,10 @@ interface WriteTarget {
  * The call part is read from the array this derivation is about to remove, so
  * the path is taken from the call's own arguments while they are still there.
  * A path argument is the fact; the result text is the host's phrasing and is
- * deliberately not parsed.
+ * deliberately not parsed. The path is neutralized the way core neutralizes a
+ * receipt part (ISSUE-911): this adapter inserts it into a rendered receipt
+ * line, after the ledger's own path was neutralized, so a raw ` · ` here would
+ * make the line carry a second marker (ISSUE-1094).
  */
 function writeTargetOf(
   messages: readonly OpencodeMessage[], location: NodeLocation | undefined,
@@ -1742,7 +1754,7 @@ function writeTargetOf(
   for (const key of WRITE_TARGET_INPUT_KEYS) {
     const value = part.input[key];
     if (typeof value === 'string' && value.trim().length > 0) {
-      return { path: value.replace(/[\r\n\u2028\u2029]+/gu, ' ') };
+      return { path: value.replace(/[\r\n\u2028\u2029]+/gu, ' ').split(' · ').join(' - ') };
     }
   }
   return null;
@@ -1837,6 +1849,98 @@ function receiptEntry(
 /** True when this message is a prompt: a user message that renders no ledger record. */
 function isPromptEntry(message: OpencodeMessage): boolean {
   return message.role === 'user' && recordIdOf(message) === null;
+}
+
+/**
+ * True when a surviving part node is still the input's own part.
+ *
+ * A part node id is positional (`…:part:<message key>:<index>`), so removing
+ * an earlier part of the same message renumbers every part after it. The part
+ * object is the identity the rebuild preserves (it filters the host's own
+ * content), so a survivor whose index moved is accepted by that object:
+ * exactly one occurrence, in the same message when the host gave it an id.
+ */
+function partSurvived(
+  location: NodeLocation, derived: readonly OpencodeMessage[], messages: readonly OpencodeMessage[],
+): boolean {
+  const site = location.parts[0];
+  if (location.kind !== 'part' || location.parts.length !== 1 || site === undefined) return false;
+  const source = messages[site.entryIndex]?.content[site.partIndex];
+  if (source === undefined) return false;
+  const sourceId = messages[site.entryIndex]?.id;
+  let found = 0;
+  for (const message of derived) {
+    for (const part of contentOf(message)) {
+      if (part !== source) continue;
+      if (typeof sourceId === 'string' && message.id !== sourceId) return false;
+      found += 1;
+    }
+  }
+  return found === 1;
+}
+
+/**
+ * True when a surviving message node is still the input's own message.
+ *
+ * A message node id is positional when the host gave the message no id
+ * (`opencodeMessageKey`), so dropping an earlier message renumbers every
+ * such message after it: a stored record's receipt message is one. The
+ * message object is the identity the derivation preserves (it pushes the
+ * input's own object), so a survivor whose index moved is accepted by that
+ * object: exactly one occurrence. One that was dropped or doubled fails
+ * here and refuses by name, whether or not another message sits on its old
+ * index (`lostKeptNode` does not read that name).
+ */
+function messageSurvived(
+  location: NodeLocation, derived: readonly OpencodeMessage[], messages: readonly OpencodeMessage[],
+): boolean {
+  const source = messages[location.entryIndex];
+  if (location.kind !== 'entry' || source === undefined
+    || (typeof source.id === 'string' && source.id.length > 0)) return false;
+  return derived.reduce((found, message) => found + (message === source ? 1 : 0), 0) === 1;
+}
+
+/**
+ * The first kept node the derived array lost, else null.
+ *
+ * A node the host gave an id is kept when a derived node carries that name.
+ * A message without one is named by its position, and the derivation drops
+ * whole messages (an assistant message and the result message of a forgotten
+ * unit whose call was its only part), so every such message after a removal
+ * moves to a lower index: there its name says nothing, and another message
+ * without an id may hold its old one. For it the name is not read: the
+ * message object is the identity, as it is for a part (`partSurvived`), and
+ * it is kept when the same object is in the derived array exactly once.
+ *
+ * The derivation pushes every kept message exactly once (one output message
+ * per input message, the input's own object when no part of it changed), so
+ * no plan makes it lose one today. The rule is read with a built array,
+ * because the host hands the array back on the next request.
+ */
+export function lostKeptNode(
+  survivors: readonly string[],
+  view: {
+    readonly messages: readonly OpencodeMessage[];
+    readonly derived: readonly OpencodeMessage[];
+    readonly derivedIds: ReadonlySet<string>;
+    readonly locationByNode: ReadonlyMap<string, NodeLocation>;
+  },
+): string | null {
+  for (const id of survivors) {
+    const location = view.locationByNode.get(id);
+    const source = location?.kind === 'entry' ? view.messages[location.entryIndex] : undefined;
+    // The name is read only for a node whose name is not a position.
+    const namedByPosition = source !== undefined
+      && !(typeof source.id === 'string' && source.id.length > 0);
+    if (!namedByPosition && view.derivedIds.has(id)) continue;
+    // A declaration stand-in may vanish with the last call it declared — it
+    // never owned a host byte — but a host part may not.
+    if (location?.kind === 'declaration') continue;
+    if (location !== undefined && partSurvived(location, view.derived, view.messages)) continue;
+    if (location !== undefined && messageSurvived(location, view.derived, view.messages)) continue;
+    return id;
+  }
+  return null;
 }
 
 /**
@@ -2210,12 +2314,11 @@ export function deriveOpencodeRevert(
        * error result, and it exempts EXACTLY that rule. The miss body IS the
        * closed episode's removable content, and ADR-0049 plans the rule on this
        * host even though the appended negative fact is the part it does not pay
-       * for. The proof says the bytes are absent, not that they are the
-       * necromancy tool's restore payload or that they are contained in a live
-       * result, so `recall-answer-retained` and `contained-in-live-result` still
-       * refuse the removal. The set is supplied only for the in-flight prune
-       * apply; every other lane (`committed` false, no entry here) keeps all
-       * three rules.
+       * for. The proof says the bytes are absent, not that they are contained in
+       * a live result, so `contained-in-live-result` still refuses the removal.
+       * A recall answer is an ordinary result (ADR-0118) and reaches this check
+       * like any other. The set is supplied only for the in-flight prune apply;
+       * every other lane (`committed` false, no entry here) keeps both rules.
        */
       const closedEpisode = closedEpisodeNodes?.has(id) === true;
       const retention = committed ? null : opencodeRetentionOf(id, liveResults);
@@ -2226,11 +2329,8 @@ export function deriveOpencodeRevert(
             ? `the plan would remove ${id}, a tool result whose envelope is an error or a `
               + 'cancelled-tool failure; a failure is never removed, and a tool called once has '
               + 'no other result to control the removal'
-            : retention.code === 'recall-answer-retained'
-              ? `the plan would remove ${id}, the necromancy tool's own answer; `
-                + 'the product never removes its restore payload'
-              : `the plan would remove ${id}, whose exact result text is contained in `
-                + `the live result ${String(retention.containedInNodeId)}`);
+            : `the plan would remove ${id}, whose exact result text is contained in `
+              + `the live result ${String(retention.containedInNodeId)}`);
       }
     }
     const partialKeep = partialKeeps.keeps.get(id);
@@ -2536,39 +2636,9 @@ export function deriveOpencodeRevert(
         `the derived array does not carry the kept lines of ${id}`);
     }
   }
-  /**
-   * True when a surviving part node is still the input's own part.
-   *
-   * A part node id is positional (`…:part:<message key>:<index>`), so removing
-   * an earlier part of the same message renumbers every part after it. The part
-   * object is the identity the rebuild preserves (it filters the host's own
-   * content), so a survivor whose index moved is accepted by that object:
-   * exactly one occurrence, in the same message when the host gave it an id.
-   */
-  const partSurvived = (location: NodeLocation): boolean => {
-    const site = location.parts[0];
-    if (location.kind !== 'part' || location.parts.length !== 1 || site === undefined) return false;
-    const source = messages[site.entryIndex]?.content[site.partIndex];
-    if (source === undefined) return false;
-    const sourceId = messages[site.entryIndex]?.id;
-    let found = 0;
-    for (const message of derived) {
-      for (const part of contentOf(message)) {
-        if (part !== source) continue;
-        if (typeof sourceId === 'string' && message.id !== sourceId) return false;
-        found += 1;
-      }
-    }
-    return found === 1;
-  };
-  for (const id of revert.survivors) {
-    if (derivedSet.has(id)) continue;
-    const location = locationByNode.get(id);
-    // A declaration stand-in may vanish with the last call it declared — it
-    // never owned a host byte — but a host part may not.
-    if (location?.kind === 'declaration') continue;
-    if (location !== undefined && partSurvived(location)) continue;
-    return refuse('host-error', 'node-missing', `the derived array lost the kept node ${id}`);
+  const lost = lostKeptNode(revert.survivors, { messages, derived, derivedIds: derivedSet, locationByNode });
+  if (lost !== null) {
+    return refuse('host-error', 'node-missing', `the derived array lost the kept node ${lost}`);
   }
   for (const [n, append] of revert.appends.entries()) {
     const message = appendMessages[n];

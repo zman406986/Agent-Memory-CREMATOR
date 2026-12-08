@@ -53,7 +53,8 @@ export interface PruneApplyEngine {
     readonly eventId: string;
     readonly round: number;
     readonly verdicts: PrunePassApplication;
-    readonly window: number;
+    /** `null` is the unknown-window pass (ADR-0130). */
+    readonly window: number | null;
   }): Promise<EngineResult>;
 }
 
@@ -64,7 +65,11 @@ export interface PruneApplyOptions {
   readonly application: PrunePassApplication | null;
   /** The pass's round ordinal, the same one stamped on every index. */
   readonly round: number;
-  /** The context window the trigger measured against; must be positive. */
+  /**
+   * The context window the trigger measured against, or `null` when the host
+   * reported none (ADR-0130): the pass applies anyway and the event carries the
+   * null, so a record can tell the two apart.
+   */
   readonly windowTokens: number | null;
   /**
    * The mount's enforcement mode and the capability it can actually honour.
@@ -83,7 +88,7 @@ export interface PruneApplyOptions {
  *
  * Every skip names WHICH condition skipped it (CRITIC-022 P3 #9): a pass whose
  * ask never produced a document is `no-application`, one whose document holds
- * no removal is `no-removals`, and a mount with no window is `no-window`.
+ * no removal is `no-removals`. An unknown window is no skip at all (ADR-0130).
  * Before this split the first two shared `no-removals`, so a run could not tell
  * "the pass kept everything" from "the pass never asked".
  */
@@ -93,17 +98,20 @@ export async function applyPrunePass(options: PruneApplyOptions): Promise<Engine
     journal('prune-apply-skipped', { sessionId, round, reason: 'no-application' });
     return null;
   }
+  // ADR-0131: one line per answered row the pass kept whole — a `keeplines` that
+  // names every line removes nothing, so it claims no removal and no receipt —
+  // written before anything can return early, because a pass with nothing else to
+  // apply still has to name that row once.
+  for (const row of application.wholeKeeps ?? []) {
+    journal('prune-verdict-kept', { sessionId, round, unitId: row.unitId, action: row.action });
+  }
   if (application.removals.length === 0) {
     journal('prune-apply-skipped', { sessionId, round, reason: 'no-removals' });
     return null;
   }
-  if (windowTokens === null) {
-    // The apply leg is the second rollout stage; the first one records. A mount
-    // with no window has not been told how big the context is, so the trigger
-    // that would have fired this pass does not exist.
-    journal('prune-apply-skipped', { sessionId, round, reason: 'no-window' });
-    return null;
-  }
+  // ADR-0130: an unknown window no longer drops the document. The removals are
+  // already decided and the engine re-derives them from the snapshot's bytes;
+  // the window only sized the trigger, so the event carries `null` and says so.
   const eventId = pruneEventId(sessionId, round, application);
   let result: EngineResult;
   try {
@@ -120,12 +128,27 @@ export async function applyPrunePass(options: PruneApplyOptions): Promise<Engine
   // readable: `record-only` and a missing revert seam both answer `unchanged`
   // without ever planning, and without these two fields the run could not tell
   // them from a no-plan pass (CRITIC-022 P2 #8).
+  // A refused apply answers the same `unchanged` as a no-plan pass, so the
+  // port's own reason rides the line (ISSUE-820, ISSUE-824): before this the
+  // refusal was invisible here and only the ledger's `abandoned` row named it.
+  // The field is added only when the engine names one; the kind and the status
+  // word are unchanged.
   journal('prune-apply', { sessionId, eventId, round, window: windowTokens,
     removals: application.removals.length, status: result.status,
     intentId: result.intentId,
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
     ...(result.removedBytes === undefined ? {} : { removedBytes: result.removedBytes }),
     ...(options.enforcement === undefined ? {} : { enforcement: options.enforcement }),
     ...(options.revertHistory === undefined ? {} : { revertHistory: options.revertHistory }),
     issues: result.validation?.ok === false ? result.validation.issues : [] });
+  // ADR-0131: one line per decision row the pass read and did not apply. A row
+  // whose answer keeps its unit whole (a `keeplines` naming every line) is named
+  // as a keep; a row that reached no removal is named as ignored, with its
+  // reason. Neither refuses the pass, so neither is an issue on the line above.
+  for (const row of result.validation?.ok === true ? result.validation.unapplied ?? [] : []) {
+    journal(row.keepsWhole ? 'prune-verdict-kept' : 'prune-verdict-ignored',
+      { sessionId, round, unitId: row.unitId, action: row.action,
+        ...(row.keepsWhole ? {} : { reason: 'no-removal' }) });
+  }
   return result;
 }

@@ -7,7 +7,8 @@ export type {
 } from './types/identity.js';
 export type {
   ToolEvidence, PathEvidence, TranscriptNodeBase, MessageNode, MessageProvenance,
-  ToolResultNode, RacoonsRecordNode, TranscriptNode, ColdBoundary, CacheState,
+  ToolResultNode, RacoonsRecordNode, ToolCallArgumentsNode, AssistantReasoningNode,
+  TranscriptNode, ColdBoundary, CacheState,
   FreshZone, RetentionEvidence, SessionSnapshot, CapabilityFlags, Clock,
   PathCoverageFact,
 } from './types/transcript.js';
@@ -17,8 +18,7 @@ export type {
 } from './types/telemetry.js';
 export type {
   Thresholds, FreshZoneConfig, ProtocolConfig, RacoonsConfig, AnchorMode,
-  EntryAskTriggerConfig, EntryAskTriggerMode, EntryAskGrammar, PruneAskGrammar,
-  PrunePlanGrammar, DedupeConfig,
+  PruneAskGrammar, PrunePlanGrammar, PruneAskScope, PruneAskTurns, DedupeConfig,
 } from './config.js';
 export {
   DEFAULT_CONFIG, DEFAULT_FLOOR_BYTES, FLOOR_BYTES_BY_MODEL, floorForModel, validateConfig,
@@ -62,58 +62,41 @@ export { SealRule } from './rules/seal.js';
 // The two proof rules are default registrations, exported beside `SealRule` so
 // a caller composing its own rule list names them instead of re-implementing a
 // byte fact (ISSUE-045 chunk C3).
-export { StaleReadRule } from './rules/stale.js';
 export { SupersededReadRule } from './rules/superseded.js';
 export { createDefaultRules } from './rules/defaults.js';
 // The anchor subsystem (ISSUE-058 chunk AN-2; ADR-0022 §5–§8; ADR-0042 for the
-// entry seam's two-quote floor; the binding design at
+// table's two-quote floor; the binding design at
 // `docs/plans/2026-10-26-anchor/design.md`). `quoteLineTail` is the ONE quoting
-// routine both seams share; `anchorsAt` is the ONE fallback-and-render core a
-// seam feeds its own line numbers; `anchorsFor` is the entry seam's placement
-// derived from `N` alone; `quoteCountOf` is the membership reading — a band
-// notice is not a quote. The five caps are exported as data, so a caller or a
-// test names a rule from its one home instead of re-typing a literal beside it.
+// routine; `anchorsAt` is the ONE fallback-and-render core a seam feeds its own
+// line numbers; `quoteCountOf` is the membership reading — a band notice is not
+// a quote. The caps are exported as data, so a caller or a test names a rule
+// from its one home instead of re-typing a literal beside it.
 export {
-  ANCHOR_LINES_PER_ANCHOR, ANCHOR_NO_SPACE_TAIL_CODE_POINTS, ANCHOR_QUOTE_MAX_CODE_POINTS,
+  ANCHOR_NO_SPACE_TAIL_CODE_POINTS, ANCHOR_QUOTE_MAX_CODE_POINTS,
   ANCHOR_QUOTE_MAX_WORDS, ANCHOR_QUOTE_MIN_CODE_POINTS, ENTRY_ASK_MIN_QUOTE_LINES,
-  anchorsAt, anchorsFor, blankBandNotice, entryPositions, quoteCountOf, quoteLineTail,
-  tailCodePoints,
+  anchorsAt, blankBandNotice, oneLineAnchors, quoteCountOf,
+  quoteLineTail, tailCodePoints,
 } from './rules/anchors.js';
-// `withTotal: false` is the entry seam's rendering (the ask states `N` once);
-// the prune lane keeps the total on every row, so it leaves the option unset.
-export type { AnchorRenderOptions } from './rules/anchors.js';
 export {
   RECALL_TOOL_DESCRIPTION, MODEL_FACING_STRINGS, receiptLine,
   PRUNE_ASK_SYSTEM_PROMPT, PRUNE_ASK_TWO_OPTION_SYSTEM_PROMPT,
   // The two-verdict prompts (ISSUE-221): the shared whole-result note and rule,
-  // the bulk `nokeepall` contract, and the `jsonl-20-nokeepall` entry halves.
+  // the bulk `nokeepall` contract, and the `jsonl-20-nokeepall` halves.
   KEEP_WHOLE_RULE, KEEP_WHOLE_SUMMARY,
   PRUNE_ASK_JSONL_20_NOKEEPALL_FIRST_TARGET, PRUNE_ASK_JSONL_20_NOKEEPALL_LATER_REPEAT,
   PRUNE_ASK_JSONL_20_NOKEEPALL_LATER_SYSTEM_PROMPT, PRUNE_ASK_JSONL_20_NOKEEPALL_LATER_TARGET,
   PRUNE_ASK_JSONL_20_NOKEEPALL_REPEAT, PRUNE_ASK_JSONL_20_NOKEEPALL_SYSTEM_PROMPT,
   PRUNE_ASK_NOKEEPALL_SYSTEM_PROMPT,
-  // The `jsonl-20` ask's three pieces (ISSUE-183): the pre-table contract with
-  // its table slot, the post-table repeat, and the slot the batch ask replaces.
-  // ISSUE-194 adds the later-trigger halves: the same layout with the 40 percent
-  // share line, for every entry ask after the session's first.
-  PRUNE_ASK_JSONL_20_LATER_REPEAT, PRUNE_ASK_JSONL_20_LATER_SYSTEM_PROMPT,
-  PRUNE_ASK_JSONL_20_REPEAT, PRUNE_ASK_JSONL_20_SLOT, PRUNE_ASK_JSONL_20_SYSTEM_PROMPT,
-  // The entry checkpoint's copy (ISSUE-056 C2, exported by C6a; the ask became
-  // body-free in ISSUE-058 P2): the contract, the end anchor the rig's matcher
-  // keys on, the two legacy fence literals, the two renderers, and the
-  // per-result block the one correction turn restates.
-  ENTRY_ASK_CLOSING_LINE, ENTRY_ASK_END_ANCHOR, ENTRY_ASK_FRAME, ENTRY_ASK_RESULT_CLOSE,
-  ENTRY_ASK_RESULT_OPEN, ENTRY_ASK_SYSTEM_PROMPT,
-  SHAPE_MARKER_EMPTY_TEMPLATE, SHAPE_MARKER_TEMPLATE,
-  entryAskFactsBlock, entryAskMessage, shapeMarker,
+  // The one line of the `jsonl-20-nokeepall` prompt the table renderer replaces,
+  // and the end anchor the rig's matcher keys on.
+  PRUNE_ASK_JSONL_20_SLOT, ENTRY_ASK_END_ANCHOR,
 } from './rules/assets.js';
 export type {
-  ValidationCode, ValidationIssue, BreakerState, RetainedCopy, Replacement,
+  ValidationCode, ValidationIssue, RetainedCopy, Replacement,
   RenderedRecord, ValidatedApplication, ValidatedRevert, ValidationInput,
   ValidationResult, GuardOptions,
 } from './guard/types.js';
 export { Guard } from './guard/guard.js';
-export { Breaker } from './guard/breaker.js';
 export type { BlobStore } from './ledger/blob-store.js';
 export { MemoryBlobStore } from './ledger/memory-blob-store.js';
 export { FileBlobStore } from './ledger/file-blob-store.js';
@@ -133,6 +116,11 @@ export { LedgerError } from './ledger/types.js';
 // An adapter normalizes with this before `ledger.recall`, which stays canonical.
 export { normalizeRecallId } from './ledger/recall-id.js';
 export { SqliteLedger } from './ledger/sqlite-ledger.js';
+// The ledger's one row reader: `SqliteLedger.events` decodes every row with it,
+// so a tool that reads `ledger_events` itself calls this rather than parsing
+// `payload_json` and disagreeing with the product about a corrupt row
+// (ISSUE-1076).
+export { decodeEntry } from './ledger/event-store.js';
 // The injected source lane (PRD §6.7, the two-device safety rule; chunk C7): a
 // host that holds the files hands the ledger this reader, and a miss falls back
 // to re-reading the unchanged source under the manifest's own hash.
@@ -150,7 +138,8 @@ export type {
 export { ARCHIVE_KIND, ARCHIVE_VERSION, ARCHIVE_TABLES, parseArchiveDocument } from './ledger/export-file.js';
 
 // slice-1 exports: prelude types and the units that later slices build on.
-export type { UnitSpan, UnitSegmenter, ProcessingUnit } from './units/types.js';
+export type { UnitSpan, UnitSegmenter, ProcessingUnit, UnitKind } from './units/types.js';
+export { UNIT_KINDS } from './units/types.js';
 export { WholeResultSegmenter } from './units/segmenter.js';
 export type { UnitTrackerOptions } from './units/tracker.js';
 export { UnitTracker, unitIdFor, unitRemoval } from './units/tracker.js';
@@ -173,8 +162,6 @@ export type {
 } from './verdicts/types.js';
 export {
   RECEIPT_LABEL_CHAR_LIMIT, enforcedLabelLimit, normalizeLabel, labelIssue,
-  descriptorWordCount, descriptorIssue, clampDescriptor, RECEIPT_DESCRIPTOR_WORD_LIMIT,
-  DESCRIPTOR_CUT_MARK,
 } from './verdicts/labels.js';
 export type {
   RevertItem, RevertAppend, RevertCost, RevertChoice, RevertPlan, RevertInput, RevertNodeAppend,
@@ -195,20 +182,12 @@ export { parseWireVerdict, WireVerdictError } from './verdicts/wire.js';
 // key themselves instead of delegating to a core reader.
 export type { CanonicalActionKey } from './verdicts/action-keys.js';
 export { CANONICAL_ACTION_KEYS, normalizeActionKey } from './verdicts/action-keys.js';
-// The entry checkpoint's answer grammar (ISSUE-056 C1; ADR-0022 §9; the fourth
-// action added by ISSUE-061 chunk F-1a, ADR-0026). A separate reader from
-// `parseWireVerdict` on purpose — it reads TEXT, so it owns the two refusals
-// only text can cause — but the vocabulary is now the same four actions on both
-// lanes: `keephead` is gone, a first-N prefix is not an answer class, and
-// `keeplines`/`forgetlines` are the two partial classes naming the kept and the
-// dropped lines. Exported here for the mount that asks (C6a) so no adapter keeps
-// a second copy of the four forms or of the refusal codes.
-export type {
-  EntryAnswer, EntryAnswerAction, EntryAnswerErrorCode,
-} from './verdicts/entry-wire.js';
-export {
-  ENTRY_ANSWER_ACTIONS, EntryAnswerError, parseEntryAnswer, isKeepEverythingAnswer,
-} from './verdicts/entry-wire.js';
+// The four answers a table row can carry (ISSUE-056 C1; ADR-0022 §9; the fourth
+// action added by ISSUE-061 chunk F-1a, ADR-0026): `keephead` is gone, a first-N
+// prefix is not an answer class, and `keeplines`/`forgetlines` are the two
+// partial classes naming the kept and the dropped lines. The bulk table's own
+// readers read their rows through this shape.
+export type { EntryAnswer } from './verdicts/entry-wire.js';
 
 // The conversation renderer the ask lanes share (ADR-0028 removed the judge's
 // per-unit assembly with the judge pass; `renderHistory` stays because a fork's
@@ -216,7 +195,7 @@ export {
 export type { ConversationRole, ConversationTurn } from './judge/assembly.js';
 export { renderHistory, TURN_SEPARATOR } from './judge/assembly.js';
 
-// The fork lane (ISSUE-026, ADR-0010): the entry ask and the bulk prune run on
+// The fork lane (ISSUE-026, ADR-0010): the bulk prune runs on
 // a byte copy of main's last sent wire request — system, tools and messages —
 // never on a re-render. `seedFork` asserts the copy hashes to the input;
 // `appendAsk`, `appendVerdict` and `appendMessage` grow it append-only,
@@ -259,25 +238,34 @@ export { LEVEL1_RULES, planLevel1Prune } from './prune/level1.js';
 
 // The depth trigger (ISSUE-022 chunk 6; ADR-0050 decisions 1–3): one
 // harness-agnostic latch, so dsh and opencode cannot drift on when an
-// automatic ask fires. The mount owns the reading; this module owns WHEN.
+// automatic ask fires. The mount owns the reading; this module owns WHEN — the
+// stop lines included, so a mount that journals one reads it from here.
 export {
-  PruneWindowTrigger, resolveContextWindowTokens, resolvePruneThresholdTokens,
+  DEFAULT_TIERED_COMPACTION, PruneWindowTrigger, effectiveTierLineOf, postPassStopThresholdOf,
+  resolveContextWindowTokens, resolvePruneThresholdTokens, skipThresholdOf,
 } from './prune/window-trigger.js';
-export type { PruneWindowTriggerState } from './prune/window-trigger.js';
+export type {
+  BaselineReason, PruneWindowTriggerState, Tier, TierDecision, TieredCompactionConfig,
+  TriggerPolicyOverrides,
+} from './prune/window-trigger.js';
+
+export type { CutInput, CutNode, CutResult } from './prune/early-compact-cut.js';
+export { planEarlyCompactCut } from './prune/early-compact-cut.js';
+export type { FoldItem } from './prune/t2-fold.js';
+export { renderFoldedContext } from './prune/t2-fold.js';
+export { summaryInstruction, summaryPartOf, wrapSummary } from './prune/t3-summary.js';
 
 // big-prune row anchors (ISSUE-022 chunk 2, ADR-0009, re-based on ADR-0022 §7):
-// the whole call, the occurrence ordinal among identical calls, and the same
-// line anchors the entry ask carries — `line L of N ends with "..."`, placed at
-// the lines holding the unit's 30th and 70th byte shares instead of the entry
-// seam's even spacing. The entry ask states its `N` once and drops the ` of N`
-// (`line 67 ends with "..."`); the prune keeps it on every row, one unit per
-// row. The quoting routine and every fallback are `rules/anchors.js`'s;
+// the whole call, the occurrence ordinal among identical calls, and the row's
+// line anchors — `line L of N ends with "..."`, placed at the lines holding the
+// unit's 30th and 70th byte shares. The prune keeps ` of N` on every row, one
+// unit per row. The quoting routine and every fallback are `rules/anchors.js`'s;
 // `prune/anchor-positions.ts` owns only the placement and its two shares. The
 // bytes are read only after the L1 proof passes; a failed proof yields a
 // refused anchor, never a quote of the wrong bytes.
 export type {
-  PruneAnchor, PruneAnchorOptions, PruneAnchorRefusal, PruneAnchorResult,
-  PruneCallFacts, RefusedPruneAnchor,
+  PruneAnchor, PruneAnchorNode, PruneAnchorOptions, PruneAnchorRefusal, PruneAnchorResult,
+  PruneCallFacts, PruneRowDetail, RefusedPruneAnchor,
 } from './prune/anchor.js';
 export {
   PRUNE_ANCHOR_REFUSALS, assignCallOrdinals, buildPruneAnchor, isRefusedPruneAnchor,
@@ -302,9 +290,10 @@ export {
 // every unit it could not read; the one re-ask lives in the carry scheduler.
 export type {
   NextTableOptions, PruneAskAnchorOptions, PruneAskItem, PruneAskRow, PruneAskTable,
+  PruneScopeNode,
 } from './prune/ask.js';
 export {
-  buildPruneAskRows, nextTable,
+  buildPruneAskRows, isPruneAskRowTableable, nextTable,
   PRUNE_ASK_FINAL_LINE, PRUNE_ASK_TABLE_HEADING, renderPruneAskRows, renderPruneAskTable,
 } from './prune/ask.js';
 // The `nokeepall` table's final line and row-shape option live in the message
@@ -315,6 +304,17 @@ export {
   isTwoVerdictGrammar, PRUNE_ASK_NOKEEPALL_FINAL_LINE, pruneAskFinalLineOf,
   pruneAskSystemPromptOf,
 } from './prune/ask-message.js';
+// The Branch B turn split (ADR-0081): one conversation, one fork, one turn per
+// unit kind — tool results, reasoning, arguments. Each turn's text is the
+// shipped `jsonl-20-nokeepall` message over that turn's rows only, with the end
+// anchor on the last turn. `bulkTableRowsOf` is the ONE prune-row-to-table-row
+// conversion, shared with the adapter's single-turn ask.
+export type {
+  PruneAskTurn, PruneAskTurnKind, PruneAskTurnOptions,
+} from './prune/ask-turns.js';
+export {
+  bulkTableRowsOf, PRUNE_ASK_TURN_KINDS, rowLineCountOf, tableAskTurns,
+} from './prune/ask-turns.js';
 
 // big-prune correction turn (ISSUE-113): exactly one retry per pass, over the
 // rows whose last attempt refused, appended to the same fork as a new turn.
@@ -386,11 +386,8 @@ export type {
 export { DEDUPE_CLASSES, planDedupe, readPathKey } from './prune/dedupe/index.js';
 export type {
   PruneDedupeRemoval, PruneL1Removal, PruneL2Removal, PrunePassApplication,
-  PrunePassRejection, PrunePassRefusal, PruneRemoval,
+  PrunePassRejection, PrunePassRefusal, PruneRemoval, PruneWholeKeep, PruneWithheldVerdict,
 } from './prune/pass-merge.js';
-// The opencode ask's apply document (ADR-0054 decision 5): the same survivor
-// gate `mergePass` runs, over the units the ask itself tabled.
-export { applicationFromVerdicts } from './prune/pass-merge.js';
 export type { PrunePassAnswerInput } from './prune/pass-answers.js';
 export { applyPruneAnswers } from './prune/pass-answers.js';
 
@@ -437,69 +434,17 @@ export { recoverPending } from './engine/recovery.js';
 export { summarize, TranscriptTelemetry } from './engine/telemetry.js';
 export type { TranscriptReading } from './engine/telemetry.js';
 
-// The entry checkpoint's landed-node planner (ISSUE-058 chunk P3b; ADR-0022
-// §11–§13). A mount that collected the agent's answer over a result that has
-// already landed hands the planner the landed unit's id, the original body the
-// port holds and the answer; it gets back one of three outcomes — `keepall`
-// (plans nothing), `shape` (the new turn's bytes plus the original to bank), or
-// `refuse` (fail-open, with the reason). `planEntryDecision` is the same call
-// shaped for the engine's own entry path (ISSUE-058 chunk P3a): it reads an
-// `EngineInput` and returns `null` when the event carries no answer, so the
-// land-first observation plans nothing and a mount never re-derives a decision.
-export type {
-  EntryShapePlan, EntryShapeRefusal, LandedEntryShapeInput,
-} from './engine/planning.js';
-export { planEntryDecision, planEntryShape } from './engine/planning.js';
-// The one composition of that new turn (ADR-0022 §12): the kept partials with
-// one marker in each dropped gap. The planner writes it, the candidate builder
-// lands it, and the guard re-renders it to prove the plan's own claim, so the
-// byte-level agreement is one implementation rather than three copies.
-export type { ShapeTurn, ShapeTurnInput } from './guard/shape-turn.js';
-export { renderShapeTurn } from './guard/shape-turn.js';
-
-// The entry seam's batch trigger (ISSUE-117 chunk B1; ADR-0035 §1–§3, §6). The
-// mount feeds every newly eligible result id here and journals a `hold`, or sends
-// one batched ask on `fire`. No `flush` exists: a partial batch is carried and
-// never asked, so its units keep. The count is `RacoonsConfig.entryAskBatchSize`,
-// default 1 (today's per-result cadence).
-export type { EntryBatchFire, EntryBatchHold, EntryBatchState } from './entry/batch-trigger.js';
-export { batchVerdict } from './entry/batch-trigger.js';
-
-// The landed-bytes entry-ask trigger (ISSUE-128): the live run's configuration.
-// The mount feeds each eligible result's own byte length here; the accumulator
-// sums them since the last fire and only a fire zeroes it, so neither a host
-// prune nor the lane's own removal can delay the next crossing. It fires the
-// whole pending stream at `entryAskTrigger.bytes` with work pending, exactly as
-// the sim measured (`dev/sim/sim-batch-units.mjs:639-650,704-709,740-741`).
-export type {
-  EntryLandedBytesFire, EntryLandedBytesHold, EntryLandedBytesState,
-  EntryLandedBytesUnit, LandedBytesReading, LandedBytesVerdictResult,
-} from './entry/landed-bytes-trigger.js';
-export { landedBytesTriggerVerdict, landedBytesVerdict } from './entry/landed-bytes-trigger.js';
-
-// The batch ask's bytes and its answer's reading (ISSUE-117 chunk B2; ADR-0035
-// §4–§5). One message covers every row of a fire, index-keyed on the table ask's
-// own row and answer grammar; a one-row batch is `entryAskMessage` byte for byte,
-// which is why the knob's default path cannot move. The mount sends the message
-// and applies each row's answer as its own entry-seam write.
-//
-// ISSUE-129 adds the grammar: `3option` is the original contract below, still
-// selectable, and `two-option` has no line-level option — a row that names lines
-// is refused `action-not-in-grammar` and keeps.
-//
-// ISSUE-183 adds `jsonl-20`: one JSON object per row per line, with its own
-// line-oriented reader. A malformed line refuses that row only; a structural
-// failure refuses every row. The owner ruling of 2026-11-05 makes it the
-// default grammar; `3option` and `two-option` stay selectable by name.
-export type { EntryBatchRefusalCode, EntryBatchRow, EntryBatchRowResult } from './entry/batch-ask.js';
-export {
-  DEFAULT_ENTRY_ASK_GRAMMAR, ENTRY_ASK_GRAMMAR_REFUSAL_CODE,
-  entryBatchAskMessage, parseEntryBatchAnswer,
-} from './entry/batch-ask.js';
+// The bulk table's ask message (ISSUE-117 chunk B2; ADR-0035 §4–§5; ISSUE-508).
+// One message covers every row of a table, index-keyed on the table ask's own
+// row grammar: the pre-table contract with its table slot replaced by the
+// rendered rows, then the post-table repeat. The share line follows the fire
+// (ISSUE-194): 70 percent on the session's first table ask, 40 percent later.
+export type { BulkTableRow } from './prune/bulk-table-ask.js';
+export { bulkTableAskMessage } from './prune/bulk-table-ask.js';
 export type {
   Jsonl20Reading, Jsonl20RefusalCode, Jsonl20Rejection, Jsonl20RowRefusalCode, Jsonl20RowResult,
-} from './entry/jsonl-20-answer.js';
+} from './prune/jsonl-20-answer.js';
 export {
-  JSONL_20_CLOSING_PREFIX, JSONL_20_REFUSAL_CODES, JSONL_20_SUMMARY_WORDS,
-  jsonl20MessageOf, jsonl20RejectionsOf, readJsonl20Answer, readJsonl20NoKeepallAnswer,
-} from './entry/jsonl-20-answer.js';
+  JSONL_20_CLOSING_PREFIX, JSONL_20_REFUSAL_CODES,
+  jsonl20AnswerLinesOf, readJsonl20NoKeepallAnswer,
+} from './prune/jsonl-20-answer.js';

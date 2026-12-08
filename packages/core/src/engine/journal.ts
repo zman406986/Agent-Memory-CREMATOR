@@ -1,5 +1,7 @@
-import type { BreakerState, ValidatedApplication } from '../guard/types.js';
-import type { ApplyReceipt, Ledger, LedgerEntry, LedgerEvent, PreparedIntent } from '../ledger/types.js';
+import type { ValidatedApplication } from '../guard/types.js';
+import type {
+  ApplyReceipt, Ledger, LedgerEntry, LedgerEvent, PreparedIntent, ReceiptField,
+} from '../ledger/types.js';
 import type { RecallId, SourceRef } from '../types/identity.js';
 
 type PreparedEvent = Extract<LedgerEvent, { readonly kind: 'prepared' }>;
@@ -11,7 +13,6 @@ export interface EnginePreparedEvent extends PreparedEvent {
     readonly generatedBytes: number;
     readonly recallIds: readonly RecallId[];
     readonly sources: readonly { readonly source: SourceRef; readonly recallId: RecallId }[];
-    readonly noticeRecordId: string | null;
   };
 }
 
@@ -25,19 +26,17 @@ type CandidateEvent = Extract<LedgerEvent, { readonly kind: 'validation' }> & {
 // Persist metadata before prepare(), so a crash between prepare and host apply
 // can still associate the pending intent with its original event. No bodies stored.
 export async function recordCandidate(
-  ledger: Ledger, application: ValidatedApplication, noticeRecordId: string | null,
+  ledger: Ledger, application: ValidatedApplication,
 ): Promise<void> {
-  const state = breakerState(await readEntries(ledger, application.sessionId));
   const event: CandidateEvent = {
     kind: 'validation', sessionId: application.sessionId,
     eventKey: `engine-candidate:${JSON.stringify([application.sessionId, application.eventId,
       application.applicationSha256])}`, atMs: application.createdAtMs,
-    eventId: application.eventId, ok: true, issues: [], breaker: state,
+    eventId: application.eventId, ok: true, issues: [],
     engineCandidate: {
       identity: { sessionId: application.sessionId, eventId: application.eventId,
         baseRevision: application.baseRevision, applicationSha256: application.applicationSha256 },
       sealedEpisodeIds: application.sealedEpisodeIds, ...applicationMeasurements(application),
-      noticeRecordId,
       sources: application.archives.flatMap(archive => archive.recall.parts.map(part => ({
         source: part.source, recallId: archive.recall.id,
       }))),
@@ -49,7 +48,7 @@ export async function recordCandidate(
 export async function readEntries(ledger: Ledger, sessionId: string): Promise<LedgerEntry[]> {
   const entries: LedgerEntry[] = [];
   for await (const entry of ledger.events(sessionId)) {
-    if (entry.event.sessionId !== sessionId) throw new Error('Ledger returned another session');
+    if (entry.event.sessionId !== sessionId) throw new Error('The backup returned another session');
     entries.push(structuredClone(entry));
   }
   return materializeEntries(entries);
@@ -84,29 +83,35 @@ export function metadata(event: LedgerEvent): EnginePreparedEvent['engine'] | nu
 }
 
 export function receiptMatches(prepared: PreparedEvent, receipt: ApplyReceipt): boolean {
-  const details = metadata(prepared);
-  return receipt.intentId === prepared.intentId
-    && receipt.sessionId === prepared.sessionId
-    && receipt.applicationSha256 === prepared.applicationSha256
-    && typeof receipt.baseRevision === 'string' && receipt.baseRevision.length > 0
-    && typeof receipt.resultRevision === 'string' && receipt.resultRevision.length > 0
-    && receipt.resultRevision !== receipt.baseRevision
-    && Number.isSafeInteger(receipt.appliedAtMs) && receipt.appliedAtMs >= 0
-    && (details === null || receipt.baseRevision === details.intent.baseRevision);
+  return receiptMismatchField(prepared, receipt) === null;
 }
 
 /**
- * The breaker's state as the durable record states it: the last validation's
- * own reading. The `breaker-disabled` event is a notice marker, not a latch — a
- * later completed validation writes `disabled: false`, and re-deriving from the
- * marker would resurrect a disable the session already cleared (ISSUE-057).
+ * The first field of a host receipt that differs from the prepared intent, or
+ * null when the shape matches (ISSUE-913). `receiptMatches` is this function's
+ * boolean form, so a conflict row names exactly the field the check rejected:
+ * identity, the byte hash, the revisions (present, distinct, equal to the
+ * intent's own base) and the timestamp.
  */
-export function breakerState(entries: readonly LedgerEntry[]): BreakerState {
-  let state: BreakerState = { consecutiveValidationFailures: 0, disabled: false };
-  for (const { event } of entries) {
-    if (event.kind === 'validation') state = event.breaker;
+export function receiptMismatchField(
+  prepared: PreparedEvent, receipt: ApplyReceipt,
+): ReceiptField | null {
+  const details = metadata(prepared);
+  if (receipt.intentId !== prepared.intentId) return 'intentId';
+  if (receipt.sessionId !== prepared.sessionId) return 'sessionId';
+  if (receipt.applicationSha256 !== prepared.applicationSha256) return 'applicationSha256';
+  if (!(typeof receipt.baseRevision === 'string' && receipt.baseRevision.length > 0)) {
+    return 'baseRevision';
   }
-  return state;
+  if (!(typeof receipt.resultRevision === 'string' && receipt.resultRevision.length > 0)) {
+    return 'resultRevision';
+  }
+  if (receipt.resultRevision === receipt.baseRevision) return 'resultRevision';
+  if (!(Number.isSafeInteger(receipt.appliedAtMs) && receipt.appliedAtMs >= 0)) {
+    return 'appliedAtMs';
+  }
+  if (details !== null && receipt.baseRevision !== details.intent.baseRevision) return 'baseRevision';
+  return null;
 }
 
 export function applicationMeasurements(application: ValidatedApplication) {
@@ -124,7 +129,6 @@ export function applicationMeasurements(application: ValidatedApplication) {
 
 export async function recordPrepared(
   ledger: Ledger, intent: PreparedIntent, application: ValidatedApplication,
-  noticeRecordId: string | null = null,
 ): Promise<EnginePreparedEvent> {
   const event: EnginePreparedEvent = {
     kind: 'prepared', sessionId: intent.sessionId,
@@ -132,7 +136,7 @@ export async function recordPrepared(
     intentId: intent.intentId, applicationSha256: intent.applicationSha256,
     engine: {
       intent, sealedEpisodeIds: application.sealedEpisodeIds,
-      ...applicationMeasurements(application), noticeRecordId,
+      ...applicationMeasurements(application),
       sources: application.archives.flatMap(archive => archive.recall.parts.map(part => ({
         source: part.source, recallId: archive.recall.id,
       }))),

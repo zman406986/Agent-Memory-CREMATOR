@@ -4,7 +4,7 @@ Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
 CREMATOR 是一个 TypeScript 库，专门给编码智能体的上下文做减法。常见的压缩都等窗口快满了才动手：让模型把历史重写成一篇摘要，或者把最旧的消息截掉。CREMATOR 反着来，趁内容还新鲜就删掉那些已经没用的工具结果，原地只留一条短回执。删掉的字节全部记进账本，凭召回 id 随时逐字节还原。
 
-项目还在早期。三个包都已发布到 npm：安装 `cremator-dsh` 或 `cremator-opencode`，`@cremator/core` 会作为依赖自动装好。core 和 dsh 适配器在真实 dsh 会话里跑过，离线示例能端到端跑通。OpenCode 适配器目前只有针对假宿主的功能测试，真实运行的证据已经撤回，接入前先读 [OpenCode README](packages/adapters/opencode/README.md)。这个库对回答质量的影响还没有得到证实。
+项目还在早期。三个包都已发布到 npm：安装 `cremator-dsh` 或 `cremator-opencode`，`@cremator/core` 会作为依赖自动装好。core 和 dsh 适配器在真实 dsh 会话里跑过。OpenCode 适配器以 OpenCode 2.4.0 为目标，真实运行的证据已经撤回，接入前先读 [OpenCode README](packages/adapters/opencode/README.md)。这个仓库不带测试套件。这个库对回答质量的影响还没有得到证实。
 
 [English](README.md) · [中文](README.zh-CN.md)
 
@@ -28,9 +28,9 @@ CREMATOR 是一个 TypeScript 库，专门给编码智能体的上下文做减�
 - **entry 询问走另一条通道。** 它在主对话上临时追加一问一答：正常两条消息，纠正成功四条，纠正失败什么都不追加。keepall（整条保留）和 forget 之后都回退这次交换。entry 的删除也走这条路：先回退问答，再落地带 shape 标记的 shaped 回合，不追加 [not retained] 回执。
 - **整条删除要过存活检查。** prune 里的整条删除——确定性规则和 forgetall——都要过守卫和存活检查（survivor gate）。守卫在应用前校验整次应用，要么全过、要么全拒。内容存活规则只在同一内容有多份候选时才查：对保留的那份 forgetall，取消的是"自动删副本"那条规则，forget 本身照常生效。落空片段和 call-echo 的删除靠自身证据，不受内容存活约束。静止期的两条读取证明不走这道检查；keeplines、forgetlines（只删指定行）、手动 forget 和 entry 回答由守卫校验，不走存活检查。
 - **应用是回退加追加，从不原地改。** 一次删除应用——不管是手动 forget、一批裁决、一轮 prune 的确定性删除，还是一次静止期删除——都先把对话倒回最早那条被删结果之前，再追加回执：删一条结果，留一条回执。原结果节点（对话里的一条消息）离开；裁决保下的行在替换内容里、回执之前重新写出。追加之前先规划：先试一次整段替换；只有当区间起点是工具结果、而且盖住不止一个节点时，才改走单节点替换，每个被删的节点各换一次。用户消息开头的跨节点区间仍走整段替换。整段替换按原顺序重写区间里没删的节点；单节点替换不动幸存节点。回退点之前的前缀不变，照样能命中缓存；换掉的后缀失效。
-- **每次删除都可逆。** 删掉的字节全进垃圾账本：只追加，按召回 id 归档。dsh 和 OpenCode 适配器都用持久账本，重启后照样逐字节还原；离线示例用内存账本，不跨重启。召回 id 只在本次会话内有效。回执里路径和召回 id 总在；行范围和短标签可省。
+- **每次删除都可逆。** 删掉的字节全进垃圾账本：只追加，按召回 id 归档。dsh 和 OpenCode 适配器都用持久账本，重启后照样逐字节还原；只用程序化 `storage` 选项时用内存账本，不跨重启。召回 id 只在本次会话内有效。回执里路径和召回 id 总在；行范围和短标签可省。
 
-下面截一段示意：表只列两行；回执来自 [`examples/core-offline/`](examples/core-offline/README.md)——那里的 forget 删的是整个结果，所以回执没有行范围。
+下面截一段示意：表只列两行；回执只列一条——那次 forget 删的是整个结果，所以回执没有行范围。
 
 ```text
 1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
@@ -64,14 +64,6 @@ npm install cremator-opencode
 
 `@cremator/core` 会自动装好。想改源码，就克隆仓库后运行 `npm install` 和 `npm run build`。
 
-第一次上手，最省事的是 [`examples/core-offline/`](examples/core-offline/README.md)，不用 dsh 就能跑：
-
-```sh
-node --experimental-strip-types examples/core-offline/offline.ts
-```
-
-预期输出里有一行 `recalled 34 bytes byte-exact: true`。
-
 dsh 是本项目开发时用的编码智能体 harness。OpenCode 用适配器 `cremator-opencode`（`npm install cremator-opencode`），配置全见 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md)。其他 harness 要自己写适配器，四条接缝见前文。
 
 有 dsh 的话，用 dsh 适配器：把下面这段存成文件，传给 `dsh --patch`。`name` 是 file:/// URL，指向构建出来的入口：
@@ -90,8 +82,6 @@ dsh 是本项目开发时用的编码智能体 harness。OpenCode 用适配器 `
 ```
 
 每个 `config` 键都可省，但有讲究：只写 `pruneThresholdTokens`、不写 `contextWindowTokens`，直接抛错，挂载失败；只写 `contextWindowTokens`，走已弃用的半窗路径；两个都省，自动 prune 不触发。示例配置用 `entryAskTrigger: { mode: 'off' }` 关掉 entry 询问（这个键只有 dsh 适配器有）；不写它，默认每个结果落地时问一次。这条通道留给手动或兼容场景用。config 键、存储布局、降级行为详见 [`README.dsh.md`](README.dsh.md)。不配存储时，垃圾账本落在 `<DSH_HOME>/storages/cremator`；DSH_HOME 没设，就是 `~/.dsh/storages/cremator`。把 URL 里的路径换成你本地克隆的绝对路径，指向 `dist/plugin.js`；`file:///` 前缀保留，Windows 上写成 `file:///C:/...` 这种形式。
-
-[`examples/dsh-mount/`](examples/dsh-mount/README.md) 有完整写法，启动命令（从仓库根执行）：`dsh --profile headless --patch examples/dsh-mount/patch.yml "your task"`。[`examples/core-offline/`](examples/core-offline/README.md) 只跑 core，不带适配器。
 
 上面那条 `dsh plugin --profile web add cremator-dsh` 是推荐路径；手写 patch 行只用于挂本地构建。
 

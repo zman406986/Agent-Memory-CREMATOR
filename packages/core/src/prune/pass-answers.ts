@@ -104,7 +104,7 @@ export function applyPruneAnswers(
     const last = list[list.length - 1];
     refusals.set(row.unit.id, last?.status === "refused" ? last : {
       unitId: row.unit.id, index, code: "missing-index", answerIndex: null, wireCode: null,
-      message: `No verdict was given for index ${String(index)}; that unit is kept.`,
+      message: `No decision was given for index ${String(index)}; that unit is kept.`,
     });
   }
 

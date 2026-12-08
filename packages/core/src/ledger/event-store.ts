@@ -39,7 +39,7 @@ export function appendEvent(db: DatabaseSync, event: LedgerEvent): LedgerEntry {
           !Number.isSafeInteger(receipt.appliedAtMs) || receipt.appliedAtMs < 0 ||
           typeof receipt.resultRevision !== "string" || receipt.resultRevision.length === 0 ||
           receipt.resultRevision === receipt.baseRevision) {
-        conflict("Receipt differs from prepared intent");
+        conflict("The applied record differs from the prepared intent");
       }
     }
   }

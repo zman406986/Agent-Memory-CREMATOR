@@ -20,8 +20,9 @@ export type ValidationCode =
   | "unsupported-capability" | "episode-open" | "episode-not-sealed"
   | "episode-evidence-missing" | "hit-removal" | "late-seal"
   | "cold-boundary-required" | "recall-manifest-mismatch"
-  | "invalid-generated-record" | "breaker-disabled"
+  | "invalid-generated-record"
   | "unknown-unit" | "incomplete-verdicts" | "label-too-long"
+  // Retired 2026-12-08 (ADR-0124): no length is refused, so nothing raises this.
   | "descriptor-too-long" | "invalid-line-span" | "cut-below-watermark"
   // A proof removal the snapshot's own bytes do not prove (PRD §6.6; chunk C4):
   // the plan claims stale or superseded, the snapshot disagrees.
@@ -33,8 +34,8 @@ export type ValidationCode =
   // An ambiguous or absent unit is refused, never guessed.
   | "unresolved-request"
   // A transient storage fault while reading the ledger during validation
-  // (ISSUE-313). Not a plan defect: it never counts on the breaker streak, so
-  // a storage blip cannot quiet the judge as if a bad plan were submitted.
+  // (ISSUE-313). Not a plan defect: a storage blip must never be read as a
+  // malformed plan.
   | "ledger-io";
 
 export interface ValidationIssue {
@@ -44,9 +45,18 @@ export interface ValidationIssue {
   readonly nodeId: NodeId | null;
   readonly detail: string;
 }
-export interface BreakerState {
-  readonly consecutiveValidationFailures: 0 | 1 | 2;
-  readonly disabled: boolean;
+/**
+ * One decision row the pass read and did not apply (ADR-0131). A row is here
+ * for one of two reasons: its answer keeps the unit whole — a `keeplines`
+ * naming every line is a keep — or the pass turned it into no removal at all.
+ * Neither refuses the pass: every other row still applies, and a mount writes
+ * one journal row naming this one.
+ */
+export interface UnappliedDecision {
+  readonly unitId: UnitId;
+  readonly action: string;
+  /** True when the answer keeps the unit whole; false when it reached no removal. */
+  readonly keepsWhole: boolean;
 }
 export interface RetainedCopy {
   readonly sourceRange: ByteRange;
@@ -92,8 +102,8 @@ export interface ValidatedApplication {
   readonly sessionId: SessionId;
   readonly eventId: EventId;
   readonly baseRevision: Revision;
-  readonly phase: "entry" | "at-rest";
-  readonly mode: "entry" | "append" | "rewrite" | "rehydrate" | "revert";
+  readonly phase: "at-rest";
+  readonly mode: "append" | "rewrite" | "rehydrate" | "revert";
   readonly applicationSha256: Sha256;
   readonly replacements: readonly Replacement[];
   readonly appendRecords: readonly RenderedRecord[];
@@ -113,10 +123,11 @@ export interface ValidationInput {
   readonly nowMs: number;
 }
 export type ValidationResult =
-  | { readonly ok: true; readonly application: ValidatedApplication; readonly breaker: BreakerState }
-  | { readonly ok: false; readonly issues: readonly ValidationIssue[]; readonly breaker: BreakerState };
+  | { readonly ok: true; readonly application: ValidatedApplication;
+      /** The decision rows the pass applied nothing for; absent when there are none. */
+      readonly unapplied?: readonly UnappliedDecision[] }
+  | { readonly ok: false; readonly issues: readonly ValidationIssue[] };
 export interface GuardOptions {
   readonly ledger: Ledger;
-  readonly initialState: BreakerState;
 }
 export type { Guard } from "./guard.js";

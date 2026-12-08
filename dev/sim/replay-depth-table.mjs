@@ -45,16 +45,17 @@
  * THE ASKS. `legacyBulkAsk` is the pre-ISSUE-508 bulk table ask (fork frame +
  * `nokeepall` contract + table + closing line). It is the bytes the runs sent:
  * verified byte-equal to the frozen rig build's `tableAsk` for the first moment
- * while this file was written. `correctedAsk` is `entryBatchAskMessage(rows,
- * "jsonl-20-nokeepall", firstTrigger)` — 70 percent for a session's first table
+ * while this file was written. `correctedAsk` is `bulkTableAskMessage(rows,
+ * firstTrigger)` — 70 percent for a session's first table
  * ask (round 1 here), 40 percent for every later one.
  *
  * THE SEND LANE (`--transport stub|deepseek`, `--i-am-the-owner`). ONE request
  * per moment (ISSUE-510): seed messages + the run's 18 tools + the corrected
  * ask. A refused row is a recorded result, never re-asked. `stub` answers from a
  * fixed rule so this path is testable with no socket; `deepseek` reads
- * `DEEPSEEK_API_KEY` in-process from `~/.dsh/.credentials.yaml` (C:\Users\<user>\
- * or C:\Users\<user>\), never prints or exports it, and requires `--token-grant` and
+ * `DEEPSEEK_API_KEY` in-process from `~/.dsh/.credentials.yaml` (under
+ * `C:\Users\<user>\`, the second device uses the same shape), never prints or
+ * exports it, and requires `--token-grant` and
  * `--kill-ms`. The kill timer arms before any input is read; the send lane
  * re-checks EVERY offline gate first and refuses to send when any fails.
  *
@@ -69,7 +70,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_CONFIG, EpisodeTracker, UnitTracker, byteRangeForLines, entryBatchAskMessage,
+  DEFAULT_CONFIG, EpisodeTracker, UnitTracker, bulkTableAskMessage, byteRangeForLines,
   estimatePassTokens, isRefusedPruneAnchor, planPrunePass, pruneAskFinalLineOf,
   pruneAskSystemPromptOf, readJsonl20NoKeepallAnswer, renderPruneAskTable, sha256Sync,
   wireRequestHash,
@@ -170,6 +171,9 @@ export function foldSurface(sessionRows, cut = Number.POSITIVE_INFINITY) {
  * shipped function).
  */
 export function messageTextOf(content) {
+  // A plain string body is one text part, the shape `wire-request.ts` also
+  // accepts; the fork carries it as the turn's text (ISSUE-566).
+  if (typeof content === 'string') return { text: content, dropped: 0 };
   if (!Array.isArray(content)) return { text: '', dropped: 0 };
   const parts = [];
   let dropped = 0;
@@ -195,7 +199,19 @@ export function messageTextOf(content) {
   return { text: parts.join(''), dropped };
 }
 
-const SEED_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
+/**
+ * True when a message's RAW content is empty, the shape the shipped surface
+ * projection skips for `system`, `developer` and `assistant` (ISSUE-891): the
+ * host's `deriveEventMessage` projects such a node to no model message. It
+ * reads the content as the host wrote it, never the joined seed text; a `user`
+ * or `tool` turn is never skipped. Exported so the expanded-ask lane applies
+ * the same rule instead of copying it.
+ */
+export function isRawEmptyContent(content) {
+  if (Array.isArray(content)) return content.length === 0;
+  if (typeof content === 'string') return content.length === 0;
+  return content === undefined || content === null;
+}
 
 /** Main's seed wire from a surface: `{system: '', tools, messages}`. */
 export function seedWireOf(sessionRows, surface, tools) {
@@ -212,12 +228,20 @@ export function seedWireOf(sessionRows, surface, tools) {
       messages.push({ role: 'tool', text: read.text });
       continue;
     }
+    // ISSUE-891: the shipped `surfaceWire` maps `developer/message` too, so a
+    // raw-empty developer node is a silent skip and a non-empty one is a
+    // counted dropped message (the fork cannot carry the role).
     const role = row.type === 'user/message' ? 'user'
       : row.type === 'system/message' ? 'system'
-        : row.type === 'assistant/message' ? 'assistant' : null;
-    if (role === null || !SEED_ROLES.has(role)) { droppedMessages += 1; continue; }
+        : row.type === 'assistant/message' ? 'assistant'
+          : row.type === 'developer/message' ? 'developer' : null;
+    if (role === null) { droppedMessages += 1; continue; }
     const data = isRecord(row.data) ? row.data : {};
     const message = role === 'user' ? data : isRecord(data.message) ? data.message : {};
+    // ISSUE-891: a raw-empty system/developer/assistant node is the host's own
+    // delete idiom and projects to no model message; a user node is kept always.
+    if (role !== 'user' && isRawEmptyContent(message.content)) continue;
+    if (role === 'developer') { droppedMessages += 1; continue; }
     const read = messageTextOf(message.content);
     droppedBlocks += read.dropped;
     messages.push({ role, text: read.text });
@@ -247,6 +271,10 @@ export function entryRowsOfPlan(rows) {
       ...(isRefusedPruneAnchor(anchor)
         ? { anchorLines: [], anchorRefusal: anchor.refusal }
         : { anchorLines: anchor.anchors }),
+      // A scope row passes its `rowDetail` through so the renderer prints
+      // `(turn T step S)`; a result row carries none and keeps `(call #n)`
+      // (ADR-0079, core's `anchorOf`).
+      ...(anchor.rowDetail === undefined ? {} : { rowDetail: anchor.rowDetail }),
       lineCount: lineCountOf(row.unit) ?? 0,
     };
   });
@@ -261,7 +289,7 @@ export function legacyBulkAsk(rows, grammar = BULK_GRAMMAR) {
 
 /** The corrected ask: the shipped three-piece `jsonl-20-nokeepall` message. */
 export function correctedAsk(rows, firstTrigger) {
-  return entryBatchAskMessage(entryRowsOfPlan(rows), 'jsonl-20-nokeepall', firstTrigger);
+  return bulkTableAskMessage(entryRowsOfPlan(rows), firstTrigger);
 }
 
 /** Freed bytes of a partial keep over the unit's own line-addressed slice. */
@@ -315,7 +343,7 @@ function hashFile(file) {
   return sha256Sync(fs.readFileSync(file));
 }
 
-function loadRun(root, run) {
+export function loadRun(root, run) {
   const journalPath = path.join(root, run, 'evidence', 'racoons', 'cremator-events.jsonl');
   if (!fs.existsSync(journalPath)) throw new Error(`journal absent: ${journalPath}`);
   const journal = fs.readFileSync(journalPath, 'utf8').trim().split(/\r?\n/).map((line, at) => {
@@ -344,7 +372,7 @@ function loadRun(root, run) {
   };
 }
 
-function planCutOf(sessionRows, atMs) {
+export function planCutOf(sessionRows, atMs) {
   let cut = -1;
   for (const row of sessionRows) {
     if (row.seq !== undefined && typeof row.time === 'number' && row.time <= atMs) {
@@ -354,7 +382,7 @@ function planCutOf(sessionRows, atMs) {
   return cut;
 }
 
-function findRecordAfter(journal, from, kind, round) {
+export function findRecordAfter(journal, from, kind, round) {
   for (let i = from; i < journal.length; i += 1) {
     const rec = journal[i];
     if (rec.kind === kind && rec.round === round) return { rec, line: i + 1 };

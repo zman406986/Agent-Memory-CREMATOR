@@ -7,7 +7,7 @@ import {
 import type { EnginePreparedEvent } from './journal.js';
 import type { TranscriptTelemetry } from './telemetry.js';
 
-type ApplicationOutcome = Pick<EngineResult, 'status' | 'intentId' | 'receipt' | 'committed'>;
+type ApplicationOutcome = Pick<EngineResult, 'status' | 'intentId' | 'receipt' | 'committed' | 'reason'>;
 
 interface CommitRead {
   /** True only when this pass's own call landed the wire write. */
@@ -65,17 +65,16 @@ async function readCommit(
 
 export async function applyApplication(
   options: EngineOptions, telemetry: TranscriptTelemetry, application: ValidatedApplication,
-  noticeRecordId: string | null = null,
 ): Promise<ApplicationOutcome> {
   // Metadata precedes prepare, which durably writes archive bytes before host mutation.
-  await recordCandidate(options.ledger, application, noticeRecordId);
+  await recordCandidate(options.ledger, application);
   const intent = await options.ledger.prepare(structuredClone(application));
   if (intent.sessionId !== application.sessionId || intent.eventId !== application.eventId
     || intent.baseRevision !== application.baseRevision
     || intent.applicationSha256 !== application.applicationSha256) {
     throw new Error('Prepared intent does not match the validated application');
   }
-  const prepared = await recordPrepared(options.ledger, intent, application, noticeRecordId);
+  const prepared = await recordPrepared(options.ledger, intent, application);
   let outcome: Awaited<ReturnType<EngineOptions['port']['apply']>>;
   try {
     outcome = await options.port.apply(structuredClone({ intent, application }));
@@ -85,6 +84,9 @@ export async function applyApplication(
   let status: ApplicationOutcome['status'] = 'recovery-pending';
   let receipt: ApplicationOutcome['receipt'] = null;
   let committed = false;
+  // The port's own word for a refusal (ISSUE-824): set only when the port
+  // answered `not-applied`, so the caller's journal can name it.
+  let reason: ApplicationOutcome['reason'];
   if (outcome.status === 'applied' && receiptMatches(prepared, outcome.receipt)) {
     const read = await readCommit(options.port, intent, prepared);
     committed = read.committed;
@@ -110,13 +112,20 @@ export async function applyApplication(
       } catch { /* Confirm a missing abandonment through receipt lookup. */ }
     }
   } else if (outcome.status === 'not-applied') {
+    // A port that keeps its own refusal names the plan's code and the node it
+    // refused (ISSUE-638), so the durable record does not collapse every host
+    // refusal to `host-error`. Additive: a port without `refusal` writes the
+    // reason-only event this branch always wrote.
+    const refusal = options.port.refusal?.() ?? null;
     try {
       await options.ledger.append({
         kind: 'abandoned', sessionId: intent.sessionId, intentId: intent.intentId,
         eventKey: `engine-abandoned:${intent.intentId}`, atMs: options.clock.nowMs(),
         reason: outcome.reason,
+        ...(refusal === null ? {} : { code: refusal.code, detail: refusal.detail }),
       });
       status = 'unchanged';
+      reason = outcome.reason;
     } catch { /* Confirm a missing abandonment through receipt lookup. */ }
   }
   const measurements = applicationMeasurements(application);
@@ -130,5 +139,6 @@ export async function applyApplication(
     sealedEpisodeIds: status === 'applied' ? application.sealedEpisodeIds : [],
   });
   return { status, intentId: intent.intentId, receipt, committed,
+    ...(reason === undefined ? {} : { reason }),
     ...(status === 'applied' ? { removedBytes: measurements.removedBytes } : {}) };
 }

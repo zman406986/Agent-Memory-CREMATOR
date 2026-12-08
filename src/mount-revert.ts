@@ -21,10 +21,18 @@
  * transcript it holds. The formulas are repeated here (a runtime import of
  * `plugin.ts` would be a cycle); `mount-revert.test.ts` pins them against
  * `surfaceTranscript` so the pair cannot drift.
+ *
+ * A copy a stored rebuild landed is named by the node it copied (ISSUE-691):
+ * the transcript fold reads the session's copy map, so the seam reads the same
+ * map (`copyOriginBySeq`, handed in by the mount). Before it did, a copied
+ * message carried two ids — the origin's seq in the transcript, its own on
+ * this surface — and the port refused every later apply as `stale-revision`
+ * (ISSUE-820).
  */
 import type { DshContentBlock, DshRevertSession, DshSurfaceNode,
   DshSurfaceType } from './revert.js';
 import type { DshMountEvent, DshMountSession } from './plugin.js';
+import { resolvedOriginSeq } from './rebuild-plan.js';
 
 const SURFACE_TYPES: ReadonlySet<string> = new Set([
   'system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result',
@@ -34,11 +42,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** The port's transcript identity for one surface event. */
-function nodeIdOf(sessionId: string, seq: number, type: string, callId: string): string {
+/**
+ * The port's transcript identity for one surface event. A message is named by
+ * the seq it stands for: its own, or for a landed copy the seq of the node it
+ * copied (`resolvedOriginSeq`, the one definition `surfaceTranscript` reads).
+ * A tool result is named by its call, so a copy keeps its id with no map.
+ */
+function nodeIdOf(sessionId: string, seq: number, type: string, callId: string,
+  copyOriginBySeq?: ReadonlyMap<number, number>): string {
   return type === 'tool/result'
     ? `dsh:${sessionId}:result:${callId}`
-    : `dsh:${sessionId}:message:${String(seq)}`;
+    : `dsh:${sessionId}:message:${String(resolvedOriginSeq(seq, copyOriginBySeq))}`;
 }
 
 /** The call id on a tool result, from either host spelling (`plugin.ts` `callIdOf`). */
@@ -80,19 +94,20 @@ function blocksOf(type: string, data: Readonly<Record<string, unknown>>): DshCon
  * a non-surface type, and a `tool/result` that names no call (the projection
  * cannot pair it, so it never becomes a transcript item either).
  */
-function surfaceNodeOf(sessionId: string, event: DshMountEvent): DshSurfaceNode | null {
+function surfaceNodeOf(sessionId: string, event: DshMountEvent,
+  copyOriginBySeq?: ReadonlyMap<number, number>): DshSurfaceNode | null {
   if (!SURFACE_TYPES.has(event.type)) return null;
   const type = event.type as DshSurfaceType;
   const data = isRecord(event.data) ? event.data : {};
   if (type !== 'tool/result') {
-    return { id: nodeIdOf(sessionId, event.seq, type, ''), seq: event.seq, type,
+    return { id: nodeIdOf(sessionId, event.seq, type, '', copyOriginBySeq), seq: event.seq, type,
       blocks: blocksOf(type, data), data };
   }
   const callId = callIdOf(data);
   // A result with no call id cannot be paired with its call, so the port's
   // transcript projection skips it too; the surface must agree.
   if (callId === null) return null;
-  return { id: nodeIdOf(sessionId, event.seq, type, callId), seq: event.seq, type,
+  return { id: nodeIdOf(sessionId, event.seq, type, callId, copyOriginBySeq), seq: event.seq, type,
     blocks: blocksOf(type, data), callId, data };
 }
 
@@ -102,14 +117,18 @@ function surfaceNodeOf(sessionId: string, event: DshMountEvent): DshSurfaceNode 
  * shorter surface would apply a plan to the wrong nodes. It throws instead, and
  * `port.applyRevert` turns that into `not-applied`/`host-error` before any
  * append.
+ *
+ * `copyOriginBySeq` is read at each call, so a block that lands between two
+ * applies is seen by the next one; an absent map names every node by its own seq.
  */
-function surfaceOf(session: DshMountSession, sessionId: string): readonly DshSurfaceNode[] {
+function surfaceOf(session: DshMountSession, sessionId: string,
+  copyOriginBySeq?: ReadonlyMap<number, number>): readonly DshSurfaceNode[] {
   const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : [];
   const surface: DshSurfaceNode[] = [];
   for (const seq of nodes) {
     const event = session.eventAt?.(seq);
     if (event === undefined) throw new Error(`racoons: the host surface names no event at seq ${String(seq)}`);
-    const node = surfaceNodeOf(sessionId, event);
+    const node = surfaceNodeOf(sessionId, event, copyOriginBySeq);
     if (node !== null) surface.push(node);
   }
   return surface;
@@ -120,14 +139,18 @@ function surfaceOf(session: DshMountSession, sessionId: string): readonly DshSur
  * honour it. `eventAt` and a numeric `seq` are load-bearing: `nextSeq` bounds
  * every span (dsh's `seq === log.length`), and a surface read without
  * `eventAt` could only guess the nodes the plan must name.
+ *
+ * `copyOriginBySeq` is the session's own copy map (ISSUE-691), read live: the
+ * mount hands the entry's map, which each landing block writes before its rows.
  */
-export function revertSessionFromHost(session: DshMountSession | undefined): DshRevertSession | null {
+export function revertSessionFromHost(session: DshMountSession | undefined,
+  copyOriginBySeq?: ReadonlyMap<number, number>): DshRevertSession | null {
   if (session === undefined) return null;
   if (typeof session.append !== 'function' || typeof session.eventAt !== 'function'
     || typeof session.seq !== 'number' || !Array.isArray(session.surface?.nodes)) return null;
   const sessionId = session.id;
   return {
-    surface: () => surfaceOf(session, sessionId),
+    surface: () => surfaceOf(session, sessionId, copyOriginBySeq),
     nextSeq: () => session.seq ?? 0,
     append: (type, data, intent) => ({ seq: session.append(type, data, { ...intent }).seq }),
   };

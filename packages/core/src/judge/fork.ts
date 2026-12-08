@@ -113,13 +113,13 @@ export class ForkError extends Error {
 
 const MESSAGES: Readonly<Record<ForkErrorCode, string>> = {
   "seed-hash-mismatch":
-    "The fork's seed bytes do not hash to main's last sent wire request.",
-  "system-hash-drift": "The fork's system bytes changed after the seed.",
-  "tools-hash-drift": "The fork's tool list changed after the seed.",
+    "The fork's copied-start bytes do not hash to main's last sent request.",
+  "system-hash-drift": "The fork's system bytes changed after the copied start.",
+  "tools-hash-drift": "The fork's tool list changed after the copied start.",
   "message-hash-drift": "A fork message changed after it was appended.",
   "role-conflict":
     "A fork refuses a second assistant turn in a row; a user ask after a user turn is legal.",
-  "invalid-message": "A fork message carries a known role and string text.",
+  "invalid-message": "A fork message has a known role and string text.",
 };
 
 /** The fixed message for a refusal code, so a second seam quotes the same text. */

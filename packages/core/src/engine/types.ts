@@ -1,7 +1,7 @@
 import type { RacoonsConfig } from '../config.js';
 import type { Guard } from '../guard/guard.js';
 import type { ValidationResult, ValidatedApplication } from '../guard/types.js';
-import type { ApplyReceipt, Ledger, PreparedIntent } from '../ledger/types.js';
+import type { ApplyReceipt, Ledger, PreparedIntent, ReceiptField } from '../ledger/types.js';
 import type { Meter } from '../meter/meter.js';
 import type { PrunePassApplication } from '../prune/pass-merge.js';
 import type { RevertPlan } from '../revert/types.js';
@@ -9,52 +9,16 @@ import type { Rule } from '../rules/types.js';
 import type { EventId, IntentId, LineRange, SessionId, UnitId } from '../types/identity.js';
 import type { CapabilityFlags, Clock, SessionSnapshot, ToolResultNode } from '../types/transcript.js';
 import type { TelemetrySink } from '../types/telemetry.js';
-import type { EntryAnswer } from '../verdicts/entry-wire.js';
 
 export type {
   ForcedLossObservation, HarnessObservation, TelemetryBase, TelemetryEvent, TelemetrySink,
 } from '../types/telemetry.js';
 
 /**
- * The mount's stamp on an answered entry event (ISSUE-056 design §1 "Stamp
- * (N20)"). `answeredInRound` is literally 0: the entry round is never minted by
- * a gate, so an entry answer cannot collide with a gate round. `unitId` is
- * `unitIdFor` of the incoming whole-result unit, and the guard re-derives it
- * from the snapshot's own bytes — a stamp naming another unit is a refusal, not
- * a hint (C5).
- */
-export interface EntryStamp {
-  readonly unitId: UnitId;
-  readonly answeredInRound: 0;
-}
-
-/**
  * An at-rest decision point. `revisit` is the full pass: all live content goes
  * to the agent in one structured sweep (PRD §6.5), well before pressure.
  */
 export type EngineInput =
-  | {
-      readonly kind: 'entry';
-      readonly eventId: EventId;
-      readonly result: ToolResultNode;
-      /**
-       * The agent's answer to the entry ask (ISSUE-056; ADR-0022 §3). Absent on
-       * a below-bar result and on every refusal, where the result lands whole
-       * and nothing is planned: core never invents a decision (ADR-0020/0022).
-       * When present, `planApplication` plans through `planEntryShape` and
-       * `options.rules` does not see the event.
-       */
-      readonly answer?: EntryAnswer;
-      /**
-       * The raw answer text the mount received, carried beside the answer so
-       * the journal can record what the agent actually wrote (design §1
-       * "Stamp (N20)"; C10 joins on it). Never parsed here: `answer` is the
-       * parsed form, and a text with no answer is a refusal that lands whole.
-       */
-      readonly answerText?: string;
-      /** The mount's stamp; required in practice whenever `answer` is present. */
-      readonly stamp?: EntryStamp;
-    }
   | {
       readonly kind: 'at-rest';
       readonly eventId: EventId;
@@ -81,8 +45,12 @@ export type EngineInput =
        * denominator the one-half trigger is measured against (ADR-0009). The
        * removals are already decided, so nothing is re-planned from it; it is
        * carried so the event says what window the pass reviewed.
+       *
+       * `null` is the unknown-window pass (ADR-0130): a manual pass runs without
+       * a reported window, and the removals it decided are re-derived from the
+       * snapshot's bytes exactly as before.
        */
-      readonly window: number;
+      readonly window: number | null;
     }
   // Manual forget (PRD §6.2; ISSUE-045 chunk C1): the human names a path and
   // line ranges, core resolves them to the one unit that holds them. It is its
@@ -108,7 +76,7 @@ export interface ForgetRequest {
    */
   readonly source: string;
   readonly ranges: readonly LineRange[];
-  /** An optional short topic label for the receipt; null ships the floor line. */
+  /** An optional short description in the tombstone; null ships the floor line. */
   readonly label: string | null;
 }
 
@@ -176,6 +144,12 @@ export interface ReceiptConflict {
   readonly intentId: IntentId;
   /** The host answer that contradicts the ledger's `applied` receipt (R4). */
   readonly host: 'applied' | 'not-applied';
+  /**
+   * The receipt field that failed the shape check, when the row names one
+   * (ISSUE-913). Absent on the ledger-vs-host comparison rows, whose two
+   * receipts may differ in any field.
+   */
+  readonly field?: ReceiptField;
 }
 
 export interface ApplicationPort {
@@ -190,6 +164,14 @@ export interface ApplicationPort {
    */
   commit?(): boolean;
   lookupReceipt(intentId: IntentId): Promise<ReceiptLookup>;
+  /**
+   * The refusal the last `apply` answered, when the port keeps one. The engine
+   * writes its `code` and `detail` into the `abandoned` event, so a refusal a
+   * port calls `node-missing` is not collapsed to the core's three `reason`
+   * words in the durable record. Additive: a port without this method keeps the
+   * reason-only event.
+   */
+  refusal?(): { readonly code: string; readonly detail: string } | null;
 }
 
 /**
@@ -205,7 +187,6 @@ export interface ReceiptReadFailure {
 export interface CommittedState {
   readonly sealedEpisodeIds: readonly string[];
   readonly events: Map<string, ApplyReceipt | null>;
-  readonly notices: Set<string>;
   readonly blocked: boolean;
   readonly conflicts: readonly ReceiptConflict[]; // R4 journal input
   readonly unread: readonly ReceiptReadFailure[]; // a throw is not a conflict
@@ -229,7 +210,7 @@ export interface PassInvalidation {
 }
 
 export interface EngineResult {
-  readonly status: 'unchanged' | 'applied' | 'rejected' | 'disabled' | 'recovery-pending';
+  readonly status: 'unchanged' | 'applied' | 'rejected' | 'recovery-pending';
   readonly intentId: IntentId | null;
   readonly receipt: ApplyReceipt | null;
   /**
@@ -246,6 +227,14 @@ export interface EngineResult {
    * applied result; absent on every other status, never a zero claim.
    */
   readonly removedBytes?: number;
+  /**
+   * Why the port did not apply the application it was handed (ISSUE-824): the
+   * same word the ledger's `abandoned` row names, on an `unchanged` result only.
+   * Present only when the port positively refused (`not-applied`). An
+   * `unchanged` with nothing to remove carries no reason, and neither does an
+   * `unknown` outcome, which proves nothing.
+   */
+  readonly reason?: Extract<ApplyResult, { status: 'not-applied' }>['reason'];
   readonly validation: ValidationResult | null;
   /**
    * The write invalidation the pass planned against; `null` when the pass

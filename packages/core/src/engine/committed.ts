@@ -18,7 +18,6 @@ export async function committedState(
 ): Promise<CommittedState> {
   const sealed = new Set<string>();
   const events = new Map<string, ApplyReceipt | null>();
-  const notices = new Set<string>();
   const conflicts: ReceiptConflict[] = [];
   // A lookup that throws is the host failing to answer, not refusing: it blocks
   // and is named, because a silent block gives the operator no reason (ADR-0065).
@@ -90,12 +89,11 @@ export async function committedState(
       const committed = lookup.status === 'applied' ? lookup.receipt : receipt;
       events.set(details.intent.eventId, committed);
       for (const id of details.sealedEpisodeIds) sealed.add(id);
-      if (details.noticeRecordId !== null) notices.add(details.noticeRecordId);
     } catch (error: unknown) {
       blocked = true;
       unread.push({ intentId: event.intentId,
-        message: error instanceof Error ? error.message : 'the receipt read failed' });
+        message: error instanceof Error ? error.message : 'the applied record read failed' });
     }
   }
-  return { sealedEpisodeIds: [...sealed], events, notices, blocked, conflicts, unread };
+  return { sealedEpisodeIds: [...sealed], events, blocked, conflicts, unread };
 }

@@ -33,13 +33,14 @@
  *   - a unit is tabled only after an already-sent request carried its node
  *     (`seenNodeIds`, ADR-0054 decision 7);
  *   - a unit this session permanently settled is never tabled again (an
- *     answered `forgetall`, or a refused row whose one re-ask was refused
- *     again); a unit answered `keepall` is released and re-tabled at a later
- *     crossing (ADR-0050 decision 3);
+ *     answered `forgetall`, or a refused row, which keeps its claim through its
+ *     one correction turn); a unit answered `keepall` is released and re-tabled
+ *     at a later crossing (ADR-0050 decision 3);
  *   - orphan results (no call part) are skipped, because the derivation refuses
  *     exactly them as `tool-pair-split` (ISSUE-269);
- *   - the three retention rules skip a recall answer, an error/cancelled result,
- *     and a result contained in another live result (ISSUE-259).
+ *   - the two retention rules skip an error/cancelled result and a result
+ *     contained in another live result (ISSUE-259). A recall answer is a normal
+ *     tool result (ADR-0118): it is tabled like any other result.
  *
  * There is no row cap: every eligible unit rides the one table (ADR-0060
  * §Amendment 2026-11-16).
@@ -51,13 +52,13 @@
  */
 
 import {
-  DEFAULT_CONFIG, EpisodeTracker, UnitTracker, entryBatchAskMessage,
-  isRefusedPruneAnchor, planPrunePass, readJsonl20NoKeepallAnswer,
+  DEFAULT_CONFIG, EpisodeTracker, UnitTracker, bulkTableAskMessage,
+  isRefusedPruneAnchor, planPrunePass, pruneCorrectionMessage, readJsonl20NoKeepallAnswer,
 } from '@cremator/core';
 import type {
-  DedupeClasses, EntryAnswer, EntryBatchRow, Episode, Jsonl20RowRefusalCode, NodeId,
-  PruneAnswerRefusalCode, PruneAnswerRow, PruneAskRow, PruneCallFacts, PrunePassPlan,
-  ProcessingUnit, SessionSnapshot, ToolResultNode, UnitId, WireAnswer, WireStamp,
+  BulkTableRow, DedupeClasses, EntryAnswer, Episode, Jsonl20RowRefusalCode, NodeId,
+  PruneAnswerRefusalCode, PruneAnswerRow, PruneAskRow, PruneCallFacts, PruneCorrectionReason,
+  PrunePassPlan, ProcessingUnit, SessionSnapshot, ToolResultNode, UnitId, WireAnswer, WireStamp,
 } from '@cremator/core';
 import {
   opencodeBankedRemovalOf, opencodeLiveResults, opencodeRetentionOf,
@@ -84,6 +85,16 @@ export type OpencodeAskGrammar = typeof OPENCODE_ASK_GRAMMAR;
  * that was sent, not an adapter label.
  */
 export const OPENCODE_ASK_PROMPT_GRAMMAR = 'jsonl-20-nokeepall';
+
+/**
+ * Which snapshot kinds a pass tables (ADR-0079; ISSUE-717). `"results"` is the
+ * shipped reading: tool results only, byte for byte the pre-scope pass.
+ * `"expanded"` also tables the two scope kinds the snapshot declares — one
+ * `tool-call-arguments` node per call and one `assistant-reasoning` node per
+ * message — whose verdicts core judges and withholds (`apply: "withheld"`),
+ * never applies on its own. Opt-in by name; never the default.
+ */
+export type OpencodeAskScope = 'results' | 'expanded';
 
 /** The slice of the mount's port the ask needs: the snapshot projection. */
 export interface OpencodeAskPort {
@@ -116,9 +127,15 @@ export interface OpencodeAskDropped {
   readonly asked: number;
   /** A unit whose tool-call part is absent; the apply derivation refuses it. */
   readonly orphan: number;
-  /** A result the `necromancy` tool produced (ISSUE-259). */
-  readonly recallAnswer: number;
-  /** A unit whose exact result text is a proper substring of another live result. */
+  /**
+   * A unit whose exact result text is a proper substring of another live result.
+   *
+   * The retired `recallAnswer` counter (a result the `necromancy` tool produced)
+   * is gone from this schema: ADR-0118 makes a recall answer an ordinary tool
+   * result, so no unit is dropped for it. A stored older `ask` line still reads
+   * its `dropped.recallAnswer` field; the journal record is an open object, and
+   * the field is simply no longer written.
+   */
   readonly contained: number;
   /** A result whose envelope is an error or a cancelled tool (ISSUE-269). */
   readonly errorResult: number;
@@ -188,6 +205,12 @@ export interface OpencodeAskInput {
    * be enabled, never silently on.
    */
   readonly classes?: DedupeClasses;
+  /**
+   * Which snapshot kinds this fire tables (`OpencodeAskScope`). Absent means
+   * `"results"`, today's pass; the mount wires its own option in a later
+   * ticket, so the expanded scope is never silently on (ISSUE-717).
+   */
+  readonly scope?: OpencodeAskScope;
   /**
    * The ledger's applied plans, when the caller has them. A unit one of them
    * already banked (and the array does not place after a restore) is not
@@ -306,6 +329,7 @@ export function buildOpencodeAskBatch(input: OpencodeAskInput): OpencodeAskBatch
     messages: input.messages,
     round,
     ...(input.classes === undefined ? {} : { classes: input.classes }),
+    ...(input.scope === undefined ? {} : { scope: input.scope }),
   });
   if (plan === null) return null;
   const nodes: ToolResultNode[] = [];
@@ -329,7 +353,7 @@ export function buildOpencodeAskBatch(input: OpencodeAskInput): OpencodeAskBatch
   const asked = input.askedUnitIds ?? new Set<UnitId>();
   const seen = input.seenNodeIds;
   const dropped = {
-    subFloor: 0, unseen: 0, asked: 0, orphan: 0, recallAnswer: 0, contained: 0,
+    subFloor: 0, unseen: 0, asked: 0, orphan: 0, contained: 0,
     errorResult: 0, l1Removed: plan.l1.removals.length,
     dedupeRemoved: plan.dedupe.removals.length,
   };
@@ -351,8 +375,7 @@ export function buildOpencodeAskBatch(input: OpencodeAskInput): OpencodeAskBatch
     if (node !== undefined && !callIds.has(node.callId)) { dropped.orphan += 1; continue; }
     const retention = opencodeRetentionOf(row.unit.nodeId, live);
     if (retention !== null) {
-      if (retention.code === 'recall-answer-retained') dropped.recallAnswer += 1;
-      else if (retention.code === 'error-result-retained') dropped.errorResult += 1;
+      if (retention.code === 'error-result-retained') dropped.errorResult += 1;
       else dropped.contained += 1;
       continue;
     }
@@ -387,6 +410,7 @@ export function buildOpencodePassPlan(input: {
   readonly messages: readonly OpencodeMessage[];
   readonly round: number;
   readonly classes?: DedupeClasses;
+  readonly scope?: OpencodeAskScope;
 }): PrunePassPlan | null {
   if (!Number.isSafeInteger(input.round) || input.round < 1) {
     throw new RangeError('cremator: the pass needs a positive round ordinal');
@@ -396,9 +420,17 @@ export function buildOpencodePassPlan(input: {
     if (node.kind !== 'tool-result') continue;
     nodes.push(node);
   }
+  const scope = input.scope ?? 'results';
+  const scopeNodes = input.snapshot.scopeNodes;
+  // The tracker cuts scope units whenever the snapshot declares them, so the
+  // default scope hands it the snapshot without them: no scope unit is minted
+  // and the pass stays byte for byte today's (ISSUE-717; design §5). The
+  // floor is the same product bar for every kind (ADR-0088 decision 10).
   const units = new UnitTracker({
     sessionId: input.sessionId, barBytes: OPENCODE_ASK_FLOOR_BYTES,
-  }).units(input.snapshot);
+  }).units(scope === 'expanded'
+    ? input.snapshot
+    : { ...input.snapshot, ...(scopeNodes === undefined ? {} : { scopeNodes: [] }) });
   if (units.length === 0) return null;
   const episodes: readonly Episode[] = new EpisodeTracker({
     noNewPathSteps: DEFAULT_CONFIG.thresholds.episodeNoNewPathSteps,
@@ -416,6 +448,10 @@ export function buildOpencodePassPlan(input: {
     callFacts: callFactsOf(input.messages, input.sessionId),
     round: input.round,
     classes: input.classes ?? {},
+    // The expanded scope hands the pass the declared scope nodes (ADR-0079):
+    // core already cut their units above, and its row builder quotes each
+    // one's own node. The default scope passes none, so no scope row exists.
+    ...(scope === 'expanded' && scopeNodes !== undefined ? { scopeNodes } : {}),
     // The label names the grammar the prompt actually states (ISSUE-522): the
     // entry `jsonl-20-nokeepall` message below, whose reader refuses a literal
     // `keepall` and normalizes a whole-range `keeplines` to a clean `keepall`.
@@ -437,7 +473,26 @@ export function buildOpencodePassPlan(input: {
 export function askPromptOf(
   rows: readonly PruneAskRow[], firstTrigger = true,
 ): string {
-  return entryBatchAskMessage(entryRowsOf(rows), OPENCODE_ASK_PROMPT_GRAMMAR, firstTrigger);
+  return bulkTableAskMessage(entryRowsOf(rows), firstTrigger);
+}
+
+/**
+ * The ONE correction turn's exact user turn (ADR-0022 §6; ADR-0119 decision 2;
+ * ISSUE-1272). It is core's `pruneCorrectionMessage` in this lane's own
+ * `jsonl-20-nokeepall` grammar — the bytes `src/prune-retry.ts` sends on dsh —
+ * so the refused rows keep their indices and their `[L line(s)]` shape, the
+ * message states why each previous answer could not be applied, and the reply is
+ * read by the same line reader the table used. A row this turn refuses again is
+ * final; there is no third ask.
+ */
+export function askCorrectionPromptOf(
+  rows: readonly PruneAskRow[],
+  totalRows: number,
+  reasons: readonly PruneCorrectionReason[],
+): string {
+  return pruneCorrectionMessage({
+    refused: rows, totalRows, reasons, grammar: OPENCODE_ASK_PROMPT_GRAMMAR,
+  });
 }
 
 /**
@@ -448,7 +503,7 @@ export function askPromptOf(
  * and the line count is the unit's own `L` (`0` for a zero-line unit, which the
  * shared label writes as `[0 lines]`, exactly as the prune renderer does).
  */
-function entryRowsOf(rows: readonly PruneAskRow[]): readonly EntryBatchRow[] {
+function entryRowsOf(rows: readonly PruneAskRow[]): readonly BulkTableRow[] {
   return rows.map(row => {
     const anchor = row.anchor;
     const count = lineCountOf(row.unit);
@@ -461,6 +516,8 @@ function entryRowsOf(rows: readonly PruneAskRow[]): readonly EntryBatchRow[] {
         ? { anchorLines: [], anchorRefusal: anchor.refusal }
         : { anchorLines: anchor.anchors }),
       lineCount: count ?? 0,
+      // ADR-0123: a read whose file a later call wrote keeps its row and says so.
+      ...(row.changedSinceRead === true ? { changedSinceRead: true } : {}),
     };
   });
 }

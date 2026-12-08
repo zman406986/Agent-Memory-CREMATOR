@@ -1,6 +1,6 @@
 {
   "name": "cremator-opencode",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "private": false,
   "license": "Apache-2.0",
   "type": "module",
@@ -63,16 +63,20 @@
   },
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && npm run build:gui",
+    "build:gui": "vite build --config vite.gui.config.ts",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
-    "@cremator/core": "^0.1.3"
+    "@cremator/core": "^0.2.0"
   },
   "devDependencies": {
     "@opencode/ai": "2.4.0",
     "@opencode/plugin": "2.4.0",
-    "@opencode/schema": "2.4.0"
+    "@opencode/schema": "2.4.0",
+    "solid-js": "^1.9.20",
+    "vite": "^7.3.8",
+    "vite-plugin-solid": "^2.11.17"
   }
 }

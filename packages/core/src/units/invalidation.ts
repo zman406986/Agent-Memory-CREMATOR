@@ -1,10 +1,10 @@
 import type { UnitId } from "../types/identity.js";
 import type {
-  PathCoverageFact, SessionSnapshot, ToolResultNode,
+  PathCoverageFact, SessionSnapshot, ToolResultNode, TranscriptNode,
 } from "../types/transcript.js";
 import type { ProcessingUnit } from "./types.js";
 import type { PathWrite } from "./writes.js";
-import { pathWrites } from "./writes.js";
+import { pathWrites, writePathSpellings } from "./writes.js";
 
 /**
  * What a write invalidates (PRD §6.7; ISSUE-045 chunk C6).
@@ -95,6 +95,29 @@ export function hitSpellings(node: ToolResultNode): readonly string[] {
     }
   }
   return spellings;
+}
+
+/**
+ * Whether a later call wrote one of the paths this read returned (ADR-0123).
+ *
+ * The read side is its HIT spellings, the write side every spelling the write
+ * carries, matched by spelling intersection — the invalidation lane's own
+ * reading (ISSUE-339), so a read this lane calls stale is a read this predicate
+ * calls stale. A write at or before the read is already in the read's bytes and
+ * proves nothing; a failed write yields no spelling (ISSUE-328).
+ */
+export function writtenAfterRead(
+  node: ToolResultNode, index: number, nodes: readonly TranscriptNode[],
+): boolean {
+  if (!holdsFileBytes(node)) return false;
+  const read = new Set(hitSpellings(node));
+  if (read.size === 0) return false;
+  for (let at = index + 1; at < nodes.length; at += 1) {
+    const later = nodes[at];
+    if (later === undefined || later.kind !== "tool-result") continue;
+    for (const key of writePathSpellings(later)) if (read.has(key)) return true;
+  }
+  return false;
 }
 
 export function computeInvalidation(input: InvalidationInput): Invalidation {

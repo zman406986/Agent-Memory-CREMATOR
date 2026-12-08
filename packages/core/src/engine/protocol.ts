@@ -94,10 +94,16 @@ export function unitsFromWindow(
  * Records the batch against the window. The tracker rejects duplicate and
  * out-of-window verdicts; those are not protocol answers and are dropped, which
  * leaves the guard the same view the pass had.
+ *
+ * ADR-0079: withheld units are excluded from the window before the tracker sees
+ * them. Their verdicts are judged and recorded by the pass's merge, never
+ * applied, and a withheld unit reaching the planner would make the guard refuse
+ * the WHOLE pass — every tool-result removal in it lost to one scope answer.
  */
 export function judgeWindow(units: readonly ProcessingUnit[], batch: VerdictBatch): VerdictState {
+  const removable = units.filter(unit => unit.apply !== "withheld");
   const round = Number.isSafeInteger(batch.round) && batch.round >= 0 ? batch.round : 0;
-  const tracker = new VerdictTracker({ units, round });
+  const tracker = new VerdictTracker({ units: removable, round });
   for (const verdict of batch.verdicts) tracker.judge(verdict);
   return tracker.state();
 }

@@ -6,9 +6,9 @@ export interface DshParityRow {
   readonly reason?: string;
   /**
    * The file that proves a `covered` row, repo-relative. Absent on rows that
-   * predate this field. A covered row in `CHUNK_PARITY_IDS` must name one, and
-   * `parity.test.ts` refuses a path that does not exist — a claim with no test
-   * behind it is a claim of a different kind.
+   * predate this field; the `CHUNK_PARITY_IDS` rows carry one. The path is a
+   * claim, not a checked fact: no test resolves it today, so a path that no
+   * longer exists is not refused anywhere.
    */
   readonly proof?: string;
 }
@@ -26,11 +26,12 @@ export const CHUNK_PARITY_IDS = ['manual-forget', 'proof-removals',
 /** Contract coverage, not a claim that the unavailable worktree was executed or inspected. */
 export const DSH_PARITY_CHECKLIST: readonly DshParityRow[] = Object.freeze([
   { id: 'size-threshold-capping', microcompactBehaviour: 'Limit oversized result payloads.',
-    racoonsEquivalent: 'Entry-time size limiting is scrapped (ADR-0014); what replaces it is the '
-      + 'entry checkpoint ask, which fires only above the size floor.', status: 'covered' },
+    racoonsEquivalent: 'Entry-time size limiting is scrapped (ADR-0014); no rule caps a result by '
+      + 'size. Oversized content leaves only through the bulk cremation table, which asks the model '
+      + 'at the half-window mark and applies the answers it gives.', status: 'covered' },
   { id: 'deterministic-pass-order', microcompactBehaviour: 'Run deterministic selection first.',
     racoonsEquivalent: 'Engine runs configured rules in order; the defaults are Seal, Verdict, '
-      + 'EntryShape, Stale and Superseded.',
+      + 'Stale and Superseded.',
     status: 'covered' },
   { id: 'boundary-resume-marker', microcompactBehaviour: 'Keep the boundary marker as resume success evidence.',
     racoonsEquivalent: 'Round trips and M1 append applications preserve existing host records.',
@@ -46,7 +47,7 @@ export const DSH_PARITY_CHECKLIST: readonly DshParityRow[] = Object.freeze([
     racoonsEquivalent: 'Engine archives before apply; adapter recall delegates exact restoration to core.',
     status: 'covered' },
   { id: 'history-swap', microcompactBehaviour: 'Replace an existing history span atomically.',
-    racoonsEquivalent: 'The shipped port applies entry and append modes only; rewrite and rehydrate '
+    racoonsEquivalent: 'The shipped port applies append and revert modes only; rewrite and rehydrate '
       + 'are refused as unsupported.', status: 'deferred',
     reason: 'History replacement and resume rehydration are deferred to the Protocol milestone, '
       + 'which lands the checkpoint-revert seam (ADR-0007; PRD §13).' },
@@ -59,13 +60,13 @@ export const DSH_PARITY_CHECKLIST: readonly DshParityRow[] = Object.freeze([
   // PRD §6.2 "Mistakes are recoverable: manual forget, or recall by id."
   { id: 'manual-forget', microcompactBehaviour: 'Let the agent undo one of its own reads on request.',
     racoonsEquivalent: 'The additive `forget` tool resolves a path and line ranges to one held unit '
-      + 'and the mount applies it at its next boundary as one revert plus one receipt; a refused '
+      + 'and the mount applies it at its next boundary as one revert plus one tombstone; a refused '
       + 'request applies nothing.', status: 'covered',
     proof: 'test/forget-tool.test.ts' },
   // PRD §6.6 stale read / superseded read.
   { id: 'proof-removals', microcompactBehaviour: 'Drop a read the transcript itself proves wrong or '
       + 'redundant.', racoonsEquivalent: 'Core registers the stale-read and superseded-read rules; '
-      + 'both plan one `proof` op through the same revert lane a verdict uses (ADR-0018), and the '
+      + 'both plan one `proof` op through the same revert lane a model decision uses (ADR-0018), and the '
       + 'mount applies them in its at-rest pass.', status: 'covered',
     proof: 'test/prune.test.ts' },
   // PRD §6.6 "Coverage is metered in bytes per source path across all
@@ -78,7 +79,7 @@ export const DSH_PARITY_CHECKLIST: readonly DshParityRow[] = Object.freeze([
     proof: 'test/plugin.test.ts' },
   // PRD §6.7 "recall falls back to re-reading the unchanged source when the
   // ledger misses — the two-device safety rule."
-  { id: 'recall-source-fallback', microcompactBehaviour: 'Restore archived bytes after a ledger miss.',
+  { id: 'recall-source-fallback', microcompactBehaviour: 'Restore archived bytes after a backup miss.',
     racoonsEquivalent: 'Core answers a miss from the unchanged source under the manifest\'s own hash '
       + '(proven by `packages/core/test/recall-fallback.test.ts` and '
       + '`packages/core/test/recall-integrity.test.ts`); a changed file is a refusal, never a '

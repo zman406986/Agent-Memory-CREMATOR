@@ -1,7 +1,6 @@
 /**
- * The two-verdict answer gate (ISSUE-221): the one normalization both the bulk
- * `nokeepall` grammar and the entry `jsonl-20-nokeepall` grammar apply before a
- * parsed answer can reach the apply path.
+ * The two-verdict answer gate (ISSUE-221): the one normalization the bulk
+ * `nokeepall` grammar applies before a parsed answer can reach the apply path.
  *
  * The grammar offers only `forgetall` and `keeplines`, so the gate refuses every
  * other action the wire can carry. Those actions are not the subject of a
@@ -21,12 +20,18 @@
  * Left as a `keeplines` it would reach the apply path as a both-ends plan that
  * keeps every line, which is the one shape that lane refuses.
  *
- * A `keeplines` span outside the row's own `1..L` is refused, never applied.
- * The count `L` is the one the ask showed; a span past it is the same defect
- * the entry lane's `jsonl-20` reader refuses as `spans-outside-result`, and
- * the gate uses that same code so a journal line reads the same in both lanes.
- * Without this check a `[[1,L+1]]` answer would be counted and priced as an
- * answered L2 removal while the engine planner dropped it.
+ * ADR-0127: a `keeplines` span that ENDS past the row's own `L` is accepted, and
+ * the row's answer is the whole row — the same `keepall` the whole-range case
+ * answers, marked `keptWhole` so the journal names why. Nothing is refused and no
+ * correction turn is paid for it (owner, 2026-12-08: "auto accept a range greater
+ * than what a file has, just keeping the whole file"). Without the widening, a
+ * `[[1,L+1]]` answer would be counted and priced as an answered L2 removal while
+ * the engine planner dropped it.
+ *
+ * A span that STARTS before line 1, and a `keeplines` on a zero-line unit (`L`
+ * is `null`, so no span lies inside `1..0`), keep their refusal
+ * `spans-outside-result`: neither is a span past the end, and the count `L` the
+ * ask showed proves nothing either way.
  *
  * The summary is not what decides the plan. A whole-range `keeplines` is a
  * keep-whole whatever its note says; the prompts teach `None` as the spelling,
@@ -43,11 +48,7 @@ import { normalizeKeptSpans } from "../verdicts/plan.js";
 import type { KeptLineSpan, Verdict } from "../verdicts/types.js";
 import type { WireAnswer } from "../verdicts/wire.js";
 
-/**
- * The refusal code an action outside the grammar earns. It is the product's own
- * gate code (`entry/batch-ask.ts`), repeated here so this prune module keeps no
- * dependency on the entry lane.
- */
+/** The refusal code an action outside the grammar earns. */
 export const TWO_VERDICT_GATE_CODE = "action-not-in-grammar";
 
 /** The one sentence a grammar gate refusal carries. */
@@ -57,8 +58,8 @@ export const TWO_VERDICT_GATE_MESSAGE =
 
 /**
  * The refusal code a `keeplines` span outside the row's own `1..L` earns. It is
- * the entry `jsonl-20` reader's code, verbatim, so one journal vocabulary names
- * the same defect on both lanes.
+ * the `jsonl-20` reader's code, verbatim, so one journal vocabulary names the
+ * same defect.
  */
 export const SPANS_OUTSIDE_RESULT_CODE = "spans-outside-result";
 
@@ -72,9 +73,14 @@ export type TwoVerdictRefusalCode =
   | typeof TWO_VERDICT_GATE_CODE
   | typeof SPANS_OUTSIDE_RESULT_CODE;
 
-/** One normalized entry answer: the verdict to apply, or the refusal that keeps it. */
+/** One normalized table-row answer: the verdict to apply, or the refusal that keeps it. */
 export type TwoVerdictAnswer =
-  | { readonly status: "answered"; readonly answer: EntryAnswer }
+  | {
+    readonly status: "answered";
+    readonly answer: EntryAnswer;
+    /** ADR-0127: the answer's spans ran past the row's end, so this is the whole row. */
+    readonly keptWhole?: true;
+  }
   | {
       readonly status: "refused";
       readonly code: TwoVerdictRefusalCode;
@@ -83,7 +89,12 @@ export type TwoVerdictAnswer =
 
 /** One normalized wire answer: the verdict to apply, or the refusal that keeps it. */
 export type WireTwoVerdictAnswer =
-  | { readonly status: "answered"; readonly answer: WireAnswer }
+  | {
+    readonly status: "answered";
+    readonly answer: WireAnswer;
+    /** ADR-0127: the answer's spans ran past the unit's end, so this is the whole unit. */
+    readonly keptWhole?: true;
+  }
   | {
       readonly status: "refused";
       readonly code: TwoVerdictRefusalCode;
@@ -91,14 +102,15 @@ export type WireTwoVerdictAnswer =
     };
 
 /**
- * Normalizes one parsed entry answer under a two-verdict grammar. `lineCount`
+ * Normalizes one parsed table-row answer under a two-verdict grammar. `lineCount`
  * is the row's own `L`, the count the ask's table showed; a missing or invalid
  * count is a caller bug, never a guessed total.
  *
  * A whole-range `keeplines` is a keep-whole whatever its summary says: the
  * spans remove nothing, so the note is not what decides the plan. The prompt's
- * `None` is the taught spelling, not a condition of the gate. A span outside
- * `1..lineCount` is refused `spans-outside-result`.
+ * `None` is the taught spelling, not a condition of the gate. A span past
+ * `lineCount` makes the row the whole row (ADR-0127); a span before line 1 is
+ * refused `spans-outside-result`.
  */
 export function normalizeTwoVerdictAnswer(
   answer: EntryAnswer,
@@ -109,8 +121,11 @@ export function normalizeTwoVerdictAnswer(
   if (canonical.action !== "forgetall" && canonical.action !== "keeplines") {
     return refusal(TWO_VERDICT_GATE_CODE, TWO_VERDICT_GATE_MESSAGE);
   }
-  if (canonical.action === "keeplines" && spansOutsideResult(canonical.ranges, lineCount)) {
+  if (canonical.action === "keeplines" && spansBeforeResult(canonical.ranges)) {
     return refusal(SPANS_OUTSIDE_RESULT_CODE, SPANS_OUTSIDE_RESULT_MESSAGE);
+  }
+  if (canonical.action === "keeplines" && spansPastEnd(canonical.ranges, lineCount)) {
+    return { status: "answered", answer: { action: "keepall" }, keptWhole: true };
   }
   if (canonical.action === "keeplines" && coversWholeResult(canonical.ranges, lineCount)) {
     return { status: "answered", answer: { action: "keepall" } };
@@ -124,9 +139,10 @@ export function normalizeTwoVerdictAnswer(
  * `L` is `0`, so no span lies inside `1..L` and every `keeplines` on it is
  * refused `spans-outside-result` (the action gate still applies).
  *
- * A `keeplines` span outside `1..L` is refused; a whole-range `keeplines`
- * becomes a clean `keepall` carrying the same unit id and round, and drops the
- * summary: a keep has no trailer. Every other grammar action crosses unchanged.
+ * ADR-0127: a `keeplines` span that ends past `1..L` becomes a clean `keepall`
+ * carrying the same unit id and round and marked `keptWhole`, and drops the
+ * summary: a keep has no trailer. A span before line 1 is refused. Every other
+ * grammar action crosses unchanged.
  */
 export function normalizeWireTwoVerdictAnswer(
   answer: WireAnswer,
@@ -138,8 +154,25 @@ export function normalizeWireTwoVerdictAnswer(
   if (verdict.action !== "forgetall" && verdict.action !== "keeplines") {
     return refusal(TWO_VERDICT_GATE_CODE, TWO_VERDICT_GATE_MESSAGE);
   }
-  if (verdict.action === "keeplines" && spansOutsideResult(verdict.ranges, lineCount ?? 0)) {
+  if (verdict.action === "keeplines" && lineCount === null) {
     return refusal(SPANS_OUTSIDE_RESULT_CODE, SPANS_OUTSIDE_RESULT_MESSAGE);
+  }
+  if (verdict.action === "keeplines" && spansBeforeResult(verdict.ranges)) {
+    return refusal(SPANS_OUTSIDE_RESULT_CODE, SPANS_OUTSIDE_RESULT_MESSAGE);
+  }
+  if (verdict.action === "keeplines" && lineCount !== null
+    && spansPastEnd(verdict.ranges, lineCount)) {
+    return {
+      status: "answered",
+      keptWhole: true,
+      answer: {
+        verdict: {
+          unitId: verdict.unitId,
+          answeredInRound: verdict.answeredInRound,
+          action: "keepall",
+        },
+      },
+    };
   }
   if (verdict.action === "keeplines" && lineCount !== null
     && coversWholeResult(verdict.ranges, lineCount)) {
@@ -184,27 +217,31 @@ function refusal(code: TwoVerdictRefusalCode, message: string): {
   return { status: "refused", code, message };
 }
 
-/** Whether any named span lies outside the row's own `1..lineCount`. */
-function spansOutsideResult(
-  ranges: readonly KeptLineSpan[],
-  lineCount: number,
-): boolean {
-  return ranges.some(span => span.from < 1 || span.to > lineCount);
+/** Whether any named span starts before the row's own first line. */
+function spansBeforeResult(ranges: readonly KeptLineSpan[]): boolean {
+  return ranges.some(span => span.from < 1);
+}
+
+/** Whether any named span ends past the row's own last line (ADR-0127). */
+function spansPastEnd(ranges: readonly KeptLineSpan[], lineCount: number): boolean {
+  return ranges.some(span => span.to > lineCount);
 }
 
 /** A row's own positive line count, or a caller bug. */
 function checkedLineCount(lineCount: number): void {
   if (!Number.isSafeInteger(lineCount) || lineCount < 1) {
-    throw new RangeError("a two-verdict normalization needs a positive safe integer line count.");
+    throw new RangeError("a two-decision normalization needs a positive safe integer line count.");
   }
 }
 
 /**
  * Whether the merged kept spans are exactly `1..lineCount`. Touching or
  * overlapping pairs merge first, so `[[1,4],[5,10]]` on a ten-line row counts as
- * the whole range; a gap anywhere means it does not.
+ * the whole range; a gap anywhere means it does not. Exported for the merge's
+ * own whole-keep read on a withheld verdict (ISSUE-810): the same predicate, so
+ * a keep this gate normalized and a keep it refused name the same shape.
  */
-function coversWholeResult(ranges: readonly KeptLineSpan[], lineCount: number): boolean {
+export function coversWholeResult(ranges: readonly KeptLineSpan[], lineCount: number): boolean {
   const merged = normalizeKeptSpans(ranges);
   if (merged === null || merged.length !== 1) return false;
   const only = merged[0];

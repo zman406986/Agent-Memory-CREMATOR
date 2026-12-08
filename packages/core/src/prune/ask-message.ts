@@ -45,7 +45,7 @@ export const PRUNE_ASK_TABLE_HEADING =
  * so a test can pin one string for the whole batch contract.
  */
 export const PRUNE_ASK_FINAL_LINE =
-  "Answer with one JSON object that maps every index above to its verdict, one entry per index: "
+  "Answer with one JSON object that maps every index above to its decision, one entry per index: "
   + '{"1":{"keepall":true},"2":{"forgetall":"…"}}';
 
 /**
@@ -54,8 +54,16 @@ export const PRUNE_ASK_FINAL_LINE =
  * keep-whole shape. `keepall` is absent from these bytes.
  */
 export const PRUNE_ASK_NOKEEPALL_FINAL_LINE =
-  "Answer with one JSON object that maps every index above to its verdict, one entry per index: "
+  "Answer with one JSON object that maps every index above to its decision, one entry per index: "
   + `{"1":{"forgetall":"…"},"2":{"keeplines":[[1,3],"${KEEP_WHOLE_SUMMARY}"]}}`;
+
+/**
+ * The one fixed phrase a row carries when a later call wrote its file
+ * (ADR-0123). It is a marker, never a re-render: the row's own bytes and
+ * anchors are unchanged, the phrase stays on one line, and it states the one
+ * fact the model needs to decide whether the read still earns its place.
+ */
+export const PRUNE_ASK_CHANGED_MARKER = " [file changed since this read]";
 
 /** One indexed row of a pass: the address, the unit and its anchor. */
 export interface PruneAskRow {
@@ -63,6 +71,12 @@ export interface PruneAskRow {
   readonly index: number;
   readonly unit: ProcessingUnit;
   readonly anchor: PruneAnchorResult;
+  /**
+   * A later call wrote one of this read's paths, so the bytes in the transcript
+   * are no longer current file state (ADR-0123). The row says so and nothing
+   * more: the read is not removed, and the model decides on its ask turn.
+   */
+  readonly changedSinceRead?: boolean;
 }
 
 /** Options for `nextTable`; production passes none. */
@@ -102,7 +116,7 @@ export function nextTable(
   const seen = new Set<number>();
   for (const row of rows) {
     if (seen.has(row.index)) {
-      throw new RangeError(`A prune ask table names index ${String(row.index)} twice.`);
+      throw new RangeError(`The ask table names index ${String(row.index)} twice.`);
     }
     seen.add(row.index);
   }
@@ -160,14 +174,20 @@ export function renderPruneAskRows(
 }
 
 /**
- * One row: the assigned index, the whole call, the occurrence ordinal and the
- * unit's anchors, joined by one middle dot. A refused anchor names its refusal
- * instead — never an empty anchor list, which would read as a unit that needs
- * no anchor. A unit with no quotable line names none: the row ends at the call.
+ * One row: the assigned index, the whole call, the occurrence parenthetical and
+ * the unit's anchors, joined by one middle dot. A refused anchor names its
+ * refusal instead — never an empty anchor list, which would read as a unit that
+ * needs no anchor. A unit with no quotable line names none: the row ends at the
+ * call.
+ *
+ * The parenthetical is `(call #n)` on a tool-result row and `(turn T step S)`
+ * on a scope row that carries a `rowDetail` (ADR-0079): a non-tool row has no
+ * repeated call to tell apart, and it must not be rendered as one. Absent the
+ * detail, the bytes are exactly today's.
  *
  * An anchor never carries a newline, so a row stays one line per unit; `oneLine`
- * on the call facts is what keeps harness metadata from forging a row that
- * starts with an index we never wrote.
+ * on the call facts, the detail and the kind is what keeps harness metadata from
+ * forging a row that starts with an index we never wrote.
  */
 function renderPruneAskRow(row: PruneAskRow, grammar: PrunePlanGrammar): string {
   const rendered = renderPruneAskRowCore(row);
@@ -180,10 +200,23 @@ function renderPruneAskRowCore(row: PruneAskRow): string {
   const anchor = row.anchor;
   const path = anchor.path === undefined ? "" : ` ${oneLine(anchor.path)}`;
   const head = `${String(row.index)}. [${oneLine(anchor.kind)}]${path} `
-    + `(call #${String(anchor.callOrdinal)})`;
-  if (isRefusedPruneAnchor(anchor)) return `${head} — anchor unavailable: ${anchor.refusal}`;
-  if (anchor.anchors.length === 0) return head;
-  return `${head} — ${anchor.anchors.join(" · ")}`;
+    + rowParentheticalOf(anchor);
+  const changed = row.changedSinceRead === true ? PRUNE_ASK_CHANGED_MARKER : "";
+  if (isRefusedPruneAnchor(anchor)) return `${head} — anchor unavailable: ${anchor.refusal}${changed}`;
+  if (anchor.anchors.length === 0) return `${head}${changed}`;
+  return `${head} — ${anchor.anchors.join(" · ")}${changed}`;
+}
+
+/**
+ * The row's occurrence parenthetical: the turn and step on a row that carries
+ * `rowDetail`, the call occurrence otherwise. The detail's ordinals are data
+ * (the anchor builder refuses non-integers), and `oneLine` keeps a hand-built
+ * anchor from smuggling a second line into the row.
+ */
+function rowParentheticalOf(anchor: PruneAnchorResult): string {
+  const detail = anchor.rowDetail;
+  if (detail === undefined) return `(call #${String(anchor.callOrdinal)})`;
+  return oneLine(`(turn ${String(detail.turnOrdinal)} step ${String(detail.stepOrdinal)})`);
 }
 
 /**
@@ -236,7 +269,7 @@ function checkedGrammar(grammar: string): PrunePlanGrammar {
   if (grammar !== "3option" && grammar !== "nokeepall"
     && grammar !== "jsonl-20-nokeepall") {
     throw new RangeError(
-      'A prune ask grammar is "3option", "nokeepall" or "jsonl-20-nokeepall", '
+      'The ask grammar is "3option", "nokeepall" or "jsonl-20-nokeepall", '
       + `got ${String(grammar)}.`,
     );
   }

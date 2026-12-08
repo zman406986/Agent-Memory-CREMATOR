@@ -174,7 +174,7 @@ async function verifiedBlobs(document: LedgerArchiveDocument): Promise<readonly 
     seen.add(blob.sha256);
     const length = declared.get(blob.sha256);
     if (length === undefined) {
-      throw new LedgerError("hash-mismatch", "Archive carries a body no blob row names");
+      throw new LedgerError("hash-mismatch", "The archive holds a body no blob row names");
     }
     const body = new Uint8Array(blob.bytes);
     if (body.byteLength !== length || await sha256(body) !== blob.sha256) {
@@ -341,7 +341,7 @@ function assertArchivedEvents(document: LedgerArchiveDocument): void {
       event = decodeEntry(row).event;
     } catch (error) {
       throw new LedgerError("hash-mismatch",
-        `Archive event ${String(sequence)} is not a row the ledger can read`, { cause: error });
+        `Archive event ${String(sequence)} is not a row the backup can read`, { cause: error });
     }
     assertEventAgainstIntent(event, row, intents);
   }
@@ -359,7 +359,7 @@ function assertEventAgainstIntent(
 ): void {
   if (event.kind !== "prepared" && event.kind !== "abandoned" && event.kind !== "applied") {
     if (row["intent_id"] !== null) {
-      mismatch(`Archive event ${event.eventKey} names an intent its kind does not carry`);
+      mismatch(`Archive event ${event.eventKey} names an intent its kind does not allow`);
     }
     return;
   }
@@ -368,7 +368,7 @@ function assertEventAgainstIntent(
   if (event.kind === "applied") {
     const raw: unknown = event.receipt;
     if (typeof raw !== "object" || raw === null) {
-      mismatch(`Archive applied event ${event.eventKey} carries no receipt`);
+      mismatch(`Archive applied event ${event.eventKey} holds no applied record`);
     }
     receipt = raw as Record<string, unknown>;
     intentId = receipt["intentId"];
@@ -403,7 +403,7 @@ function assertEventAgainstIntent(
        receipt["appliedAtMs"] < 0 ||
        typeof receipt["resultRevision"] !== "string" || receipt["resultRevision"].length === 0 ||
        receipt["resultRevision"] === receipt["baseRevision"])) {
-    mismatch(`Archive receipt differs from its prepared intent (${event.eventKey})`);
+    mismatch(`The applied record in the archive differs from its prepared intent (${event.eventKey})`);
   }
 }
 

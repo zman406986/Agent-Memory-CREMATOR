@@ -13,18 +13,18 @@
  */
 
 import type { UnitId } from "../types/identity.js";
-import type { ToolResultNode } from "../types/transcript.js";
-import type { ProcessingUnit } from "../units/types.js";
+import type { ProcessingUnit, UnitKind } from "../units/types.js";
+import { keepsEveryLine } from "../verdicts/plan.js";
 import type { KeptLineSpan } from "../verdicts/types.js";
 import type { WireAnswer, WireVerdictErrorCode } from "../verdicts/wire.js";
 import type { PruneAnswerRejection, PruneAnswerRefusalCode } from "./ask-answer.js";
 import { isTwoVerdictGrammar } from "./ask-message.js";
 import type { DedupeClass, DedupeProof } from "./dedupe/types.js";
 import type { PrunePassPlan } from "./pass.js";
-import { gateRemovals, locateContents, unlocatedIdentities } from "./survivors.js";
+import { gateRemovals, unlocatedIdentities } from "./survivors.js";
 import type { RemovalCancellation, RemovalClaim } from "./survivors.js";
 import type { Level1Proof, Level1Rule } from "./types.js";
-import { normalizeWireTwoVerdictAnswer } from "./two-verdict.js";
+import { coversWholeResult, normalizeWireTwoVerdictAnswer } from "./two-verdict.js";
 
 /** One unit L1 removed whole; the proof travels verbatim. */
 export interface PruneL1Removal {
@@ -101,12 +101,57 @@ export interface PrunePassRejection extends PruneAnswerRejection {
   readonly answerIndex: number;
 }
 
+/** One judged verdict on a scope unit: recorded, never applied (ADR-0079). */
+export interface PruneWithheldVerdict {
+  readonly unitId: UnitId;
+  /** The node kind the unit was cut from; `tool-result` never appears here. */
+  readonly kind: UnitKind;
+  readonly action: "keepall" | "keeplines" | "forgetlines" | "forgetall";
+  readonly answeredInRound: number;
+  /**
+   * Whether the answer is a keep of the unit's whole span: a `keepall`, or a
+   * `keeplines` whose merged spans cover the unit's own `1..L` — the same
+   * whole-range read the two-verdict gate applies (ISSUE-810). A whole keep
+   * that reaches the merge as a raw `keeplines` is named a keep, never a
+   * partial answer. Always present on a document `mergePass` builds; absent on
+   * a hand-built document that predates the field, which reads as "not a whole
+   * keep".
+   */
+  readonly keepWhole: boolean;
+}
+
+/**
+ * One answered row the pass read as a keep of its unit's whole span (ADR-0131): a
+ * `keeplines` naming every line removes nothing, so it is a `keepall` in other
+ * words. Nothing is applied for it, no receipt is written, and the mount names
+ * it once so the row is not lost.
+ */
+export interface PruneWholeKeep {
+  readonly unitId: UnitId;
+  /**
+   * The action the merged answer holds: `keeplines` when the spans reached the
+   * merge, `keepall` when the two-verdict gate had already normalized them.
+   */
+  readonly action: "keeplines" | "keepall";
+}
+
 /** The merged pass: what would move, what stays, and why anything was unreadable. */
 export interface PrunePassApplication {
   /** Transcript order; L1 proofs first-class, L2 claims beside them. */
   readonly removals: readonly PruneRemoval[];
   /** Transcript order, the units this pass decided to keep. */
   readonly kept: readonly UnitId[];
+  /**
+   * Transcript order, the verdicts this pass judged but cannot apply because
+   * the bytes live in a node dsh refuses to rewrite (ADR-0079). A withheld
+   * verdict is recorded and counted, never applied, never receipted and never
+   * recallable; its unit stays named in `kept` because its bytes stay.
+   *
+   * Always present on a document `mergePass` builds, empty when nothing was
+   * withheld. Optional on the TYPE because a hand-built document (a test
+   * fixture, a host replay) may predate the field; absent reads as "none".
+   */
+  readonly withheld?: readonly PruneWithheldVerdict[];
   /** Transcript order, one entry per unit whose verdict could not be read. */
   readonly refused: readonly PrunePassRefusal[];
   /** Answer order per text, then key order; no unit is affected by one. */
@@ -126,6 +171,14 @@ export interface PrunePassApplication {
    * is exactly the document those callers meant.
    */
   readonly cancellations?: readonly RemovalCancellation<Level1Rule | DedupeClass | "verdict">[];
+  /**
+   * Transcript order, the answered rows that keep their unit whole (ADR-0131).
+   * Such a row is already in `kept` and claims no removal: this list exists so a
+   * mount can name it once. Always present on a document `mergePass` builds and
+   * empty when there is none; optional on the TYPE because a hand-built document
+   * may predate the field, where absent reads as "none".
+   */
+  readonly wholeKeeps?: readonly PruneWholeKeep[];
 }
 
 /**
@@ -134,12 +187,17 @@ export interface PrunePassApplication {
  * verdict (today the ask cannot offer a unit either proof claimed, so the guard
  * is a second lock). `keepall` produces nothing.
  *
- * Then the survivor gate runs over the WHOLE document (ISSUE-174). The prune
- * pass already gated the pre-answer lanes; this second read is what catches a
- * VERDICT. L1 keeps one copy of every content class and then offers it as an ask
- * row by construction, so `forgetall` on that row would delete the class's last
- * live copy with every lane reporting success. A cancelled unit is kept, its
- * verdict is recorded as cancelled, and the refusal is named — never silent.
+ * ADR-0079: an answer on an `askOnly` unit is diverted to `withheld` before any
+ * removal is built. It is recorded, counted and kept durable by the caller, but
+ * it is never a removal, a receipt or a recall id — its bytes stay in place.
+ *
+ * Then the survivor gate runs over the WHOLE document (ISSUE-174), over the
+ * removable units only. The prune pass already gated the pre-answer lanes; this
+ * second read is what catches a VERDICT. L1 keeps one copy of every content
+ * class and then offers it as an ask row by construction, so `forgetall` on that
+ * row would delete the class's last live copy with every lane reporting success.
+ * A cancelled unit is kept, its verdict is recorded as cancelled, and the
+ * refusal is named — never silent.
  *
  * `@internal` — `applyPruneAnswers` is the entry point; this is the second half
  * of it, exported so the answer reader and this document share one module graph.
@@ -170,7 +228,14 @@ export function mergePass(
       unitId: removal.unitId, origin: "dedupe", rule: removal.rule, proof: removal.proof,
     });
   }
+  // ADR-0079: an answered verdict on a scope unit is JUDGED, not applied. It
+  // never enters `removed`, so it can never become a removal, be receipted or
+  // reach the guard; it travels `withheld` below. `keepall` is diverted too:
+  // its unit is asked once and the answer settles that content until the bytes
+  // change.
+  const withheldAnswers = new Map<UnitId, WireAnswer>();
   for (const [unitId, answer] of normalized.verdicts) {
+    if (plan.askOnly.has(unitId)) { withheldAnswers.set(unitId, answer); continue; }
     if (removed.has(unitId)) continue;
     const removal = l2Removal(unitId, answer);
     if (removal !== null) removed.set(unitId, removal);
@@ -182,19 +247,23 @@ export function mergePass(
   // is subject to content survival, and a partial-line answer never is. The
   // unlocated units' declared identities ride along (ISSUE-333): a forgetall
   // on a located twin whose unlocated twin also forgets must not erase the
-  // class before the apply-time source check ever runs.
+  // class before the apply-time source check ever runs. Withheld units are
+  // excluded from both sides: they are not removal subjects, and a declared
+  // scope identity must never cancel a real removal.
   const claims: RemovalClaim<Level1Rule | DedupeClass | "verdict">[] = [];
   for (const removal of removed.values()) {
     const claim = claimOf(removal);
     if (claim !== null) claims.push(claim);
   }
+  const removableUnits = plan.units.filter(unit => unit.apply !== "withheld");
   const cancellations = gateRemovals(plan.contents, claims,
-    unlocatedIdentities(plan.units, plan.contents));
+    unlocatedIdentities(removableUnits, plan.contents));
   const cancelled = new Set(cancellations.map(entry => entry.unitId));
   for (const unitId of cancelled) removed.delete(unitId);
 
   const removals: PruneRemoval[] = [];
   const kept: UnitId[] = [];
+  const withheld: PruneWithheldVerdict[] = [];
   const denied: PrunePassRefusal[] = [];
   for (const unit of plan.units) {
     const removal = removed.get(unit.id);
@@ -202,75 +271,32 @@ export function mergePass(
     // A cancelled unit is kept: the pass could not prove its removal was safe,
     // and keeping the content is always the safe side (ISSUE-174).
     else kept.push(unit.id);
+    // `kept` still names a withheld unit because its bytes stay; `withheld`
+    // adds the verdict so the mount can record and persist it.
+    const answer = withheldAnswers.get(unit.id);
+    if (answer !== undefined && plan.askOnly.has(unit.id) && removal === undefined) {
+      withheld.push({ unitId: unit.id, kind: unit.kind, action: answer.verdict.action,
+        answeredInRound: answer.verdict.answeredInRound, ...keepWholeOf(answer, unit) });
+    }
     const refusal = normalized.refusals.get(unit.id);
     if (refusal !== undefined) denied.push(refusal);
   }
-  return { removals, kept, refused: denied, rejected, cancellations };
-}
-
-/**
- * The ask's own apply document (ADR-0054 decision 5).
- *
- * The opencode ask tables a bounded set of the request's live units, never the
- * pass planner's numbered list, so it cannot hand `mergePass` a `PrunePassPlan`:
- * its rows name different units. This builds the same document over the units
- * the ask could have tabled: one removal per readable `forgetall` through
- * `l2Removal`, every other unit kept.
- *
- * A `keeplines` verdict is kept, never applied (ADR-0054 decision 2). The host
- * removes whole messages, so applying a partial keep would drop the whole node
- * while the archive and the receipt name only the dropped lines; the kept lines
- * would leave the request unnamed. `forgetlines` and `keepall` keep too — the
- * entry reader already normalized `jsonl-20-nokeepall`, and this document
- * invents no action.
- *
- * The survivor gate is `mergePass`'s own (`gateRemovals` over
- * `locateContents`): a `forgetall` that would leave a content class with no live
- * copy is cancelled, its unit is kept, and the cancellation is named — never
- * silent. No L1 and no dedupe run here: the ask judged units, and the document
- * names only what it decided.
- *
- * `refused` and `rejected` are empty by construction: only readable answers
- * enter the map, and a unit no answer names is kept. The ask's own refusals and
- * stray keys are the adapter's journal record, which the guard reads neither of.
- */
-export function applicationFromVerdicts(input: {
-  /** Every live unit the ask could have tabled, in transcript order. */
-  readonly units: readonly ProcessingUnit[];
-  /** The snapshot's nodes: the bytes the survivor gate locates each unit in. */
-  readonly nodes: readonly ToolResultNode[];
-  /** One readable verdict per unit; only a `forgetall` becomes a removal. */
-  readonly verdicts: ReadonlyMap<UnitId, WireAnswer>;
-}): PrunePassApplication {
-  const removed = new Map<UnitId, PruneRemoval>();
-  for (const [unitId, answer] of input.verdicts) {
-    if (answer.verdict.action !== "forgetall") continue;
-    const removal = l2Removal(unitId, answer);
-    if (removal !== null) removed.set(unitId, removal);
+  // ADR-0131: a `keeplines` that names every line of its unit keeps it whole.
+  // It is never a removal, so it would otherwise leave no trace at all; the
+  // mount names it once from this list. A withheld or proof-claimed unit is not
+  // here: its own record already names it.
+  const twoVerdict = isTwoVerdictGrammar(plan.grammar ?? "3option");
+  const wholeKeeps: PruneWholeKeep[] = [];
+  const unitsById = new Map(plan.units.map(unit => [unit.id, unit] as const));
+  for (const [unitId, answer] of verdicts) {
+    if (plan.askOnly.has(unitId) || removed.has(unitId)) continue;
+    const unit = unitsById.get(unitId);
+    if (unit === undefined || !wholeKeepOf(answer, unit, twoVerdict)) continue;
+    // Only those two actions pass `wholeKeepOf`, so the row's action is one.
+    wholeKeeps.push({ unitId,
+      action: answer.verdict.action === "keepall" ? "keepall" : "keeplines" });
   }
-
-  // The gate `mergePass` runs, over the same copies: only a whole-unit forget is
-  // a content-survival claim, and a cancelled unit is kept (ISSUE-174). The
-  // unlocated units' declared identities ride along too (ISSUE-333).
-  const claims: RemovalClaim<Level1Rule | DedupeClass | "verdict">[] = [];
-  for (const removal of removed.values()) {
-    const claim = claimOf(removal);
-    if (claim !== null) claims.push(claim);
-  }
-  const copies = locateContents(input.units, input.nodes);
-  const cancellations = gateRemovals(copies, claims, unlocatedIdentities(input.units, copies));
-  const cancelled = new Set(cancellations.map(entry => entry.unitId));
-
-  const removals: PruneRemoval[] = [];
-  const kept: UnitId[] = [];
-  for (const unit of input.units) {
-    const removal = removed.get(unit.id);
-    if (removal !== undefined && !cancelled.has(unit.id)) removals.push(removal);
-    // A cancelled unit is kept: the gate could not prove its removal safe, and
-    // keeping the content is always the safe side (ISSUE-174).
-    else kept.push(unit.id);
-  }
-  return { removals, kept, refused: [], rejected: [], cancellations };
+  return { removals, kept, withheld, refused: denied, rejected, cancellations, wholeKeeps };
 }
 
 /** One pass's answers with the grammar gate applied before any merge. */
@@ -315,10 +341,20 @@ function normalizeAnswers(
       normalized.set(unitId, outcome.answer);
       continue;
     }
+    // ADR-0079: the action gate protects the APPLY path from an action the
+    // grammar does not offer. A scope unit's verdict is never applied, so its
+    // judgment is recorded as the answer it is instead of becoming a refusal —
+    // otherwise a keep on an arguments or reasoning row could never settle it
+    // and the same unchanged bytes would be re-asked at every crossing. A
+    // malformed SPAN is still a misread row and stays a refusal.
+    if (plan.askOnly.has(unitId) && outcome.code === "action-not-in-grammar") {
+      normalized.set(unitId, answer);
+      continue;
+    }
     const index = indices.get(unitId);
     if (index === undefined) {
       throw new RangeError(
-        `A ${String(plan.grammar)} verdict names unit ${unitId}, which this pass never asked about.`,
+        `A ${String(plan.grammar)} decision names unit ${unitId}, which this pass never asked about.`,
       );
     }
     refused.set(unitId, {
@@ -335,6 +371,36 @@ function lineCountOf(unit: ProcessingUnit | undefined): number | null {
   if (range === null || range === undefined) return null;
   const count = range.endLineInclusive - range.startLine + 1;
   return Number.isSafeInteger(count) && count > 0 ? count : null;
+}
+
+/**
+ * Whether a withheld answer is a keep of the unit's whole span: a `keepall`, or
+ * a `keeplines` whose merged spans cover the unit's own `1..L` — the same
+ * whole-range read the two-verdict gate applies. Any other action is not a
+ * keep. The bit rides the withheld verdict (ISSUE-810) so the mount names a
+ * whole keep a keep instead of a partial answer; it decides nothing here — the
+ * unit stays either way.
+ */
+function keepWholeOf(answer: WireAnswer, unit: ProcessingUnit): { keepWhole: boolean } {
+  const verdict = answer.verdict;
+  if (verdict.action === "keepall") return { keepWhole: true };
+  if (verdict.action === "keeplines") {
+    const count = lineCountOf(unit);
+    return { keepWhole: count !== null && coversWholeResult(verdict.ranges, count) };
+  }
+  return { keepWhole: false };
+}
+
+/**
+ * Whether an answered row keeps its unit whole (ADR-0131): a `keeplines` whose
+ * merged spans name every line, or — on a two-verdict grammar — the clean
+ * `keepall` its gate normalized such an answer into. On those grammars a literal
+ * `keepall` is refused `action-not-in-grammar` before the merge, so a `keepall`
+ * answer there can only be that normalization.
+ */
+function wholeKeepOf(answer: WireAnswer, unit: ProcessingUnit, twoVerdict: boolean): boolean {
+  if (keepsEveryLine(answer.verdict, unit)) return true;
+  return twoVerdict && answer.verdict.action === "keepall";
 }
 
 /**

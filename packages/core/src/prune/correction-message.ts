@@ -123,11 +123,11 @@ function reasonClause(code: PruneAnswerRefusalCode, index: number, detail?: stri
   if (finer !== null) return finer;
   switch (code) {
     case "missing-index":
-      return `index ${String(index)} had no verdict`;
+      return `index ${String(index)} had no decision`;
     case "duplicate-index":
       return `index ${String(index)} appeared twice`;
     case "malformed-row":
-      return `index ${String(index)} is not a readable verdict`;
+      return `index ${String(index)} is not a readable decision`;
     case "answer-not-an-object":
       return "the answer was not one JSON object";
     case "answer-unreadable":
@@ -146,19 +146,22 @@ function reasonClause(code: PruneAnswerRefusalCode, index: number, detail?: stri
 /** The `jsonl-20` line reader's finer codes, as correction clauses. */
 function detailClause(detail: string, index: number): string | null {
   if (detail === "mixed-keys") {
-    return `index ${String(index)} carried more than one action key or an extra key`;
+    return `index ${String(index)} had more than one action key or an extra key`;
   }
   if (detail === "summary-missing") {
     return `index ${String(index)} forgot without a summary`;
   }
   if (detail === "summary-too-long") {
-    return `index ${String(index)} carried a summary past 30 words`;
+    // Retired 2026-12-08 (ADR-0124): no length is refused, so no reader raises
+    // this detail. The clause names the defect without a number, for a journal
+    // written before that ruling.
+    return `index ${String(index)} was once refused for the length of its summary; this build accepts any length`;
   }
   if (detail === "bad-range") {
-    return `index ${String(index)} carried malformed keeplines ranges`;
+    return `index ${String(index)} had malformed keeplines ranges`;
   }
   if (detail === "ranges-unordered") {
-    return `index ${String(index)} carried keeplines ranges out of order`;
+    return `index ${String(index)} had keeplines ranges out of order`;
   }
   return null;
 }
@@ -211,8 +214,8 @@ export function pruneCorrectionMessage(input: PruneCorrectionInput): string {
     if (clauses[clauses.length - 1] !== clause) clauses.push(clause);
   }
   const opening = `Your previous answer could not be applied for ${String(refused.length)} of `
-    + `${String(totalRows)} rows: ${clauses.join("; ")}. Those units are kept so far. This turn `
-    + "asks those rows only; the rows you answered are accepted — do not answer them again.";
+    + `${String(totalRows)} rows: ${clauses.join("; ")}. Those rows have no decision yet. This `
+    + "turn asks those rows only; the rows you answered are accepted — do not answer them again.";
   if (isTwoVerdictGrammar(grammar)) {
     return [
       opening,

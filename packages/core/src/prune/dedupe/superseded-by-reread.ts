@@ -2,6 +2,7 @@ import type { NodeId, UnitId } from "../../types/identity.js";
 import type { TranscriptNode, ToolResultNode } from "../../types/transcript.js";
 import type { ProcessingUnit } from "../../units/types.js";
 import { writePathSpellings } from "../../units/writes.js";
+import { hitSpellings, writtenAfterRead } from "../../units/invalidation.js";
 import { readPathKey } from "./identity.js";
 import type { DedupeRemoval, SupersededByRereadFact } from "./types.js";
 
@@ -59,7 +60,13 @@ export function planSupersededByReread(
     if (node === undefined) continue;
     const pathKey = readPathKey(node);
     if (pathKey === null) continue;
-    const witnessIndex = survivingRead(nodes, index, pathKey, removedNodeIds, answered);
+    if (node.kind !== "tool-result") continue;
+    // ADR-0123 decision 3: a read a later write touched witnesses nothing, so
+    // the subject's own spellings are its window's ceiling, and the witness must
+    // be unstaled too (checked in `survivingRead`).
+    const readSpellings = hitSpellings(node);
+    if (readSpellings.length === 0) continue;
+    const witnessIndex = survivingRead(nodes, index, pathKey, readSpellings, removedNodeIds, answered);
     if (witnessIndex === null) continue;
     const witness = nodes[witnessIndex];
     if (witness === undefined) continue;
@@ -95,15 +102,20 @@ function nodePositions(nodes: readonly TranscriptNode[]): ReadonlyMap<NodeId, nu
  */
 function survivingRead(
   nodes: readonly TranscriptNode[], after: number, pathKey: string,
+  readSpellings: readonly string[],
   removedNodeIds: ReadonlySet<NodeId>, answered: ReadonlySet<string>,
 ): number | null {
   for (let at = nodes.length - 1; at > after; at -= 1) {
     const node = nodes[at];
-    if (node === undefined || !isFullReadOf(node, pathKey)) continue;
+    if (node === undefined) continue;
+    if (!isFullReadOf(node, pathKey)) continue;
     // A node this pass removes is not a survivor: citing it would make the burn
     // depend on bytes the same application deletes (ISSUE-174).
     if (removedNodeIds.has(node.id)) continue;
-    if (writtenBetween(nodes, after, at, pathKey, answered)) continue;
+    // A stale witness proves nothing (ADR-0123 decision 3): a write after it
+    // means the transcript's newest copy is not current file state either.
+    if (writtenAfterRead(node, at, nodes)) continue;
+    if (writtenBetween(nodes, after, at, readSpellings, answered)) continue;
     return at;
   }
   return null;
@@ -151,16 +163,20 @@ function isFullReadOf(node: TranscriptNode, pathKey: string): node is ToolResult
  * go stale when the host appends to or edits it between calls.
  */
 export function writtenBetween(
-  nodes: readonly TranscriptNode[], from: number, to: number, pathKey: string,
+  nodes: readonly TranscriptNode[], from: number, to: number, readSpellings: readonly string[],
   answered: ReadonlySet<string> = answeredCallIds(nodes),
 ): boolean {
+  const read = new Set(readSpellings);
   for (let at = from + 1; at < to; at += 1) {
     const node = nodes[at];
     if (node === undefined) continue;
     if (node.kind === "tool-result") {
       if (node.evidence.kind === "other") return true;
-      if (node.evidence.kind === "write"
-        && writePathSpellings(node).includes(pathKey)) return true;
+      // Every spelling the write carries against every spelling the read
+      // recorded (ISSUE-1290): one file spelled two ways is one path.
+      if (node.evidence.kind === "write") {
+        for (const key of writePathSpellings(node)) if (read.has(key)) return true;
+      }
       continue;
     }
     if (node.kind === "message" && node.role === "assistant") {

@@ -1,4 +1,5 @@
-import type { BreakerState, ValidationIssue } from "../guard/types.js";
+import type { ValidationIssue } from "../guard/types.js";
+import type { ReceiptField } from "../ledger/types.js";
 import type { PruneRecordedFields } from "../prune/record.js";
 import type {
   EpisodeId,
@@ -9,7 +10,6 @@ import type {
   Revision,
   RuleId,
   SessionId,
-  Sha256,
 } from "./identity.js";
 
 export interface ApiUsage {
@@ -64,7 +64,6 @@ export type TelemetryEvent = TelemetryBase & (
       readonly eventId: EventId;
       readonly ok: boolean;
       readonly issues: readonly ValidationIssue[];
-      readonly breaker: BreakerState;
     }
   | {
       readonly kind: "application";
@@ -83,17 +82,17 @@ export type TelemetryEvent = TelemetryBase & (
       readonly kind: "receipt-conflict";
       readonly intentId: IntentId;
       readonly host: "applied" | "not-applied";
+      /**
+       * The receipt field whose value failed the shape check, when the row
+       * names one (ISSUE-913). Absent on a ledger-vs-host disagreement, where
+       * either receipt may differ in many fields.
+       */
+      readonly field?: ReceiptField;
     }
   | {
       readonly kind: "recall";
       readonly recallId: RecallId;
       readonly restoredBytes: number;
-    }
-  | {
-      readonly kind: "refetch";
-      readonly sourceSha256: Sha256;
-      readonly recallId: RecallId;
-      readonly fetchedBytes: number;
     }
   | {
       readonly kind: "forced-loss";
@@ -109,10 +108,6 @@ export type TelemetryEvent = TelemetryBase & (
         | "unsupported-capability"
         | "seal-latency"
         | "recovery-pending";
-    }
-  | {
-      readonly kind: "breaker-disabled";
-      readonly consecutiveValidationFailures: 2;
     }
   | {
       readonly kind: "revert-applied";

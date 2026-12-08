@@ -55,20 +55,20 @@ export type WireRequestParseErrorCode =
   | 'block-tool-invalid';
 
 const MESSAGES: Readonly<Record<WireRequestParseErrorCode, string>> = {
-  'payload-not-object': 'A wire request must be an object.',
-  'system-not-string': 'A wire request system slot must be a string.',
-  'tools-not-array': 'A wire request tool slot must be a list.',
+  'payload-not-object': 'A request must be an object.',
+  'system-not-string': 'A request system slot must be a string.',
+  'tools-not-array': 'A request tool slot must be a list.',
   'tool-not-object': 'Every tool must be an object.',
-  'tool-name-not-string': 'Every tool must carry a non-empty string name.',
-  'tool-not-json': 'A tool must carry plain JSON data.',
-  'messages-not-array': 'A wire request message slot must be a list.',
+  'tool-name-not-string': 'Every tool must have a non-empty string name.',
+  'tool-not-json': 'A tool must hold plain JSON data.',
+  'messages-not-array': 'A request message slot must be a list.',
   'message-not-object': 'Every message must be an object.',
-  'message-role-missing': 'Every message must carry a role.',
+  'message-role-missing': 'Every message must have a role.',
   'message-role-invalid': 'A message role must be user, assistant or tool.',
-  'message-content-invalid': 'A message must carry a string text or a block list, not both.',
+  'message-content-invalid': 'A message must hold a string text or a block list, not both.',
   'block-not-object': 'Every content block must be an object.',
-  'block-type-unsupported': 'Only text, tool_use and tool_result blocks can be carried.',
-  'block-text-not-string': 'A text block must carry string text.',
+  'block-type-unsupported': 'Only text, tool_use and tool_result blocks can be sent.',
+  'block-text-not-string': 'A text block must hold string text.',
   'block-tool-invalid': 'A tool_use needs a name and a tool_result needs an id.',
 };
 
@@ -97,12 +97,12 @@ function jsonValue(value: unknown, code: WireRequestParseErrorCode, where: strin
   ancestors: Set<object>): unknown {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) fail(code, `${where} carries a non-finite number.`);
+    if (!Number.isFinite(value)) fail(code, `${where} holds a non-finite number.`);
     return value;
   }
-  if (value === undefined) fail(code, `${where} carries undefined; JSON cannot encode it.`);
-  if (typeof value !== 'object') fail(code, `${where} carries a non-JSON value.`);
-  if (ancestors.has(value)) fail(code, `${where} carries a cycle.`);
+  if (value === undefined) fail(code, `${where} is undefined; JSON cannot encode it.`);
+  if (typeof value !== 'object') fail(code, `${where} holds a non-JSON value.`);
+  if (ancestors.has(value)) fail(code, `${where} has a cycle.`);
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
@@ -111,7 +111,7 @@ function jsonValue(value: unknown, code: WireRequestParseErrorCode, where: strin
     }
     const prototype: unknown = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
-      fail(code, `${where} carries a non-plain object.`);
+      fail(code, `${where} holds a non-plain object.`);
     }
     const source = value as Record<string, unknown>;
     const copy: Record<string, unknown> = {};
@@ -205,7 +205,7 @@ function messageOf(value: unknown, index: number): WireMessage {
   if (text !== undefined || content === undefined) {
     if (typeof text !== 'string') fail('message-content-invalid', `${where} has no string text.`);
     if (content !== undefined) {
-      fail('message-content-invalid', `${where} carries both text and content.`);
+      fail('message-content-invalid', `${where} holds both text and content.`);
     }
     rendered = text;
   } else if (typeof content === 'string') {

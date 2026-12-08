@@ -1,26 +1,24 @@
 import { fromBytes } from "../util/bytes.js";
 import { splitLineOffsets } from "../util/lines.js";
 import type { ByteRange } from "../types/identity.js";
-import { anchorsAt } from "../rules/anchors.js";
+import { anchorsAt, oneLineAnchors } from "../rules/anchors.js";
 
 /**
  * The bulk prune's anchor placement (ISSUE-022's row anchor, re-based on
- * ADR-0022 §7 and the anchor design's §8): the SAME anchor format the entry ask
- * carries, placed at the unit's own byte shares instead of the entry seam's
- * line spacing.
+ * ADR-0022 §7 and the anchor design's §8): the row's anchor format, placed at
+ * the unit's own byte shares.
  *
  * The format, the quoting and every fallback come from `../rules/anchors.js`.
  * `anchorsAt` renders one anchor per 1-based line number this module supplies,
- * so there is one quoting routine and one set of fallbacks for both seams,
- * never a second copy here:
+ * so there is one quoting routine and one set of fallbacks, never a second copy
+ * here:
  *
  *     line 60 of 201 ends with "retries: 3, timeoutMs: 30000"
  *     lines 64–67 are blank
  *
- * **The one arithmetic difference is placement.** The entry seam spaces
- * `floor(N/100)` anchors evenly over the line count; this seam places exactly
- * two, at the lines holding ADR-0009's shipped 30th and 70th percentiles of the
- * unit's BYTE length:
+ * **Placement is this seam's own arithmetic.** It places exactly two anchors, at
+ * the lines holding ADR-0009's shipped 30th and 70th percentiles of the unit's
+ * BYTE length:
  *
  *     offset = floor(share × byteLength), clamped to byteLength − 1
  *     line   = the line holding that byte, 1-based (an offset on a terminator
@@ -31,6 +29,14 @@ import { anchorsAt } from "../rules/anchors.js";
  * line (`N = 1`, `N = 2`) collapse to a single anchor. The shares are the swept
  * numbers, defaulted and exported, so a later sweep varies them here and no
  * caller changes.
+ *
+ * ADR-0080 adds the ONE-LINE body path, selected by `oneLineBody`. A line
+ * position cannot address two points of one line, so when the body is exactly
+ * one line the two shares become two offsets INSIDE that line and the row ships
+ * two quotes of the same line (`rules/anchors.js`'s `oneLineAnchors`), each
+ * `line 1 of 1 ends with "..."`. A caller that does not select it, and every
+ * body of two or more lines, keep the placement above byte for byte: no result
+ * row moves.
  *
  * Pure and deterministic: same bytes and shares, same anchors; no I/O, clock,
  * randomness or environment, and nothing is mutated. Bytes that will not decode
@@ -56,6 +62,13 @@ export interface PruneAnchorShareOptions {
   readonly positionA?: number;
   /** Byte share of the second anchor. */
   readonly positionB?: number;
+  /**
+   * ADR-0080: a body that is exactly one line quotes two byte shares of that
+   * line instead of placing two line positions. Absent, and any body of two or
+   * more lines, keeps the shipped placement byte for byte. The arguments kind
+   * sets it; a tool result never does.
+   */
+  readonly oneLineBody?: boolean;
 }
 
 /**
@@ -81,6 +94,13 @@ export function pruneAnchorPositions(
  * One unit's anchors: the placement above, then the shared renderer with its
  * fallbacks. An undecodable body refuses, because a quote needs the decoded
  * text and replacement characters would misreport the line.
+ *
+ * `oneLineBody` selects ADR-0080's one-line path for a body that is exactly one
+ * line: the same two shares, placed as offsets inside that line, and one
+ * anchor per quotable share. The decoded body is the authority on the line
+ * count (`N` never comes from a caller), so a two-line body selected by mistake
+ * still takes the shipped placement rather than quoting a line it does not
+ * have.
  */
 export function buildPruneAnchors(
   content: Uint8Array,
@@ -94,7 +114,17 @@ export function buildPruneAnchors(
   } catch {
     return { refusal: "undecodable-unit" };
   }
-  return { anchors: anchorsAt(linesOf(text), positions) };
+  const lines = linesOf(text);
+  const only = lines.length === 1 ? lines[0] : undefined;
+  if (options.oneLineBody === true && only !== undefined) {
+    return {
+      anchors: oneLineAnchors(only, [
+        fraction(options.positionA, PRUNE_ANCHOR_POSITION_A, "positionA"),
+        fraction(options.positionB, PRUNE_ANCHOR_POSITION_B, "positionB"),
+      ]),
+    };
+  }
+  return { anchors: anchorsAt(lines, positions) };
 }
 
 /**

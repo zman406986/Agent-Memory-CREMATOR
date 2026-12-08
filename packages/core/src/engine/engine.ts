@@ -1,21 +1,17 @@
-import { Guard } from '../guard/guard.js';
-import type { BreakerState, ValidationIssue, ValidationResult } from '../guard/types.js';
-import type { Ledger, LedgerEntry, RecallOptions } from '../ledger/types.js';
-import type { EpisodeId, NodeId, RecallId } from '../types/identity.js';
+import { Guard, type ValidationFence } from '../guard/guard.js';
+import type { ValidationIssue, ValidationResult } from '../guard/types.js';
+import type { Ledger, RecallOptions } from '../ledger/types.js';
+import type { EpisodeId, RecallId } from '../types/identity.js';
 import type { HarnessObservation, TelemetryEvent } from '../types/telemetry.js';
 import type { SessionSnapshot } from '../types/transcript.js';
 import type { RulePlan } from '../rules/types.js';
-import { ENTRY_SHAPE_RULE_ID } from '../rules/types.js';
-import { sha256 } from '../util/hash.js';
 import { computeInvalidation, withoutStaleCoverage } from '../units/invalidation.js';
 import type { Invalidation } from '../units/invalidation.js';
 import { UnitTracker } from '../units/tracker.js';
 import { applyApplication } from './application.js';
 import { committedState } from './committed.js';
-import { breakerState, metadata, readEntries } from './journal.js';
-import { announceBreaker, persistBreaker } from './notice.js';
-import { detectEpisodes, planApplication, planEntryDecision } from './planning.js';
-import type { EntryShapePlan, EntryShapeRefusal } from './planning.js';
+import { readEntries } from './journal.js';
+import { detectEpisodes, planApplication } from './planning.js';
 import { recoverPending } from './recovery.js';
 import { salvageShare, TranscriptTelemetry } from './telemetry.js';
 import type {
@@ -27,9 +23,6 @@ type EventPayload<T = TelemetryEvent> = T extends TelemetryEvent
 const result = (status: EngineResult['status'], validation: ValidationResult | null = null,
   invalidation: PassInvalidation | null = null): EngineResult =>
   ({ status, validation, intentId: null, receipt: null, invalidation });
-
-/** A code the entry lane journals as its own decision record (ADR-0022 §14). */
-type EntryDecisionCode = EntryShapeRefusal | 'missing-stamp' | 'keepall';
 
 /**
  * ISSUE-605: the stability check reads the selected removal span's node
@@ -70,55 +63,73 @@ export type ProcessControlInput = ProcessControl | AbortSignal | number;
 
 /**
  * A controlled pass's cancellation token, carried on its own fenced options
- * object (ISSUE-310) so the one seam that must refuse before it mutates
- * anything — the session guard's in-memory breaker — can read it without
- * threading the token through every planner. A symbol, so no host-visible
- * option key can collide with it (ISSUE-489).
+ * object (ISSUE-310) so the one seam that must refuse before it writes
+ * anything can read it without threading the token through every planner. A
+ * symbol, so no host-visible option key can collide with it (ISSUE-489).
  */
 const PASS_FENCE = Symbol('cremator.passFence');
 interface FencedOptions extends EngineOptions {
-  readonly [PASS_FENCE]?: { readonly cancelled: boolean };
+  readonly [PASS_FENCE]?: ValidationFence;
+}
+
+/**
+ * The largest delay `setTimeout` takes. The platform stores the delay in a
+ * signed 32-bit int and clamps a larger value to 1 ms, so an oversized deadline
+ * would cancel the pass at once — the same platform fact the ask seam refuses
+ * (ISSUE-425).
+ */
+const MAX_PASS_DEADLINE_MS = 2_147_483_647;
+
+/**
+ * Why one caller-supplied deadline is not a deadline, or null when it is one
+ * (ISSUE-910). `0` is the product's off switch and is valid; a non-finite, a
+ * negative and an out-of-range value are refused by name. Such a value would
+ * become an immediate cancel (`setTimeout(NaN)` on the platform is a 1 ms
+ * delay), and silently running without a deadline would hide the caller's
+ * misconfiguration, so the pass does not run at all.
+ */
+function deadlineIssueOf(timeoutMs: number | undefined): string | null {
+  if (timeoutMs === undefined || timeoutMs === 0) return null;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    return 'the pass control deadline must be a positive finite number, or 0 to disable '
+      + `the deadline; got ${String(timeoutMs)}`;
+  }
+  if (timeoutMs > MAX_PASS_DEADLINE_MS) {
+    return 'the pass control deadline must not exceed the platform timer range '
+      + `(${String(MAX_PASS_DEADLINE_MS)} ms); got ${String(timeoutMs)}`;
+  }
+  return null;
+}
+
+interface NormalizedControl {
+  /** The caller's control with a 0 deadline removed; undefined when none was given. */
+  readonly control: ProcessControl | undefined;
+  /** The named refusal of an invalid deadline; the pass does not run. */
+  readonly refusal: string | null;
 }
 
 const normalizeControl = (
   control: ProcessControlInput | undefined,
-): ProcessControl | undefined => {
-  if (control === undefined) return undefined;
-  if (typeof control === 'number') return { timeoutMs: control };
-  if (control instanceof AbortSignal) return { signal: control };
-  return control;
+): NormalizedControl => {
+  if (control === undefined) return { control: undefined, refusal: null };
+  const shaped: ProcessControl = typeof control === 'number' ? { timeoutMs: control }
+    : control instanceof AbortSignal ? { signal: control } : control;
+  const refusal = deadlineIssueOf(shaped.timeoutMs);
+  if (refusal !== null) return { control: undefined, refusal };
+  // 0 means no deadline (ISSUE-910), so the timer is never built for it.
+  if (shaped.timeoutMs !== 0) return { control: shaped, refusal: null };
+  return {
+    control: shaped.signal === undefined ? {} : { signal: shaped.signal },
+    refusal: null,
+  };
 };
-
-/**
- * One entry decision's journal issue. The entry lane's own codes are not in the
- * guard's `ValidationCode` vocabulary, and this ticket does not widen the guard;
- * the row still carries the exact code a caller reads, so a keepall is not
- * confused with a malformed answer.
- */
-const entryIssue = (code: EntryDecisionCode, detail: string,
-  nodeId: NodeId | null): ValidationIssue => ({
-  code: code as unknown as ValidationIssue['code'],
-  ruleId: ENTRY_SHAPE_RULE_ID, operationIndex: null, nodeId, detail,
-});
 
 /** The row a caller reads when the event's own kind is outside the engine's vocabulary. */
 const invalidEventIssue = (kind: unknown): ValidationIssue => ({
   code: 'invalid-event' as unknown as ValidationIssue['code'],
   ruleId: null, operationIndex: null, nodeId: null,
-  detail: `the event kind ${String(kind)} is not one of entry, at-rest, prune, forget`,
+  detail: `the event kind ${String(kind)} is not one of at-rest, prune, forget`,
 });
-
-/**
- * The landed bytes a hand-built entry event carries, or `null` when it has
- * none. A real `ToolResultNode` always carries a `Uint8Array`; a cast event may
- * omit `result` or spell `bytes` as anything, and hashing either would throw a
- * host-visible fault before the entry lane can journal its own code.
- */
-const landedBytes = (result: unknown): Uint8Array | null => {
-  if (result === null || typeof result !== 'object') return null;
-  const bytes = (result as { readonly bytes?: unknown }).bytes;
-  return bytes instanceof Uint8Array ? bytes : null;
-};
 
 /** The pass-wide invalidation fact a result reports, or `null` when nothing was written. */
 const passInvalidation = (invalidation: Invalidation): PassInvalidation | null =>
@@ -132,7 +143,6 @@ export class RacoonsEngine {
   private options: EngineOptions;
   private queue: Promise<void> = Promise.resolve();
   private readonly unchangedEvents = new Set<string>();
-  private readonly seenRefetches = new Set<string>();
   /** One `receipt-conflict` per intent and host; `committedState` runs every pass (R4). */
   private readonly reportedConflicts = new Set<string>();
   /** The session's guard, created on first use; see `guardFor`. */
@@ -150,9 +160,9 @@ export class RacoonsEngine {
 
   /**
    * Re-derive the per-session config after the mount's route changed mid-session
-   * (ISSUE-469). The guard reads `config.floorBytes` on every pass, so the ask
-   * gate's refreshed floor and the enforced floor are one value. No cap, retry
-   * count or timeout is introduced (ADR-0060; standing rule 7).
+   * (ISSUE-469). The guard reads this config on every pass, so the mount's
+   * refreshed values are the enforced ones. No cap, retry count or timeout is
+   * introduced (ADR-0060; standing rule 7).
    */
   updateConfig(config: EngineOptions['config']): void {
     this.options = { ...this.options, config: structuredClone(config) };
@@ -170,7 +180,14 @@ export class RacoonsEngine {
       return Promise.resolve(result('rejected'));
     }
     const normalized = normalizeControl(control);
-    const pending = this.queue.then(() => this.runControlled(owned, normalized));
+    if (normalized.refusal !== null) {
+      // The caller's own deadline is malformed; the event is not the defect and
+      // no pass runs. The refusal is named, never turned into a timer (ISSUE-910).
+      this.emit({ kind: 'error', eventId: owned.eventId, stage: 'apply',
+        message: normalized.refusal });
+      return Promise.resolve(result('rejected'));
+    }
+    const pending = this.queue.then(() => this.runControlled(owned, normalized.control));
     this.queue = pending.then(() => undefined, () => undefined);
     return pending;
   }
@@ -218,10 +235,11 @@ export class RacoonsEngine {
    */
   private reportConflicts(conflicts: readonly ReceiptConflict[]): void {
     for (const conflict of conflicts) {
-      const key = `${conflict.intentId}\u0000${conflict.host}`;
+      const key = `${conflict.intentId}\u0000${conflict.host}\u0000${conflict.field ?? ''}`;
       if (this.reportedConflicts.has(key)) continue;
       this.reportedConflicts.add(key);
-      this.emit({ kind: 'receipt-conflict', intentId: conflict.intentId, host: conflict.host });
+      this.emit({ kind: 'receipt-conflict', intentId: conflict.intentId, host: conflict.host,
+        ...(conflict.field === undefined ? {} : { field: conflict.field }) });
     }
   }
 
@@ -254,7 +272,10 @@ export class RacoonsEngine {
   ): Promise<EngineResult> {
     const signal = control?.signal;
     const timeoutMs = control?.timeoutMs;
-    if (signal === undefined && timeoutMs === undefined) return this.run(input, this.options);
+    // 0 is the product's off switch (ISSUE-910): no deadline exists even if a
+    // caller hands one straight to this seam, so no timer is built.
+    const deadlineMs = timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined;
+    if (signal === undefined && deadlineMs === undefined) return this.run(input, this.options);
     if (signal?.aborted === true) return this.cancelled(input, 'the pass was aborted before it started');
     // The fence travels with this pass: cancellation releases the queue, and the
     // orphaned run's late host mutations and ledger appends are refused even
@@ -267,9 +288,9 @@ export class RacoonsEngine {
         fence.cancelled = true;
         resolve(this.cancelled(input, message));
       };
-      if (timeoutMs !== undefined) {
-        timer = setTimeout(() => { cancel(`the pass exceeded its ${String(timeoutMs)}ms deadline`); },
-          Math.max(0, timeoutMs));
+      if (deadlineMs !== undefined) {
+        timer = setTimeout(() => { cancel(`the pass exceeded its ${String(deadlineMs)}ms deadline`); },
+          deadlineMs);
       }
       if (signal !== undefined) {
         onAbort = () => { cancel('the pass was aborted'); };
@@ -322,21 +343,20 @@ export class RacoonsEngine {
   }
 
   /**
-   * Appends one validation row the entry lane authored itself (ADR-0022 §14:
-   * one journal record names the code, and the reliability switch is not
-   * incremented by an ask failure). The row is the replay record too: a later
-   * pass finds it by event id and never replays the event.
+   * Appends one validation row this engine authored itself (one journal record
+   * names the code). The row is the replay record too: a later pass finds it by
+   * event id and never replays the event.
    */
   private async journalValidation(
-    input: EngineInput, o: EngineOptions, snapshot: SessionSnapshot, state: BreakerState,
+    input: EngineInput, o: EngineOptions, snapshot: SessionSnapshot,
     ok: boolean, issues: readonly ValidationIssue[],
   ): Promise<void> {
     const event = { kind: 'validation' as const, sessionId: o.sessionId,
       eventKey: `engine-validation:${JSON.stringify([o.sessionId, input.eventId])}`,
       atMs: o.clock.nowMs(), eventId: input.eventId, ok, issues: [...issues],
-      breaker: state, engineTurnOrdinal: snapshot.currentTurnOrdinal };
+      engineTurnOrdinal: snapshot.currentTurnOrdinal };
     await o.ledger.append(event);
-    this.emit({ kind: 'validation', eventId: input.eventId, ok, issues: event.issues, breaker: state });
+    this.emit({ kind: 'validation', eventId: input.eventId, ok, issues: event.issues });
   }
 
   /**
@@ -344,55 +364,15 @@ export class RacoonsEngine {
    * coded refusal and leaves the engine ready for the next pass (ISSUE-268).
    */
   private async refuseMalformed(
-    input: EngineInput, o: EngineOptions, snapshot: SessionSnapshot, state: BreakerState,
+    input: EngineInput, o: EngineOptions, snapshot: SessionSnapshot,
     error: unknown, invalidation: PassInvalidation | null,
   ): Promise<EngineResult> {
     const detail = error instanceof Error ? error.message : 'the event could not be planned';
     const issue: ValidationIssue = { code: 'invalid-plan', ruleId: null,
-      operationIndex: null, nodeId: input.kind === 'entry' ? input.result?.id ?? null : null,
+      operationIndex: null, nodeId: null,
       detail: `the ${String(input.kind)} event could not be planned: ${detail}` };
-    await this.journalValidation(input, o, snapshot, state, false, [issue]);
-    return { ...result('rejected', { ok: false, issues: [issue], breaker: state }), invalidation };
-  }
-
-  /**
-   * One answered entry's decision (ISSUE-056; ADR-0022 §11–§14). A shape goes
-   * to the guard; a refusal or keepall appends one coded validation row, so the
-   * caller can distinguish them from an unplanned entry. The reliability switch
-   * is unchanged: an ask failure does not count on it.
-   */
-  private async settleEntryAnswer(
-    input: Extract<EngineInput, { readonly kind: 'entry' }>, o: EngineOptions,
-    snapshot: SessionSnapshot,
-    state: BreakerState, sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
-    invalidation: PassInvalidation | null,
-  ): Promise<EngineResult> {
-    let decision: EntryShapePlan | null;
-    try {
-      decision = planEntryDecision(input, snapshot);
-    } catch (error: unknown) {
-      return this.refuseMalformed(input, o, snapshot, state, error, invalidation);
-    }
-    if (decision === null) {
-      const issue = entryIssue('missing-stamp',
-        'the answered entry carries no landed-unit stamp', input.result?.id ?? null);
-      await this.journalValidation(input, o, snapshot, state, false, [issue]);
-      return { ...result('rejected', { ok: false, issues: [issue], breaker: state }), invalidation };
-    }
-    if (decision.action === 'refuse') {
-      const issue = entryIssue(decision.code, decision.detail, input.result?.id ?? null);
-      await this.journalValidation(input, o, snapshot, state, false, [issue]);
-      return { ...result('rejected', { ok: false, issues: [issue], breaker: state }), invalidation };
-    }
-    if (decision.action === 'keepall') {
-      const issue = entryIssue('keepall',
-        'the answer keeps everything; no operation is planned', input.result?.id ?? null);
-      await this.journalValidation(input, o, snapshot, state, true, [issue]);
-      return { ...result('unchanged'), invalidation };
-    }
-    const outcome = await this.guardAndApply(input, o, snapshot, [decision.plan], state,
-      sealedEpisodeIds, nowMs);
-    return { ...outcome, invalidation };
+    await this.journalValidation(input, o, snapshot, false, [issue]);
+    return { ...result('rejected', { ok: false, issues: [issue] }), invalidation };
   }
 
   private async run(input: EngineInput, o: EngineOptions): Promise<EngineResult> {
@@ -417,22 +397,10 @@ export class RacoonsEngine {
       // carries it, so name the intent and the skip before blocking (ISSUE-556).
       for (const failure of committed.unread) {
         this.emit({ kind: 'error', eventId: input.eventId, stage: 'recovery',
-          message: `receipt read failed for ${failure.intentId}: ${failure.message}` });
+          message: `the applied record read failed for ${failure.intentId}: ${failure.message}` });
       }
       this.emit({ kind: 'skip', eventId: input.eventId, ruleId: null, reason: 'recovery-pending' });
       return result('recovery-pending');
-    }
-    const state = breakerState(entries);
-    // A disable read from the ledger is history: it asks for its one notice and
-    // never ends the pass, because ending it would leave no validation able to
-    // clear it.
-    if (state.disabled) {
-      await persistBreaker(o, snapshot.currentTurnOrdinal, entries);
-      const notice = await announceBreaker(o, this.telemetry, snapshot,
-        await readEntries(o.ledger, o.sessionId), committed.notices);
-      if (notice === 'blocked') return result('recovery-pending');
-      // The notice is a host application: plan against the surface it produced.
-      if (notice === 'appended') snapshot = structuredClone(await o.port.snapshot());
     }
     const prior = committed.events.get(input.eventId);
     if (committed.events.has(input.eventId)) {
@@ -445,25 +413,16 @@ export class RacoonsEngine {
     if (priorValidation?.kind === 'validation') {
       // Validation persisted but no applied intent: never replay this event automatically.
       return priorValidation.ok ? result('unchanged') : result('rejected', {
-        ok: false, issues: priorValidation.issues, breaker: priorValidation.breaker,
+        ok: false, issues: priorValidation.issues,
       });
     }
-    if (input.kind !== 'entry' && input.kind !== 'at-rest'
-      && input.kind !== 'prune' && input.kind !== 'forget') {
+    if (input.kind !== 'at-rest' && input.kind !== 'prune' && input.kind !== 'forget') {
       // An unknown kind is the event's defect, not a rule pass: it journals one
       // coded row instead of falling through to skip / no-plan (ISSUE-268).
       const issue = invalidEventIssue((input as { readonly kind?: unknown }).kind);
-      await this.journalValidation(input, o, snapshot, state, false, [issue]);
-      return result('rejected', { ok: false, issues: [issue], breaker: state });
+      await this.journalValidation(input, o, snapshot, false, [issue]);
+      return result('rejected', { ok: false, issues: [issue] });
     }
-    if (input.kind === 'entry' && input.answer === undefined
-      && landedBytes(input.result) === null) {
-      // An entry observation with no usable landed result cannot be planned;
-      // it is refused by code and the next pass still runs (ISSUE-268).
-      return this.refuseMalformed(input, o, snapshot, state,
-        new Error('the entry event carries no landed result bytes'), null);
-    }
-    await this.refetch(input, entries);
     if (input.kind === 'at-rest' && !o.capabilities.atRest) return result('unchanged');
     const nowMs = o.clock.nowMs();
     // The write invalidation this pass plans against (PRD §6.7; ISSUE-045 chunk
@@ -477,42 +436,23 @@ export class RacoonsEngine {
     // A prune event carries a pass already asked and merged; it never runs the
     // rules.
     if (input.kind === 'prune') {
-      return { ...await this.settlePrune(input, o, planning, state,
+      return { ...await this.settlePrune(input, o, planning,
         committed.sealedEpisodeIds, nowMs), invalidation: fact };
     }
     // A forget event is the human's own request; it never runs the rules either
     // (ISSUE-045 chunk C1). A refused request still reaches the guard, so the
-    // refusal is recorded and counts on the breaker.
+    // refusal is recorded.
     if (input.kind === 'forget') {
-      return { ...await this.settleForget(input, o, planning, state,
+      return { ...await this.settleForget(input, o, planning,
         committed.sealedEpisodeIds, nowMs), invalidation: fact };
     }
     // 3–4. Fresh zone and isolated rules share one base revision.
-    //
-    // An entry event under the land-first protocol (ISSUE-058 chunk P3a;
-    // ADR-0022 §2): the host wrote the result BEFORE RACOONS saw it, so an
-    // OBSERVATION plans nothing in place. The result is already a snapshot node,
-    // so any unit over it is the tracker's ordinary mint from the snapshot's own
-    // bytes, and the result stays landed whole. The rules never see this event,
-    // and nothing is asked, marked or rewritten here; the entry checkpoint's ask
-    // is the mount's, at its next legal append point. A DECISION exists only
-    // when the mount collected an answer and hands it in on the same kind of
-    // event; even then it is one shape over the LANDED unit, never an in-place
-    // rewrite of a node on its way in (ADR-0022 §11–§12).
-    // An answered entry is a DECISION, not a rule pass: it is planned by the
-    // entry planner directly so a refusal reaches the caller as a coded row
-    // (ISSUE-058 chunk P3a; ISSUE-268; ADR-0022 §11–§14).
-    if (input.kind === 'entry' && input.answer !== undefined) {
-      return this.settleEntryAnswer(input, o, planning, state, committed.sealedEpisodeIds,
-        nowMs, fact);
-    }
     let plans: RulePlan[];
     try {
-      plans = input.kind === 'entry' ? []
-        : planApplication(o, input, planning, episodes, committed.sealedEpisodeIds, nowMs);
+      plans = planApplication(o, input, planning, episodes, committed.sealedEpisodeIds, nowMs);
     } catch (error: unknown) {
       // A malformed event is refused by code; the engine keeps running.
-      return this.refuseMalformed(input, o, snapshot, state, error, fact);
+      return this.refuseMalformed(input, o, snapshot, error, fact);
     }
     if (plans.length === 0) {
       this.emit({ kind: 'skip', eventId: input.eventId, ruleId: null, reason: 'no-plan' });
@@ -520,7 +460,7 @@ export class RacoonsEngine {
       return { ...result('unchanged'), invalidation: fact };
     }
     // 5–9. Guard, apply.
-    const outcome = await this.guardAndApply(input, o, planning, plans, state,
+    const outcome = await this.guardAndApply(input, o, planning, plans,
       committed.sealedEpisodeIds, nowMs);
     return { ...outcome, invalidation: fact };
   }
@@ -553,7 +493,7 @@ export class RacoonsEngine {
   private async settlePrune(
     input: Extract<EngineInput, { kind: 'prune' }>, o: EngineOptions,
     snapshot: SessionSnapshot,
-    state: BreakerState, sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
+    sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
   ): Promise<EngineResult> {
     if (o.config.protocol.enforcement === 'record-only') {
       // Explicit opt-out: the pass's record belongs to the pass; nothing applies.
@@ -570,7 +510,7 @@ export class RacoonsEngine {
     try {
       plans = planApplication(o, input, snapshot, [], sealedEpisodeIds, nowMs);
     } catch (error: unknown) {
-      return this.refuseMalformed(input, o, snapshot, state, error, null);
+      return this.refuseMalformed(input, o, snapshot, error, null);
     }
     if (plans.length === 0) {
       // Nothing left to remove (a replayed document over changed bytes).
@@ -578,20 +518,19 @@ export class RacoonsEngine {
       this.unchangedEvents.add(input.eventId);
       return result('unchanged');
     }
-    return this.guardAndApply(input, o, snapshot, plans, state, sealedEpisodeIds, nowMs);
+    return this.guardAndApply(input, o, snapshot, plans, sealedEpisodeIds, nowMs);
   }
 
   /**
    * Applies one manual forget request (PRD §6.2; ISSUE-045 chunk C1). The
    * human's request is planned by `engine/forget.ts` and applied through the
    * same `guardAndApply` every other removal uses, so a forget is one
-   * checkpoint-revert with one receipt — and any refusal removes nothing and
-   * counts on the breaker like every validation failure.
+   * checkpoint-revert with one receipt — and any refusal removes nothing.
    *
    * A request that resolves to no unit still reaches the guard: its
    * `checks-forget` re-derives the resolution independently and records
-   * `unresolved-request`, and the breaker sees the refusal. Planning nothing
-   * and skipping the guard would let a bad request pass silently.
+   * `unresolved-request`. Planning nothing and skipping the guard would let a
+   * bad request pass silently.
    *
    * `record-only` is the session's explicit opt-out of enforcement, so it takes
    * a forget exactly as it takes a prune pass: recorded, applied nothing.
@@ -599,7 +538,7 @@ export class RacoonsEngine {
   private async settleForget(
     input: Extract<EngineInput, { kind: 'forget' }>, o: EngineOptions,
     snapshot: SessionSnapshot,
-    state: BreakerState, sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
+    sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
   ): Promise<EngineResult> {
     if (o.config.protocol.enforcement === 'record-only') {
       // The session's explicit opt-out of enforcement takes a forget exactly as
@@ -611,20 +550,19 @@ export class RacoonsEngine {
     try {
       plans = planApplication(o, input, snapshot, [], sealedEpisodeIds, nowMs);
     } catch (error: unknown) {
-      return this.refuseMalformed(input, o, snapshot, state, error, null);
+      return this.refuseMalformed(input, o, snapshot, error, null);
     }
-    return this.guardAndApply(input, o, snapshot, plans, state, sealedEpisodeIds, nowMs);
+    return this.guardAndApply(input, o, snapshot, plans, sealedEpisodeIds, nowMs);
   }
 
   /**
-   * The session's one guard. The breaker is session state, so rebuilding the
-   * guard per pass would throw its accounting away; the injected guard wins when
-   * a host supplies one. The ledger seeds it once, at the first pass.
+   * The session's one guard, built lazily; the injected guard wins when a host
+   * supplies one.
    */
-  private guardFor(state: BreakerState): Guard {
+  private guardFor(): Guard {
     const injected = this.options.guard;
     if (injected !== undefined) return injected;
-    this.guard ??= new Guard({ ledger: this.options.ledger, initialState: state });
+    this.guard ??= new Guard({ ledger: this.options.ledger });
     return this.guard;
   }
 
@@ -637,15 +575,13 @@ export class RacoonsEngine {
   private async guardAndApply(
     input: EngineInput, o: EngineOptions, snapshot: SessionSnapshot,
     plans: readonly RulePlan[],
-    state: BreakerState, sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
+    sealedEpisodeIds: readonly EpisodeId[], nowMs: number,
   ): Promise<EngineResult> {
-    const guard = this.guardFor(state);
-    // A cancelled pass's late run must not touch the session's one breaker:
-    // `validate` records success or failure on it, and the fenced append below
-    // would then throw, so the mutation never reaches the journal and the
-    // in-memory streak stops agreeing with the record the notice claims
-    // (ISSUE-489). Reads pass the fence, so reaching here cancelled is exactly
-    // that orphaned run.
+    const guard = this.guardFor();
+    // A cancelled pass's late run must not plan or apply anything: the fenced
+    // ledger and port refuse every write, so reaching here cancelled is exactly
+    // that orphaned run (ISSUE-489). Reads pass the fence, so the check below
+    // is the first write-free exit.
     if ((o as FencedOptions)[PASS_FENCE]?.cancelled === true) {
       return this.cancelled(input, 'the pass was cancelled before validation');
     }
@@ -664,10 +600,10 @@ export class RacoonsEngine {
     const validationEvent = { kind: 'validation' as const, sessionId: o.sessionId,
       eventKey: `engine-validation:${JSON.stringify([o.sessionId, input.eventId])}`,
       atMs: nowMs, eventId: input.eventId, ok: validation.ok,
-      issues: validation.ok ? [] : validation.issues, breaker: validation.breaker,
+      issues: validation.ok ? [] : validation.issues,
       engineTurnOrdinal: target.currentTurnOrdinal };
     this.emit({ kind: 'validation', eventId: input.eventId, ok: validation.ok,
-      issues: validationEvent.issues, breaker: validation.breaker });
+      issues: validationEvent.issues });
     // A transient storage refusal is not the event's verdict (ISSUE-313 is the
     // only source of the `ledger-io` code). Journaling it as an ok:false row
     // would make the replay check below answer `rejected` for the event forever
@@ -680,14 +616,7 @@ export class RacoonsEngine {
     }
     if (!validation.ok) {
       await o.ledger.append(validationEvent);
-      if (validation.breaker.disabled) {
-        // A refusal while the breaker is already quiet appends no marker, so it
-        // reports no disable: the telemetry must match the ledger's one row.
-        const appended = await persistBreaker(o, snapshot.currentTurnOrdinal,
-          await readEntries(o.ledger, o.sessionId));
-        if (appended) this.emit({ kind: 'breaker-disabled', consecutiveValidationFailures: 2 });
-      }
-      return result(validation.breaker.disabled ? 'disabled' : 'rejected', validation);
+      return result('rejected', validation);
     }
     if (validation.application.replacements.length + validation.application.appendRecords.length === 0) {
       await o.ledger.append(validationEvent);
@@ -710,35 +639,9 @@ export class RacoonsEngine {
       return { ...applied, validation };
     } catch (error: unknown) {
       this.emit({ kind: 'error', eventId: input.eventId, stage: 'ledger',
-        message: error instanceof Error ? error.message : 'Ledger preparation failed' });
+        message: error instanceof Error ? error.message : 'Backup preparation failed' });
       return result('recovery-pending', validation);
     }
   }
 
-  private async refetch(input: EngineInput, entries: readonly LedgerEntry[]): Promise<void> {
-    if (input.kind !== 'entry' || this.seenRefetches.has(input.eventId)) return;
-    // Hashing is the first dereference of the landed result, and a hand-built
-    // event may carry no result or non-byte bytes. Hashing such an event would
-    // throw into `runControlled` before its decision row exists, so the guard
-    // returns here and lets the entry branch journal the code. The id is not
-    // recorded, so the malformed event never looks refetched (ISSUE-268).
-    const bytes = landedBytes(input.result);
-    if (bytes === null) return;
-    this.seenRefetches.add(input.eventId);
-    const hash = await sha256(bytes);
-    const applied = new Set(entries.flatMap(({ event }) => event.kind === 'applied'
-      ? [event.receipt.intentId] : []));
-    const emitted = new Set<string>();
-    for (const { event } of entries) {
-      const details = metadata(event);
-      if (event.kind !== 'prepared' || details === null || !applied.has(event.intentId)) continue;
-      for (const item of details.sources) {
-        if (item.source.sha256 !== hash
-          || item.source.byteLength !== bytes.length || emitted.has(item.recallId)) continue;
-        emitted.add(item.recallId);
-        this.emit({ kind: 'refetch', sourceSha256: item.source.sha256,
-          recallId: item.recallId, fetchedBytes: bytes.length });
-      }
-    }
-  }
 }

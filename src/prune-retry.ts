@@ -1,13 +1,14 @@
 /**
  * The big prune's ONE correction turn, driven from the pass (ISSUE-113).
  *
- * The table loop already gives a refused row one more ask: the carry scheduler
- * (`planCarryOver`, ADR-0009's second amendment) puts it at the front of the
- * next table and a second failure is final. What no turn ever did is say WHY
- * the previous answer could not be applied: the catch-up table repeats the
- * plain contract and the row, with no statement of the refusal. This module
- * spends the pass's one remaining ask on exactly the rows whose LAST attempt
- * refused, as the owner-approved correction turn (ISSUE-113, 2026-10-29).
+ * This module IS the pass's one retry. The table asks each row once; a refused
+ * row is final there, and this turn is the single second ask, which says WHY the
+ * previous answer could not be applied (ADR-0022 §6, "exactly one correction
+ * turn … Exactly one retry, no loop"; §4, "no re-ask"). The blind catch-up table
+ * that used to ask the same row a second time before this turn — repeating the
+ * plain contract with no statement of the refusal — is removed (ISSUE-1224,
+ * owner ruling 2026-12-07: "allows one retry only"), so a refused row is put to
+ * the model at most twice in a pass: once in the table, once here.
  *
  * It appends that turn to the SAME fork and sends once. Re-asked rows keep
  * their indices — `pruneCorrectionMessage` re-renders the same rows through
@@ -135,7 +136,9 @@ export async function retryRefusedRows(options: CorrectionTurnOptions): Promise<
         expected: { systemHash: fork.systemHash, toolsHash: fork.toolsHash } },
       { provider: options.route?.provider ?? '', model: options.route?.model ?? '',
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-        ...(options.signal === undefined ? {} : { signal: options.signal }) });
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        // ISSUE-891: the correction names its host session like the table does.
+        sessionId });
   } catch (error) {
     journal('prune-send-refused', { sessionId, round, retried: true,
       code: error instanceof ForkError ? error.code : null, message: messageOf(error) });
@@ -149,7 +152,8 @@ export async function retryRefusedRows(options: CorrectionTurnOptions): Promise<
     // `retried`, so the meter sums both under one lane.
     if (reply.usage !== undefined) {
       journal('prune-ask', { sessionId, round, tables: loop.tables + 1, usage: reply.usage,
-        status: 'refused', retried: true, reason: reply.reason, code: reply.code });
+        status: 'refused', retried: true, reason: reply.reason, code: reply.code,
+        turn: loop.tables + 1, kinds: ['all'] });
     }
     return loop;
   }
@@ -158,7 +162,7 @@ export async function retryRefusedRows(options: CorrectionTurnOptions): Promise<
   // table ordinal names the send this reading belongs to (ISSUE-178).
   if (reply.usage !== undefined) {
     journal('prune-ask', { sessionId, round, tables: loop.tables + 1, usage: reply.usage,
-      status: 'answered', retried: true });
+      status: 'answered', retried: true, turn: loop.tables + 1, kinds: ['all'] });
   }
 
   const correctionFork = appendVerdict(fork, reply.text);
@@ -215,6 +219,13 @@ export async function retryRefusedRows(options: CorrectionTurnOptions): Promise<
     tables: table,
     answeredTables: loop.answeredTables + 1,
     attempts: [...loop.attempts, reading],
+    // ADR-0081: the correction is the pass's last send over the MERGED outcome
+    // of every per-kind turn, so its count closes the per-turn record. Its rows
+    // are the refused ones that were re-asked, and its answers are the recovered
+    // ones; nothing is per-turn here, hence `kind: 'all'`.
+    turnCounts: [...loop.turnCounts, { turn: table, kind: 'all', rows: rows.length,
+      answered: corrected, refused: indices.length - corrected,
+      rejected: correctionReading.rejected.length }],
     attemptTotals: {
       tables: loop.attemptTotals.tables + 1,
       carried: loop.attemptTotals.carried,
@@ -227,9 +238,9 @@ export async function retryRefusedRows(options: CorrectionTurnOptions): Promise<
 }
 
 /**
- * The correction's per-index attempt ordinal: one past the highest the loop
- * journaled. Derived, never a constant, so a one-table pass reports the
- * correction as attempt 2 and a carried pass reports it as attempt 3.
+ * The correction's per-index attempt ordinal: one past the highest the table
+ * journaled. Derived, never a constant: the table journals attempt 1 and the
+ * correction therefore reports itself as attempt 2.
  */
 function correctionAttemptOf(loop: TableLoopOutcome): number {
   let highest = 1;

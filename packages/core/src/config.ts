@@ -67,37 +67,6 @@ export interface DedupeConfig {
   readonly classes?: DedupeClasses;
 }
 
-/** How the batched entry ask chooses when to fire (ISSUE-128). */
-export type EntryAskTriggerMode = "count" | "landed-bytes";
-
-/**
- * The entry ask's trigger, declared as one object so a mode and its number
- * travel together (ISSUE-128, the live run's configuration). `count` is today's
- * cadence and reads `entryAskBatchSize`; `landed-bytes` fires when the eligible
- * results' own bytes landed since the last fire reach `bytes`.
- */
-export interface EntryAskTriggerConfig {
-  readonly mode: EntryAskTriggerMode;
-  /**
-   * Landed bytes that fire one ask. Required in `landed-bytes` mode: a trigger
-   * with no threshold would never fire and never say why.
-   */
-  readonly bytes?: number;
-}
-
-/**
- * The answer grammar the batched entry ask states (ISSUE-129; ISSUE-183; the
- * live run's configuration). `jsonl-20` is the shipped default (owner ruling
- * 2026-11-05): one JSON object per row per line, so a malformed line refuses
- * that row only. `3option` is the original contract, byte for byte, and stays
- * selectable by name; `two-option` has no line-level option: a row is
- * `{"keepall":true}` or `{"forgetall":"…"}`, and a row that names lines is
- * refused and keeps. `jsonl-20-nokeepall` is `jsonl-20` with `keepall`
- * removed: a row answers `forgetall` or `keeplines`, and a whole row is kept as
- * a full-range `keeplines` with summary `None`.
- */
-export type EntryAskGrammar = "3option" | "two-option" | "jsonl-20" | "jsonl-20-nokeepall";
-
 /**
  * The bulk prune ask's answer grammar. `nokeepall` is the shipped default
  * (ADR-0056): it offers only `forgetall` and `keeplines`, and a whole unit is
@@ -108,18 +77,39 @@ export type PruneAskGrammar = "3option" | "nokeepall";
 
 /**
  * The grammar a prune plan's label carries (ISSUE-522). The bulk grammars above
- * plus the entry contract's own two-verdict spelling, `jsonl-20-nokeepall`: an
- * adapter whose table prompt IS that entry message labels its plan with it, so
- * the label names the grammar the ask actually stated. It is a label, not a new
+ * plus the table message's own two-verdict spelling, `jsonl-20-nokeepall`: an
+ * adapter whose table prompt IS that message labels its plan with it, so the
+ * label names the grammar the ask actually stated. It is a label, not a new
  * answer shape — `isTwoVerdictGrammar` decides the gate for every spelling.
  */
 export type PrunePlanGrammar = PruneAskGrammar | "jsonl-20-nokeepall";
+
+/**
+ * What the table ask covers (ADR-0079). `results` is the shipped scope: one
+ * table over tool results only, which is today's ask byte for byte. `expanded`
+ * additionally offers tool-call arguments and resendable assistant reasoning as
+ * rows. Absent means `results`. This build resolves and carries the key, and
+ * nothing reads it yet, so no row or ask byte moves.
+ */
+export type PruneAskScope = "results" | "expanded";
+
+/**
+ * How one bulk pass lays its rows out across sends (ADR-0081). `single` is the
+ * shipped one-table-one-turn ask, byte for byte. `per-kind` grows ONE fork in
+ * three turns — tool results, then reasoning, then arguments — each turn's text
+ * being the shipped `jsonl-20-nokeepall` message over that turn's own rows.
+ * Absent resolves to `single` — the product default everywhere (owner ruling,
+ * 2026-11-30: "one turn be default"); see `DEFAULT_CONFIG` and the mount's
+ * resolver. `per-kind`
+ * needs the expanded scope and a two-verdict grammar; a lane that declares it
+ * with either absent kind of support is refused by name.
+ */
+export type PruneAskTurns = "single" | "per-kind";
 
 export interface RacoonsConfig {
   readonly thresholds: Thresholds;
   readonly freshZone: FreshZoneConfig;
   readonly sealMode: "append" | "replace";
-  readonly validationFailureLimit: 2;
   readonly protocol: ProtocolConfig;
   /**
    * The size floor in bytes (ADR-0020 Decision 3): a tool result under it lands
@@ -128,37 +118,6 @@ export interface RacoonsConfig {
    * model id. It is not `protocol.barBytes`, which keeps the bulk-pass job.
    */
   readonly floorBytes?: number;
-  /**
-   * Eligible results per batched entry ask (ADR-0035 §3): a positive safe
-   * integer. Absent or `1` is today's cadence — every eligible result is asked
-   * immediately, one ask each — and `1` is the shipped default. `3`, `6` and
-   * `12` are arm measurement values, never defaults; a batch that never fills
-   * is carried and never asked, so its units keep (ADR-0035 §6).
-   */
-  readonly entryAskBatchSize?: number;
-  /**
-   * What fires the batched entry ask (ISSUE-128; the live run's configuration).
-   * Absent is `count`: `entryAskBatchSize` governs and the ask stream is today's,
-   * byte for byte. `landed-bytes` sums the eligible results' own bytes since the
-   * last fire — a monotone accumulator no prune can lower — and fires the whole
-   * pending stream when the sum reaches `bytes`, which is then required. The
-   * count knob is unread in that mode.
-   */
-  readonly entryAskTrigger?: EntryAskTriggerConfig;
-  /**
-   * The answer grammar the batched entry ask states (ISSUE-129; ISSUE-183; the
-   * live run's configuration). Absent is `jsonl-20`, the shipped default (owner
-   * ruling 2026-11-05) and the value `DEFAULT_CONFIG` carries: one JSON object
-   * per row per line, with a summary beside the action key; a malformed line
-   * refuses that row only. `3option`, the original contract, and `two-option`
-   * stay selectable by name. `two-option` asks for `{"keepall":true}` or
-   * `{"forgetall":"…"}` per row and has no line-level option: a row that names
-   * lines is a refused row that keeps, and no range can be wrong, so the one
-   * correction turn is unreachable on this grammar. `jsonl-20-nokeepall` is
-   * `jsonl-20` without `keepall`: `forgetall` or `keeplines` per row, and a
-   * whole row is a full-range `keeplines` with summary `None`.
-   */
-  readonly entryAskGrammar?: EntryAskGrammar;
   /**
    * The bulk prune ask's answer grammar. Absent is `nokeepall`, the shipped
    * default (ADR-0056): it offers only `forgetall` and `keeplines`, and a whole
@@ -169,6 +128,40 @@ export interface RacoonsConfig {
    * entry asset and the two-verdict gate.
    */
   readonly pruneAskGrammar?: PrunePlanGrammar;
+  /**
+   * The table's unit scope (ADR-0079). Absent is `results`, the shipped ask:
+   * tool results only. `expanded` admits tool-call arguments and resendable
+   * assistant reasoning as tableable, withheld units. The mount reads the key;
+   * core itself plans every unit a caller hands it, and a withheld unit never
+   * enters a removal lane.
+   */
+  readonly pruneAskScope?: PruneAskScope;
+  /**
+   * The bulk ask's turn layout (ADR-0081). `single` is the shipped ask: one
+   * user turn, one answer. `per-kind` keeps one fork and sends three turns —
+   * tool results, reasoning, arguments — each with the shipped
+   * `jsonl-20-nokeepall` message over that turn's rows, global indices, the end
+   * anchor on the last turn, and one correction after the final answer. Absent
+   * resolves to `single`, the product default everywhere (owner ruling,
+   * 2026-11-30: "one turn be default"). The product default pair
+   * (`results` + `single`) is byte-identical either way; a results-only pass
+   * under `per-kind` composes exactly one turn.
+   */
+  readonly pruneAskTurns?: PruneAskTurns;
+  /**
+   * ADR-0130: the tier-1 bar a pass measures growth against while the host
+   * window is unknown, in tokens. Absent is `DEFAULT_CONFIG.windowlessT1BarTokens`
+   * (100,000). It stands in only while no window resolves; a known window keeps
+   * half of itself, and an explicit bar still wins.
+   */
+  readonly windowlessT1BarTokens?: number;
+  /**
+   * ADR-0130: the post-pass reading, in tokens, at or over which the fold is
+   * armed while the host window is unknown. Absent is
+   * `DEFAULT_CONFIG.windowlessEscalationTokens` (160,000). A known window reads
+   * the configured tier-2 post-pass ratio instead.
+   */
+  readonly windowlessEscalationTokens?: number;
 }
 
 /** The default size floor: the calibration note's average of its nine rows. */
@@ -214,19 +207,23 @@ export const DEFAULT_CONFIG: RacoonsConfig = {
     maxBytes: null,
   },
   sealMode: "append",
-  validationFailureLimit: 2,
   // ADR-0020 Decision 3: the measured default, not a provisional guess
   // (`docs/research/floor-calibration-2026-10-26.md` §6).
   floorBytes: DEFAULT_FLOOR_BYTES,
-  // ADR-0035 §3, §8: batched entry asks ship off. `1` is today's per-result
-  // cadence; the arm values 3/6/12 live in a launch row, never here.
-  entryAskBatchSize: 1,
-  // Owner ruling 2026-11-05: `jsonl-20` is the default answer format the model
-  // is asked for. The other ids stay selectable by name.
-  entryAskGrammar: "jsonl-20",
   // ADR-0056: the bulk prune ask ships the two-option contract; `3option` stays
   // selectable by name.
   pruneAskGrammar: "nokeepall",
+  // ADR-0079: the table still covers tool results only. `expanded` is the
+  // opt-in groundwork; nothing reads it in this build.
+  pruneAskScope: "results",
+  // Owner ruling 2026-11-30 ("one turn be default"): the product default is the
+  // one-turn layout, byte for byte today's message. ADR-0081's `per-kind` stays
+  // an option; a declared `per-kind` needs the expanded scope.
+  pruneAskTurns: "single",
+  // Owner ruling 2026-12-08 (ADR-0130): a pass with no window is measured
+  // against these two numbers — "by default t1 at 100k and escalate at 160k".
+  windowlessT1BarTokens: 100_000,
+  windowlessEscalationTokens: 160_000,
   // Provisional (H-011): measurement sets these.
   protocol: {
     // Owner ruling 2026-11-08 (ADR-0051): the eligibility floor is 512 bytes;
@@ -265,59 +262,52 @@ export function validateConfig(config: unknown): string[] {
   if (config["sealMode"] !== "append" && config["sealMode"] !== "replace") {
     problems.push('sealMode must be "append" or "replace".');
   }
-  if (config["validationFailureLimit"] !== 2) {
-    problems.push("validationFailureLimit must be 2.");
-  }
   // ADR-0020 Decision 3: the size floor is optional (the default is 512) but a
   // declared value must be a positive integer; zero would floor nothing.
   if (config["floorBytes"] !== undefined) {
     checkPositiveCount(problems, "floorBytes", config["floorBytes"]);
   }
-  // ADR-0035 §3: the batch knob is optional (the default is 1) but a declared
-  // value must be a positive integer; zero would never fire an ask.
-  if (config["entryAskBatchSize"] !== undefined) {
-    checkPositiveCount(problems, "entryAskBatchSize", config["entryAskBatchSize"]);
-  }
-  // ISSUE-128: the trigger is optional (absent = count mode, today's cadence). A
-  // `landed-bytes` mode without a threshold never fires, so the number is
-  // required there; a count mode may carry one harmlessly and it must still count.
-  if (config["entryAskTrigger"] !== undefined) {
-    const trigger = config["entryAskTrigger"];
-    if (!isRecord(trigger)) {
-      problems.push("entryAskTrigger must be an object.");
-    } else {
-      const mode = trigger["mode"];
-      if (mode !== "count" && mode !== "landed-bytes") {
-        problems.push('entryAskTrigger.mode must be "count" or "landed-bytes".');
-      }
-      if (mode === "landed-bytes" || trigger["bytes"] !== undefined) {
-        checkPositiveCount(problems, "entryAskTrigger.bytes", trigger["bytes"]);
-      }
-    }
-  }
-  // ISSUE-129: the grammar is optional (absent resolves to `jsonl-20`, the
-  // shipped default, where a config is built from defaults; owner ruling
-  // 2026-11-05). A declared value must be one the batch ask can render and read
-  // (ISSUE-183 adds `jsonl-20`; ISSUE-221's variant adds `jsonl-20-nokeepall`).
-  if (config["entryAskGrammar"] !== undefined) {
-    const grammar = config["entryAskGrammar"];
-    if (grammar !== "3option" && grammar !== "two-option" && grammar !== "jsonl-20"
-      && grammar !== "jsonl-20-nokeepall") {
-      problems.push(
-        'entryAskGrammar must be "3option", "two-option", "jsonl-20" or "jsonl-20-nokeepall"'
-          + " when declared.",
-      );
-    }
-  }
-  // The bulk ask's grammar is optional (absent is `3option`); a declared value
-  // must be one this build can render and read. `jsonl-20-nokeepall` names the
-  // entry asset for the same two-verdict contract (ISSUE-522).
+  // The bulk ask's grammar is optional (absent is `nokeepall`, the shipped
+  // default in `DEFAULT_CONFIG`); a declared value must be one this build can
+  // render and read. `jsonl-20-nokeepall` names the table asset for the same
+  // two-verdict contract (ISSUE-522).
   if (config["pruneAskGrammar"] !== undefined) {
     const grammar = config["pruneAskGrammar"];
     if (grammar !== "3option" && grammar !== "nokeepall"
       && grammar !== "jsonl-20-nokeepall") {
       problems.push('pruneAskGrammar must be "3option", "nokeepall" or '
         + '"jsonl-20-nokeepall" when declared.');
+    }
+  }
+  // ADR-0079: the table's scope is optional (absent is `results`); a declared
+  // value must be one this build names. A typo is refused by name rather than
+  // silently keeping today's scope under a row that says it widened.
+  if (config["pruneAskScope"] !== undefined) {
+    const scope = config["pruneAskScope"];
+    if (scope !== "results" && scope !== "expanded") {
+      problems.push('pruneAskScope must be "results" or "expanded" when declared.');
+    }
+  }
+  // ADR-0081: the turn layout is optional (absent is the product default
+  // `single`, owner ruling 2026-11-30). A declared value must be one this build
+  // names. `per-kind` needs the expanded scope because a results-only table has
+  // one kind and one turn. Only a DECLARED scope is judged here: an absent scope
+  // is resolved by the mount (`src/plugin.ts`: `results` in single-tier mode,
+  // `expanded` in tiered mode), and `tieredCompaction` is not a core config key,
+  // so this validator cannot know which default applies (ISSUE-1006).
+  if (config["pruneAskTurns"] !== undefined) {
+    const turns = config["pruneAskTurns"];
+    if (turns !== "single" && turns !== "per-kind") {
+      problems.push('pruneAskTurns must be "single" or "per-kind" when declared.');
+    } else if (turns === "per-kind") {
+      // A declared scope must be expanded; absence belongs to the mount's
+      // resolver, which knows the mode. Refusing absence here would contradict
+      // the mount's resolved config whenever tiering is on (ISSUE-1006).
+      const declaredScope = config["pruneAskScope"];
+      if (declaredScope !== undefined && declaredScope !== "expanded") {
+        problems.push('pruneAskTurns "per-kind" requires pruneAskScope "expanded" '
+          + "when the scope is declared; an absent scope is resolved by the mount.");
+      }
     }
   }
   // Optional with a default: absent is valid, a declared value must be a count.

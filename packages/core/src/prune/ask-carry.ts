@@ -1,30 +1,34 @@
 /**
- * The carry-over scheduler of the L2 ask (ISSUE-022 chunk 2; ADR-0009
- * §Amendment 2026-10-24, carry-over re-ask; the 12-row table cap it also set was
- * removed by the 2026-11-16 owner ruling recorded in ADR-0060 §Amendment).
+ * The L2 ask's table settlement (ISSUE-022 chunk 2; ADR-0009 §Amendment
+ * 2026-10-24; the 12-row table cap that amendment also set was removed by the
+ * 2026-11-16 owner ruling recorded in ADR-0060 §Amendment).
  *
  * Owner's rule: a valid JSON answer is accepted as-is, and an index whose answer
- * is invalid or that was not answered is re-asked in the NEXT table of the same
- * pass. This module settles ONE table; the caller builds and sends the tables. A
- * carried row goes to the FRONT of the next table, in table order — asked again,
- * never dropped.
+ * is invalid or that was not answered is FINAL at its own table — the row's unit
+ * is kept. The pass's ONE retry is the informed correction turn
+ * (`pruneCorrectionMessage`, ISSUE-113), which restates what was wrong with the
+ * refused answer; ADR-0022 §6 fixes that bound — "an answer whose ranges do not
+ * land on real line boundaries gets exactly one correction turn … Exactly one
+ * retry, no loop" — and §4 forbids a re-ask. The blind carry-over re-ask of
+ * ADR-0009's amendment put the same row to the model a third time, with no
+ * statement of the refusal; it is removed (ISSUE-1224, owner ruling 2026-12-07:
+ * "allows one retry only"), so a refused row is asked at most twice in one pass:
+ * once in the table, once in the correction.
  *
  * Fail-open: a row that will not be read again is final and its unit is kept.
- * `PRUNE_ASK_REASK_ROUNDS` is 1, so the next table is the one re-ask and a second
- * failure is FINAL, recording attempt 2's code. There is no catch-up flag: the
- * caller keeps building tables while any row is pending, so a carried row rides
- * the front of the next one by this plan alone. A reply with no text is a halt,
- * not silent answers: nothing is carried and every row is DEFERRED — not final,
- * and not refused. A halt produces no answer, so there is no refusal to name:
- * recording one would report a decision the pass never made (ISSUE-177). The
- * unit is kept either way; the difference is that a deferred row is counted as
- * deferred, never as decided, and spending the last round on the same empty
- * output buys nothing.
+ * There is no catch-up table, so a plan's `carry` is always empty and every
+ * unread row is `final` at the attempt ordinal it was asked at; the field stays
+ * because `summarizePassAttempts` (`./attempts.ts`) folds it. A reply with no
+ * text is a halt, not silent answers: every row is DEFERRED — not final, and not
+ * refused. A halt produces no answer, so there is no refusal to name: recording
+ * one would report a decision the pass never made (ISSUE-177). The unit is kept
+ * either way; the difference is that a deferred row is counted as deferred,
+ * never as decided.
  *
  * The attempt counters (`summarizeTableAttempt`, `summarizePassAttempts`) and the
  * answer-reading primitives live in `./attempts.ts`, split out when this file hit
- * the 250-line cap: the amendment's tune-by-wrong-answer-rate needs them, and the
- * dsh judge table loop journals them per table attempt group.
+ * the 250-line cap: the tune-by-wrong-answer-rate needs them, and the dsh table
+ * loop journals them per attempt group.
  */
 
 import type { UnitId } from "../types/identity.js";
@@ -33,12 +37,18 @@ import { checkedAttempt, checkedTable, codeOf, outcomeMap } from "./attempts.js"
 import type { PruneAskRow } from "./ask-message.js";
 
 /**
- * Re-ask rounds a failed row is granted within one pass. One: the next table of
- * the same pass asks it again; a second failure is final and the unit is kept.
+ * Re-ask rounds a table grants its own rows: none. The owner's ruling of
+ * 2026-12-07 ("allows one retry only", ISSUE-1224) leaves one retry in the whole
+ * pass, and it is the informed correction turn — so a table never asks a row a
+ * second time. Exported so the bound is stated in one place, and pinned by test.
  */
-export const PRUNE_ASK_REASK_ROUNDS = 1;
+export const PRUNE_ASK_REASK_ROUNDS = 0;
 
-/** One row the next table must carry: re-asked at the front, never dropped. */
+/**
+ * One row handed from a table to a re-ask. No pass builds one since ISSUE-1224:
+ * the retry is the correction turn, not another table. The type stays because the
+ * plan below and the package's export surface name it.
+ */
 export interface PruneCarryEntry {
   /** The row as it was asked; its index and anchor travel unchanged. */
   readonly row: PruneAskRow;
@@ -47,8 +57,6 @@ export interface PruneCarryEntry {
   /** Why this attempt produced no verdict; an absent outcome reads as missing. */
   readonly code: PruneAnswerRefusalCode;
   readonly attempt: number;
-  /** Where the next table places it. */
-  readonly placement: "front";
 }
 
 /** One row the pass stops asking; its unit is kept (fail-open). */
@@ -69,7 +77,11 @@ export interface PruneCarryOverPlan {
   readonly attempt: number;
   /** The rows this table asked, in table order, unchanged. */
   readonly table: readonly PruneAskRow[];
-  /** Rows the next table carries, in table order, to its front. */
+  /**
+   * Rows the next table carries. Empty by record: there is no next table
+   * (ADR-0022 §6), the pass's one retry being the correction turn. The field is
+   * kept because `summarizePassAttempts` folds it.
+   */
   readonly carry: readonly PruneCarryEntry[];
   /** Rows not asked again; each names its unit's last refusal code. */
   readonly final: readonly PruneCarryFinal[];
@@ -100,12 +112,6 @@ export interface PruneCarryDeferred {
 
 /** Options for `planCarryOver`; production passes none. */
 export interface PlanCarryOverOptions {
-  /**
-   * Re-ask rounds still granted to a failed row. Defaults to the pass's budget
-   * minus the attempts spent — `PRUNE_ASK_REASK_ROUNDS - (attempt - 1)`, floored
-   * at 0 — so a one-round pass makes the second failure final by itself.
-   */
-  readonly roundsLeft?: number;
   /** This table's attempt ordinal, 1-based. Default 1. */
   readonly attempt?: number;
   /** True when the model sent no text at all; nothing is carried. Default false. */
@@ -113,10 +119,10 @@ export interface PlanCarryOverOptions {
 }
 
 /**
- * Settles one table. A row is CARRIED iff its outcome is `refused` (any code) or
- * the index is ABSENT from the reply; an answered row is done. A carried row is
- * re-asked only while `roundsLeft` is at least 1; at 0 this attempt's code is
- * final and the unit is kept.
+ * Settles one table. A row is FINAL iff its outcome is `refused` (any code) or
+ * the index is ABSENT from the reply — it records this attempt's code and its
+ * unit is kept; an answered row is done. Nothing is ever carried: the pass asks a
+ * row once here and once in the correction turn (ADR-0022 §6, ISSUE-1224).
  *
  * A halted reply ignores `outcomes` on purpose: there was no answer to read, so
  * every row is DEFERRED — no carry, no final, no refusal code (ISSUE-177). A
@@ -131,10 +137,6 @@ export function planCarryOver(
 ): PruneCarryOverPlan {
   checkedTable(table);
   const attempt = checkedAttempt(options.attempt ?? 1);
-  const roundsLeft = options.roundsLeft ?? Math.max(0, PRUNE_ASK_REASK_ROUNDS - (attempt - 1));
-  if (!Number.isSafeInteger(roundsLeft) || roundsLeft < 0) {
-    throw new RangeError("roundsLeft must be a non-negative safe integer.");
-  }
   const byIndex = outcomeMap(outcomes);
   const carry: PruneCarryEntry[] = [];
   const final: PruneCarryFinal[] = [];
@@ -151,18 +153,11 @@ export function planCarryOver(
     const outcome = byIndex.get(row.index);
     if (outcome?.status === "answered") continue;
     const code = codeOf(outcome);
-    // The grammar gate is terminal: the answer named an action this grammar
-    // does not offer, so a second ask cannot change the reading. The unit keeps
-    // and the row spends no re-ask round (ISSUE-221).
-    if (code === "action-not-in-grammar" || roundsLeft < 1) {
-      final.push({ row, index: row.index, unitId: row.unit.id, code, attempt,
-        message: finalMessage(row.index, outcome) });
-      continue;
-    }
-    carry.push({
-      row, index: row.index, unitId: row.unit.id, code, attempt: attempt + 1,
-      placement: "front",
-    });
+    // Every unread row is final here, whatever its code: the table is its only
+    // table ask. The pass's one retry is the correction turn, which excludes the
+    // terminal grammar gate itself (ISSUE-221).
+    final.push({ row, index: row.index, unitId: row.unit.id, code, attempt,
+      message: finalMessage(row.index, outcome) });
   }
   return { attempt, table, carry, final, deferred };
 }

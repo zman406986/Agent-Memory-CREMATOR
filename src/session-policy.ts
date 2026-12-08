@@ -1,0 +1,656 @@
+/**
+ * Per-session policy overrides (ISSUE-886; GitHub Agent-Memory-CREMATOR#8).
+ *
+ * A session may tune the automatic ladder without a profile edit or a remount.
+ * The overrides live in one small file beside the session's ledger:
+ *
+ *   `<crematorStorageRoot>/sessions/<id>/policy.json`
+ *
+ * `policy.json` > plugin `config` > defaults. The file is optional and
+ * hand-editable; a missing or unreadable file is `{}`, which is exactly the
+ * configured behavior, so every existing session is unchanged. The mount reads
+ * it before each boundary and applies the numbers to the latch; `enabled: false`
+ * stops automatic T1/T2/T3 only, while the manual `/cremate` and `forget` seams
+ * keep working.
+ *
+ * The reader stats the file and re-parses only when its mtime changes, so a
+ * boundary costs one stat in the steady state. The writer is atomic: a temp file
+ * in the same directory is renamed over `policy.json`. A reset removes the file;
+ * an ENOENT is not a failure.
+ */
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DEFAULT_TIERED_COMPACTION } from '@cremator/core';
+import type { TieredCompactionConfig, TriggerPolicyOverrides } from '@cremator/core';
+import { resolveSessionStorage } from './storage.js';
+
+/** The file name under one session's directory. */
+export const SESSION_POLICY_FILE = 'policy.json';
+
+/**
+ * The overrides one session may store. Every field is optional; an absent field
+ * defers to the plugin config and then to the built-in default.
+ */
+export interface SessionPolicy {
+  /**
+   * `false` disables automatic T1/T2/T3 triggers for this session. Manual
+   * `/cremate` and `forget` stay usable, and deterministic at-rest removals are
+   * not an automatic tier trigger.
+   */
+  readonly enabled?: boolean;
+  /** Tier 1 prune cadence as a fraction of the window (0.25 is 25%). */
+  readonly t1TriggerRatio?: number;
+  /**
+   * An absolute T1 token bar (the Issue #8 shape). It arms the latch as the
+   * tier-1 trigger, but no automatic observation or pass reads it until a
+   * context window resolves, and the manual pass refuses `no-window` until
+   * then (ADR-0078); with a window, it is used when no `t1TriggerRatio` is set.
+   */
+  readonly pruneThresholdTokens?: number;
+  /** Tier 2 post-T1 fold threshold as a fraction of the window. */
+  readonly t2PostPassRatio?: number;
+  /**
+   * The tier line as a fraction of the window. Nothing is clamped to it: the
+   * tier-1 bar stands alone in every mode (ADR-0112).
+   * The domain is [0.1, 1) at every seam (ISSUE-1119; ADR-0111): this
+   * validator, the config resolver (`resolveTieredCompaction`), the latch's
+   * override check and the dock's whole-percent sliders all refuse 1, so 0.99
+   * (99%) is the highest line any of them accepts; 0.1 (10%) is the lowest.
+   */
+  readonly tierLineRatio?: number;
+  /**
+   * ADR-0129: "stop auto trigger if nearing compaction", on by default. While
+   * it is on and a tier-1 pass left the post-T1 total over the tier-2 line (the
+   * queued tier 2), the automatic tier-1 trigger stops firing: the context
+   * rolls to the host compaction point, where the hijack runs the fold. Manual
+   * presses (`/cremate`, the popover's `T1 cremate now`) are not affected.
+   * `false` restores today's behavior, where tier 1 fires at its next point.
+   */
+  readonly stopAutoTriggerNearCompaction?: boolean;
+}
+
+/** The built-in three-tier proportions the route reports as `defaults`. */
+export const SESSION_POLICY_DEFAULTS = Object.freeze({
+  enabled: true,
+  t1TriggerRatio: 0.25,
+  t2PostPassRatio: DEFAULT_TIERED_COMPACTION.t2PostPassRatio,
+  tierLineRatio: DEFAULT_TIERED_COMPACTION.tierLineRatio,
+  stopAutoTriggerNearCompaction: true,
+});
+
+/** The config values a policy defers to. */
+export interface SessionPolicyConfigView {
+  readonly pruneThresholdTokens: number | null;
+  readonly tieredCompaction: TieredCompactionConfig | null;
+}
+
+/**
+ * The all-sessions defaults (ISSUE-1201, ADR-0114): one `sessionDefaults`
+ * object in the plugin's own config row, under the field names a
+ * `policy.json` uses. A field that is absent is not a default at all, so an
+ * empty object leaves every session on the row config's own chain.
+ */
+export interface SessionDefaults {
+  readonly enabled?: boolean;
+  readonly t1TriggerRatio?: number;
+  readonly t2PostPassRatio?: number;
+  readonly tierLineRatio?: number;
+  readonly stopAutoTriggerNearCompaction?: boolean;
+}
+
+/** The one config row key the defaults live under. */
+export const SESSION_DEFAULTS_CONFIG_KEY = 'sessionDefaults';
+
+/**
+ * What the row stores: whole percents, 10 to 99, the numbers the popover's
+ * sliders show. The plugin converts them to shares when it reads them, so the
+ * policy layer and the config page agree on one band without a decimal in it.
+ */
+export interface StoredSessionDefaults {
+  readonly enabled?: boolean;
+  readonly t1Percent?: number;
+  readonly t2Percent?: number;
+  readonly t3Percent?: number;
+  /**
+   * ADR-0129: the option as a default, under the same field name a
+   * `policy.json` uses. Absent is not a default.
+   */
+  readonly stopAutoTriggerNearCompaction?: boolean;
+}
+
+/** Nothing saved: every session follows the row config, as before ADR-0114. */
+export const EMPTY_SESSION_DEFAULTS: SessionDefaults = Object.freeze({});
+
+/** The effective numbers one session's boundary (and the route) act under. */
+export interface EffectiveSessionPolicy {
+  readonly enabled: boolean;
+  readonly t1TriggerRatio: number | null;
+  readonly t1Tokens: number | null;
+  readonly t2PostPassRatio: number;
+  readonly t2Tokens: number | null;
+  /**
+   * ADR-0106: the line the boundary acts under, not the stored slider: the
+   * resolved configured ratio.
+   */
+  readonly tierLineRatio: number;
+  readonly t3Tokens: number | null;
+  /** The dock's slider ceiling in whole percent (10..99), null without a tiered window. */
+  readonly t3MaxPercent: number | null;
+  /** ADR-0129: the option in force for this session; on when nothing names it. */
+  readonly stopAutoTriggerNearCompaction: boolean;
+}
+
+/** A `policy.json` that cannot be read as a policy. */
+export class SessionPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionPolicyError';
+  }
+}
+
+/** No durable storage root is configured, so no policy file can live anywhere. */
+export class SessionPolicyUnavailable extends Error {
+  constructor() {
+    super('cremator: no durable storage root is configured for a session policy');
+    this.name = 'SessionPolicyUnavailable';
+  }
+}
+
+const EMPTY_POLICY: SessionPolicy = Object.freeze({});
+const POLICY_KEYS = new Set(['enabled', 't1TriggerRatio', 'pruneThresholdTokens',
+  't2PostPassRatio', 'tierLineRatio', 'stopAutoTriggerNearCompaction']);
+/**
+ * Retired tier-schedule settings (ADR-0099 decision 6): a stored policy or an
+ * older client may still name them. They are accepted and ignored so that file
+ * loads, and they never become overrides.
+ */
+const RETIRED_POLICY_KEYS = new Set(['t2MinT1Count', 't3MinT2Count']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+/**
+ * ADR-0111: every percent seam accepts whole percents 10-99. A stored ratio is
+ * a share, so 10% is the floor; a stale file below it is clamped to the floor
+ * by {@link salvageRatio} and a PUT below it is refused here.
+ */
+const RATIO_MIN = 0.1;
+
+function isRatio(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+    && value >= RATIO_MIN && value < 1;
+}
+
+/**
+ * A stored ratio salvaged from disk. A stale share below 10% clamps up to the
+ * floor instead of firing near every request; a non-numeric, zero or >= 1 value
+ * is still dropped to the configured default.
+ */
+function salvageRatio(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 1) {
+    return null;
+  }
+  return Math.max(RATIO_MIN, value);
+}
+
+function isBar(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+/**
+ * The one file a session's overrides live in. `resolveSessionStorage` owns the
+ * session-id guard (no `.`, `..`, separators or NUL) and the collision-free
+ * directory name, so this derived path cannot escape the root.
+ */
+export function sessionPolicyPath(root: string, sessionId: string): string {
+  const target = resolveSessionStorage(root, sessionId);
+  return join(dirname(target.databasePath), SESSION_POLICY_FILE);
+}
+
+/**
+ * Validate a client-supplied partial policy. Unknown fields and out-of-range
+ * values are refused by name rather than silently dropped, so a typo in the
+ * PUT body is visible to the caller. The two retired tier-schedule settings are
+ * the exception: they are accepted and ignored so an old policy still loads.
+ */
+export function validateSessionPolicy(value: unknown): SessionPolicy {
+  if (!isRecord(value)) throw new SessionPolicyError('policy must be a JSON object');
+  for (const key of Object.keys(value)) {
+    if (RETIRED_POLICY_KEYS.has(key)) continue;
+    if (!POLICY_KEYS.has(key)) throw new SessionPolicyError(`unknown policy field: ${key}`);
+  }
+  const policy: {
+    enabled?: boolean;
+    t1TriggerRatio?: number;
+    pruneThresholdTokens?: number;
+    t2PostPassRatio?: number;
+    tierLineRatio?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = {};
+  if ('enabled' in value) {
+    if (typeof value['enabled'] !== 'boolean') {
+      throw new SessionPolicyError('enabled must be a boolean');
+    }
+    policy.enabled = value['enabled'];
+  }
+  if ('t1TriggerRatio' in value) {
+    if (!isRatio(value['t1TriggerRatio'])) {
+      throw new SessionPolicyError('t1TriggerRatio must be a finite number in [0.1, 1)');
+    }
+    policy.t1TriggerRatio = value['t1TriggerRatio'];
+  }
+  if ('pruneThresholdTokens' in value) {
+    if (!isBar(value['pruneThresholdTokens'])) {
+      throw new SessionPolicyError('pruneThresholdTokens must be a positive safe integer');
+    }
+    policy.pruneThresholdTokens = value['pruneThresholdTokens'];
+  }
+  if ('t2PostPassRatio' in value) {
+    if (!isRatio(value['t2PostPassRatio'])) {
+      throw new SessionPolicyError('t2PostPassRatio must be a finite number in [0.1, 1)');
+    }
+    policy.t2PostPassRatio = value['t2PostPassRatio'];
+  }
+  if ('tierLineRatio' in value) {
+    if (!isRatio(value['tierLineRatio'])) {
+      throw new SessionPolicyError('tierLineRatio must be a finite number in [0.1, 1)');
+    }
+    policy.tierLineRatio = value['tierLineRatio'];
+  }
+  if ('stopAutoTriggerNearCompaction' in value) {
+    if (typeof value['stopAutoTriggerNearCompaction'] !== 'boolean') {
+      throw new SessionPolicyError('stopAutoTriggerNearCompaction must be a boolean');
+    }
+    policy.stopAutoTriggerNearCompaction = value['stopAutoTriggerNearCompaction'];
+  }
+  return Object.freeze(policy);
+}
+
+/** Whether a config value is a live reference (schemastery's volatile field). */
+function isLiveReference(value: unknown): value is { get(): unknown } {
+  return value !== null && typeof value === 'object'
+    && typeof (value as { get?: unknown }).get === 'function';
+}
+
+/** One whole percent in the sliders' 10..99 band, or null when it is not one. */
+function wholePercent(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && Math.floor(value) === value
+    && value >= 10 && value <= 99 ? value : null;
+}
+
+/** The slider position nearest a share, kept inside the 10..99 band. */
+function sliderPercent(ratio: number): number {
+  return Math.min(99, Math.max(10, Math.round(ratio * 100)));
+}
+
+/**
+ * Read the all-sessions defaults out of the row config (ISSUE-1201, ADR-0114).
+ *
+ * The row's `Config` declares `sessionDefaults` volatile, so the value handed
+ * to `apply` is a live reference and `.get()` answers what the row holds at
+ * this moment; a plain object is read as it is, so a stub host and a test need
+ * no schema. The row stores whole percents; the shares the policy layer uses
+ * are those percents divided by 100. A value outside the band is not a default:
+ * the field is dropped and `onDropped` names it, never clamped into a setting
+ * nobody chose. A value that is not a set of fields at all (a number, a string)
+ * has no field to name, so the node itself is named by
+ * {@link SESSION_DEFAULTS_CONFIG_KEY}.
+ */
+export function readSessionDefaults(value: unknown,
+  onDropped?: (field: string) => void): SessionDefaults {
+  let raw: unknown = value;
+  if (isLiveReference(raw)) {
+    try {
+      raw = raw.get();
+    } catch {
+      return EMPTY_SESSION_DEFAULTS;
+    }
+  }
+  // Nothing saved is not a mistake: an absent node (or an empty YAML key) is
+  // silent, and the session simply follows the row config.
+  if (raw === undefined || raw === null) return EMPTY_SESSION_DEFAULTS;
+  if (!isRecord(raw)) {
+    // Named, not silent: the plugin then says once that what stands in the row
+    // is not a set of fields, and the page shows the same to the operator.
+    onDropped?.(SESSION_DEFAULTS_CONFIG_KEY);
+    return EMPTY_SESSION_DEFAULTS;
+  }
+  const defaults: {
+    enabled?: boolean;
+    t1TriggerRatio?: number;
+    t2PostPassRatio?: number;
+    tierLineRatio?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = {};
+  if (raw['enabled'] !== undefined) {
+    if (typeof raw['enabled'] === 'boolean') defaults.enabled = raw['enabled'];
+    else onDropped?.('enabled');
+  }
+  // ADR-0129: the option is a plain boolean, so a stored non-boolean is named
+  // and dropped like any other refused field; it is never read as false.
+  if (raw['stopAutoTriggerNearCompaction'] !== undefined) {
+    if (typeof raw['stopAutoTriggerNearCompaction'] === 'boolean') {
+      defaults.stopAutoTriggerNearCompaction = raw['stopAutoTriggerNearCompaction'];
+    } else {
+      onDropped?.('stopAutoTriggerNearCompaction');
+    }
+  }
+  for (const [stored, ratio] of [['t1Percent', 't1TriggerRatio'],
+    ['t2Percent', 't2PostPassRatio'], ['t3Percent', 'tierLineRatio']] as const) {
+    const candidate = raw[stored];
+    if (candidate === undefined) continue;
+    const percent = wholePercent(candidate);
+    if (percent === null) onDropped?.(stored);
+    else defaults[ratio] = percent / 100;
+  }
+  return Object.freeze(defaults);
+}
+
+/**
+ * The values the popover's save item writes: this session's effective numbers,
+ * each rounded to the whole percent every slider offers, so the config page's
+ * fields land on a position their controls can show. Rounding here picks the
+ * nearest position for the values in force; it never changes a stored setting.
+ */
+export function sessionDefaultsFromEffective(
+  effective: EffectiveSessionPolicy): StoredSessionDefaults {
+  const defaults: {
+    enabled: boolean;
+    t1Percent: number;
+    t2Percent: number;
+    t3Percent: number;
+    stopAutoTriggerNearCompaction: boolean;
+  } = {
+    enabled: effective.enabled,
+    t1Percent: sliderPercent(effective.t1TriggerRatio ?? SESSION_POLICY_DEFAULTS.t1TriggerRatio),
+    t2Percent: sliderPercent(effective.t2PostPassRatio),
+    t3Percent: sliderPercent(effective.tierLineRatio),
+    stopAutoTriggerNearCompaction: effective.stopAutoTriggerNearCompaction,
+  };
+  return Object.freeze(defaults);
+}
+
+/** The config row's shape for a defaults object already in force. */
+export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaults {
+  const stored: {
+    enabled?: boolean;
+    t1Percent?: number;
+    t2Percent?: number;
+    t3Percent?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = {};
+  if (defaults.enabled !== undefined) stored.enabled = defaults.enabled;
+  if (defaults.t1TriggerRatio !== undefined) stored.t1Percent = sliderPercent(defaults.t1TriggerRatio);
+  if (defaults.t2PostPassRatio !== undefined) stored.t2Percent = sliderPercent(defaults.t2PostPassRatio);
+  if (defaults.tierLineRatio !== undefined) stored.t3Percent = sliderPercent(defaults.tierLineRatio);
+  if (defaults.stopAutoTriggerNearCompaction !== undefined) {
+    stored.stopAutoTriggerNearCompaction = defaults.stopAutoTriggerNearCompaction;
+  }
+  return Object.freeze(stored);
+}
+
+/**
+ * A partial PUT is merged over the stored overrides; absent fields are kept.
+ * ISSUE-1032: `t1TriggerRatio` and `pruneThresholdTokens` are two spellings of
+ * one bar, and the ratio wins every effective read, so the setting the patch
+ * names replaces the other — the last save wins instead of becoming inert.
+ * A token-count patch clears the ratio; a ratio patch clears the count.
+ */
+export function mergeSessionPolicy(base: SessionPolicy,
+  patch: SessionPolicy): SessionPolicy {
+  const merged: {
+    enabled?: boolean;
+    t1TriggerRatio?: number;
+    pruneThresholdTokens?: number;
+    t2PostPassRatio?: number;
+    tierLineRatio?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = { ...base, ...patch };
+  if ('pruneThresholdTokens' in patch) delete merged.t1TriggerRatio;
+  else if ('t1TriggerRatio' in patch) delete merged.pruneThresholdTokens;
+  return Object.freeze(merged);
+}
+
+/** True when the policy names no override at all, so its file can go away. */
+export function isEmptySessionPolicy(policy: SessionPolicy): boolean {
+  return Object.keys(policy).length === 0;
+}
+
+/**
+ * Turn a stored JSON object into a policy one field at a time: a hand-edited
+ * file with one bad number still keeps its other, valid overrides. A file that
+ * is not an object (or does not parse) is `{}` — the configured behavior.
+ */
+function salvageSessionPolicy(parsed: unknown): SessionPolicy {
+  if (!isRecord(parsed)) return EMPTY_POLICY;
+  const policy: {
+    enabled?: boolean;
+    t1TriggerRatio?: number;
+    pruneThresholdTokens?: number;
+    t2PostPassRatio?: number;
+    tierLineRatio?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = {};
+  if (typeof parsed['enabled'] === 'boolean') policy.enabled = parsed['enabled'];
+  if (typeof parsed['stopAutoTriggerNearCompaction'] === 'boolean') {
+    policy.stopAutoTriggerNearCompaction = parsed['stopAutoTriggerNearCompaction'];
+  }
+  const t1TriggerRatio = salvageRatio(parsed['t1TriggerRatio']);
+  if (t1TriggerRatio !== null) policy.t1TriggerRatio = t1TriggerRatio;
+  if (isBar(parsed['pruneThresholdTokens'])) {
+    policy.pruneThresholdTokens = parsed['pruneThresholdTokens'];
+  }
+  const t2PostPassRatio = salvageRatio(parsed['t2PostPassRatio']);
+  if (t2PostPassRatio !== null) policy.t2PostPassRatio = t2PostPassRatio;
+  const tierLineRatio = salvageRatio(parsed['tierLineRatio']);
+  if (tierLineRatio !== null) policy.tierLineRatio = tierLineRatio;
+  return Object.freeze(policy);
+}
+
+function readPolicyFile(path: string): SessionPolicy {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return EMPTY_POLICY;
+  }
+  try {
+    return salvageSessionPolicy(JSON.parse(text));
+  } catch {
+    return EMPTY_POLICY;
+  }
+}
+
+/**
+ * The mtime-cached reader one mount owns. The cache is keyed by the policy
+ * path; `read` parses only when the file's mtime changed. A write or a clear
+ * through this store drops the entry, so the next read sees its own change.
+ */
+export class SessionPolicyStore {
+  private readonly cache = new Map<string, { readonly mtimeMs: number; readonly policy: SessionPolicy }>();
+
+  /** Read one session's overrides; never parses an unchanged file twice. */
+  read(root: string, sessionId: string): SessionPolicy {
+    const path = sessionPolicyPath(root, sessionId);
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(path).mtimeMs;
+    } catch {
+      this.cache.delete(path);
+      return EMPTY_POLICY;
+    }
+    const cached = this.cache.get(path);
+    if (cached !== undefined && cached.mtimeMs === mtimeMs) return cached.policy;
+    const policy = readPolicyFile(path);
+    this.cache.set(path, { mtimeMs, policy });
+    return policy;
+  }
+
+  /** Replace one session's overrides atomically. */
+  write(root: string, sessionId: string, policy: SessionPolicy): void {
+    const path = sessionPolicyPath(root, sessionId);
+    const directory = dirname(path);
+    mkdirSync(directory, { recursive: true });
+    const temp = join(directory,
+      `.${SESSION_POLICY_FILE}.${String(process.pid)}.${randomUUID()}.tmp`);
+    try {
+      writeFileSync(temp, `${JSON.stringify(policy, null, 2)}\n`, 'utf8');
+      renameSync(temp, path);
+    } catch (error) {
+      try { rmSync(temp, { force: true }); } catch { /* best-effort cleanup */ }
+      throw error;
+    }
+    this.cache.delete(path);
+  }
+
+  /** Remove one session's overrides; a missing file is already reset. */
+  clear(root: string, sessionId: string): void {
+    const path = sessionPolicyPath(root, sessionId);
+    try {
+      rmSync(path);
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+    this.cache.delete(path);
+  }
+}
+
+function tokensFor(windowTokens: number, ratio: number): number {
+  return Math.max(1, Math.round(windowTokens * ratio));
+}
+
+/**
+ * The numbers a route reports as `effective` (ISSUE-886). The policy wins,
+ * then the all-sessions defaults (ADR-0114), then the plugin config, then the
+ * built-in proportions. Token counts are null exactly when the window is
+ * unknown, as the route contract states. An absolute policy bar still arms the
+ * latch without a window through {@link triggerOverridesOf}, but no automatic
+ * observation runs and the manual pass refuses `no-window` until a window
+ * resolves (ADR-0078).
+ */
+export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: number | null,
+  config: SessionPolicyConfigView,
+  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS): EffectiveSessionPolicy {
+  const enabled = policy.enabled ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled;
+  const t2PostPassRatio = policy.t2PostPassRatio
+    ?? defaults.t2PostPassRatio
+    ?? config.tieredCompaction?.t2PostPassRatio
+    ?? SESSION_POLICY_DEFAULTS.t2PostPassRatio;
+  const tierLineRatio = policy.tierLineRatio
+    ?? defaults.tierLineRatio
+    ?? config.tieredCompaction?.tierLineRatio
+    ?? SESSION_POLICY_DEFAULTS.tierLineRatio;
+  // ADR-0112: the two shares measure different things (T2 a post-T1 total, T3 a
+  // post-T2 total), so the effective T2 is reported as configured, never clamped
+  // to the T3 line.
+
+  const configBar = config.pruneThresholdTokens;
+  /**
+   * ADR-0112: in tiered mode the line is the configured ratio, in tokens. The
+   * host compaction point and the 70% stop line no longer cap it; they are
+   * advisory warnings only.
+   */
+  const tierLineTokens = windowTokens === null || config.tieredCompaction === null
+    ? null : Math.ceil(windowTokens * tierLineRatio);
+  // ADR-0112: report the configured share exactly; the token line is rounded
+  // up, so dividing it back by the window prints 0.330006… for a named 33%.
+  const effectiveTierLineRatio = tierLineRatio;
+  let t1TriggerRatio: number | null;
+  let t1Tokens: number | null;
+  if (windowTokens === null) {
+    // No window means no token count to report. A ratio the file names is
+    // still shown, because the next window will read it; an absolute bar stays
+    // usable by the boundary but has no window-relative number here.
+    t1TriggerRatio = policy.t1TriggerRatio ?? defaults.t1TriggerRatio ?? null;
+    t1Tokens = null;
+  } else if (policy.t1TriggerRatio !== undefined) {
+    t1TriggerRatio = policy.t1TriggerRatio;
+    t1Tokens = tokensFor(windowTokens, policy.t1TriggerRatio);
+  } else if (policy.pruneThresholdTokens !== undefined) {
+    t1Tokens = policy.pruneThresholdTokens;
+    t1TriggerRatio = policy.pruneThresholdTokens / windowTokens;
+  } else if (defaults.t1TriggerRatio !== undefined) {
+    t1TriggerRatio = defaults.t1TriggerRatio;
+    t1Tokens = tokensFor(windowTokens, defaults.t1TriggerRatio);
+  } else if (configBar !== null) {
+    t1Tokens = configBar;
+    t1TriggerRatio = configBar / windowTokens;
+  } else {
+    // No policy bar and no configured bar (single-tier compatibility, and
+    // tiered mode with no config bar). The latch's threshold is half the
+    // window in both modes (`packages/core/src/prune/window-trigger.ts`,
+    // `threshold`), so the route reports the same half (ISSUE-1034).
+    t1TriggerRatio = 0.5;
+    t1Tokens = tokensFor(windowTokens, 0.5);
+  }
+  // ADR-0112: T1 is independent of the tier line, so its bar is reported as
+  // configured. All three sliders run to the range ceiling; the host point is
+  // advisory only and caps nothing.
+  const t3MaxPercent = windowTokens === null || config.tieredCompaction === null
+    ? null : 99;
+
+  /**
+   * ISSUE-998: the T2 and T3 readouts are the latch's own lines, not rounded
+   * proportions — T2 is the first reading strictly over its ratio
+   * (`floor(ratio × W) + 1`) and T3 is the tier line (`ceil(ratio × W)`), so
+   * the menu and the boundary cannot name different token counts.
+   */
+  return Object.freeze({
+    enabled,
+    t1TriggerRatio,
+    t1Tokens,
+    t2PostPassRatio,
+    t2Tokens: windowTokens === null ? null : Math.floor(windowTokens * t2PostPassRatio) + 1,
+    tierLineRatio: effectiveTierLineRatio,
+    t3Tokens: tierLineTokens,
+    t3MaxPercent,
+    // ADR-0129: the policy wins, then the all-sessions default, then the
+    // shipped answer, which is on.
+    stopAutoTriggerNearCompaction: policy.stopAutoTriggerNearCompaction
+      ?? defaults.stopAutoTriggerNearCompaction
+      ?? SESSION_POLICY_DEFAULTS.stopAutoTriggerNearCompaction,
+  });
+}
+
+/**
+ * The latch overrides a boundary applies. Only fields the file actually names
+ * are overridden, so an absent `policy.json` leaves every configured value in
+ * charge (`null` means "no override"). A ratio-derived T1 bar is computed
+ * against the window this boundary resolved, so a model switch moves it.
+ */
+export function triggerOverridesOf(policy: SessionPolicy,
+  windowTokens: number | null,
+  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS): TriggerPolicyOverrides {
+  let t1Tokens: number | null;
+  if (policy.t1TriggerRatio !== undefined) {
+    t1Tokens = windowTokens === null
+      ? policy.pruneThresholdTokens ?? null
+      : tokensFor(windowTokens, policy.t1TriggerRatio);
+  } else if (policy.pruneThresholdTokens !== undefined) {
+    t1Tokens = policy.pruneThresholdTokens;
+  } else if (defaults.t1TriggerRatio !== undefined) {
+    t1Tokens = windowTokens === null
+      ? null
+      : tokensFor(windowTokens, defaults.t1TriggerRatio);
+  } else {
+    t1Tokens = null;
+  }
+  return {
+    enabled: policy.enabled ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled,
+    t1Tokens,
+    t2PostPassRatio: policy.t2PostPassRatio ?? defaults.t2PostPassRatio ?? null,
+    tierLineRatio: policy.tierLineRatio ?? defaults.tierLineRatio ?? null,
+    // ADR-0129: the latch's own default is on as well, so this is the same
+    // answer a session with no value gets from the route.
+    stopAutoTriggerNearCompaction: policy.stopAutoTriggerNearCompaction
+      ?? defaults.stopAutoTriggerNearCompaction
+      ?? SESSION_POLICY_DEFAULTS.stopAutoTriggerNearCompaction,
+  };
+}

@@ -32,7 +32,7 @@ const tokens = meter.estimate(new TextEncoder().encode('a tool result body'));
 ```
 
 `CoverageMeter` answers the other question — bytes per source path — and adds no threshold of its
-own (ADR-0006). The engine, guard and ledger are the other entry points; every export is typed and
+own. The engine, guard and ledger are the other entry points; every export is typed and
 declared in `dist/`. Most users want a harness adapter instead of wiring the engine themselves.
 
 ## Related

@@ -1,9 +1,8 @@
-import { ENTRY_SHAPE_RULE_ID, PROOF_RULE_IDS } from "../rules/types.js";
+import { PROOF_RULE_IDS } from "../rules/types.js";
 import type { Note, Operation, RulePlan } from "../rules/types.js";
 import type { CheckContext } from "./context.js";
 import { reporter } from "./context.js";
 import { checkEpisode } from "./checks-episodes.js";
-import { checkShape } from "./checks-entry-shape.js";
 import { FORGET_RULE_ID } from "./checks-forget.js";
 
 /**
@@ -49,22 +48,6 @@ function forgetUnderItsRule(c: CheckContext, plan: RulePlan, op: Operation): boo
   return op.kind === "verdict" && plan.ruleId === FORGET_RULE_ID && c.value.input.kind === "forget";
 }
 
-/**
- * A shaped entry plans under `entry-shape` and travels a `shape` operation: the
- * rule id is not the op's kind because the lane is the decision's source, not
- * its mechanism (`cap` said "a size rule chose"; this says "an answer did";
- * ISSUE-056 C5; ADR-0022 §Consequences). The exemption is exactly as narrow as
- * `proofUnderItsRule`: the rule id must be the entry-shape id, and a `shape` op
- * under any other rule — or any other op under this one — stays `wrong-rule`.
- *
- * Under the corrected protocol the op addresses the LANDED result (its unit came
- * in on the mount's stamp) and lands a new turn; the exemption is unchanged
- * because the lane, not the mechanism, is what it admits.
- */
-function shapeUnderItsRule(plan: RulePlan, op: Operation): boolean {
-  return op.kind === "shape" && plan.ruleId === ENTRY_SHAPE_RULE_ID;
-}
-
 // The entry-time cap has no validation branch: ADR-0014 (2026-10-23) scrapped it.
 // A `cap` operation is declaration-only in the type vocabulary; no rule the
 // product registers emits one, and the candidate builder refuses it.
@@ -75,11 +58,6 @@ function noteMatches(note: Note, op: Operation): boolean {
     // A verdict removal is paired with the receipt that replaces its unit.
     case "verdict": return note.kind === "receipt" && note.removalId === op.removalId
       && note.unitId === op.unitId;
-    // A shaped entry is paired with its marker note: the marker is the receipt
-    // and names the recall id its archive was minted under (ISSUE-056 chunk C4).
-    // The rule-id exemption, the exactness checks and the `op.unitId` binding
-    // are chunk C5's, in `guard/checks-entry-shape.ts`.
-    case "shape": return note.kind === "shape-marker" && note.removalId === op.removalId;
     // A proof removal is paired with its proof receipt, and the receipt's own
     // byte fact must be the op's (ADR-0018). C4 re-derives the burn itself.
     case "proof": return note.kind === "proof-receipt" && note.removalId === op.removalId
@@ -97,7 +75,7 @@ export function checkOperations(c: CheckContext, plans: readonly RulePlan[]): vo
     plan.operations.forEach((op, index) => {
       const report = reporter(c, plan.ruleId, index);
       if (plan.ruleId !== op.kind && !proofUnderItsRule(plan, op)
-        && !forgetUnderItsRule(c, plan, op) && !shapeUnderItsRule(plan, op)) {
+        && !forgetUnderItsRule(c, plan, op)) {
         report("wrong-rule", `Rule ${plan.ruleId} cannot issue a ${op.kind} operation`);
       }
       const note = plan.notes.find(n => n.id === op.noteId);
@@ -111,11 +89,6 @@ export function checkOperations(c: CheckContext, plans: readonly RulePlan[]): vo
         if (usedRemovals.has(op.removalId)) report("conflicting-operations", "Removal is consumed by multiple operations");
         usedRemovals.add(op.removalId);
       }
-      // The entry-shape lane (ISSUE-056 chunk C5, reworked to the landed-node
-      // contract by ISSUE-058 chunk P3b): every claim a shape makes — the
-      // whole-line kept spans of the landed body, the complement removal and the
-      // unit binding — is re-derived from that body's own bytes there.
-      if (op.kind === "shape") checkShape(c, op, removal, report);
       if (op.kind === "seal") {
         if (episodeIds.has(op.episodeId)) report("conflicting-operations", "Episode has multiple operations in one application");
         episodeIds.add(op.episodeId);
@@ -134,7 +107,7 @@ export function checkOperations(c: CheckContext, plans: readonly RulePlan[]): vo
         report("unsupported-capability", namesSeam("A replace-mode seal"));
       }
       if (op.kind === "verdict" && !declaresRevert(c)) {
-        report("unsupported-capability", namesSeam("A verdict removal"));
+        report("unsupported-capability", namesSeam("A decision removal"));
       }
       // ADR-0018 §1–3: a proof burn travels the same revert lane and reads the
       // same one flag. Without the seam nothing applies; the bytes stay put.

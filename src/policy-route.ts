@@ -1,0 +1,576 @@
+/**
+ * The per-session policy surface for the composer dock (ISSUE-886).
+ *
+ * Registered on the same `webServer` seam as `/cremator/cremated`:
+ *
+ *   GET /cremator/policy?session=<id>
+ *   PUT /cremator/policy?session=<id>   (POST is accepted too)
+ *   GET /cremator/policy?defaults=1     (no session)
+ *   PUT /cremator/policy               { "resetDefaults": true }
+ *
+ * GET answers the stored overrides, the effective numbers in force, the
+ * all-sessions defaults and the built-in defaults; PUT merges a partial policy,
+ * clears it with `{ "reset": true }`, or copies the session's effective numbers
+ * into the all-sessions defaults with `{ "saveAsDefault": true }` (ISSUE-1201).
+ * The sessionless `defaults=1` read answers the numbers a session with no saved
+ * settings starts from, so the config page draws that same resolution instead of
+ * the stored row alone (ISSUE-1259).
+ * A sessionless PUT with `{ "resetDefaults": true }` clears the all-sessions
+ * defaults whole — the inverse of the save item — and answers that same view
+ * (ISSUE-1260).
+ * Both answer `cache-control: no-store`. Input errors are
+ * 400 JSON bodies, never throws into the host's router; the write is the only
+ * side effect and it is the same atomic writer the boundary reads.
+ *
+ * The host serves a `resource` route for GET and HEAD only (ISSUE-936), so this
+ * is a handler route: it owns the node request and response and adapts them to
+ * the one Fetch request the handler reads. A write must prove it comes from the
+ * page's own origin: its Origin must name the request's Host authority, as the
+ * host's own `/api` surface checks; a write without that proof is a 403.
+ */
+import { existsSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type {
+  EffectiveSessionPolicy, SessionDefaults, SessionPolicy, SessionPolicyConfigView,
+  StoredSessionDefaults,
+} from './session-policy.js';
+import {
+  EMPTY_SESSION_DEFAULTS, SESSION_POLICY_DEFAULTS, SessionPolicyError,
+  SessionPolicyUnavailable, effectiveSessionPolicy, isEmptySessionPolicy,
+  mergeSessionPolicy, sessionDefaultsFromEffective, storedDefaultsOf, validateSessionPolicy,
+} from './session-policy.js';
+import { RacoonsStorageError, openLedger, resolveSessionStorage,
+  withSessionLedgerLock } from './storage.js';
+
+export const POLICY_ROUTE_PATH = '/cremator/policy';
+
+/**
+ * ADR-0104/0106: the live tier-1 target the dock draws its next-fire line from.
+ * `rearmAt` is `min(baseline + threshold, hostPoint, stop)`; `thresholdTokens`
+ * stays the stored static bar, `hostPointTokens` is the point that may cap it,
+ * and the stop line is derived from the session window the route reports.
+ */
+export interface PolicyTriggerView {
+  readonly rebuildBaseline: boolean;
+  readonly baselineTokens: number | null;
+  readonly thresholdTokens: number | null;
+  readonly hostPointTokens: number | null;
+  /**
+   * Where the point came from: the mount's documented-defaults formula for the
+   * latch, or the host's own numbers when a probe supplied them. The route
+   * reports the latch's point, so this is `documented-defaults` today.
+   */
+  readonly hostPointSource: 'host' | 'documented-defaults';
+  readonly rearmAt: number | null;
+  readonly rearmCapped: boolean;
+  /**
+   * ADR-0129: whether the queued tier 2 (the fold) stands, and the point it
+   * runs at. With the option on it runs at the host compaction point
+   * (`compaction-point`); with the option off it runs at the next tier-1 point
+   * (`next-t1-point`, the same number `rearmAt` reports). `foldAtTokens` is
+   * null when that point cannot be named for this window, and both are absent
+   * from an older mount's answer, which the client reads as "no fold due".
+   */
+  readonly foldArmed?: boolean;
+  readonly foldAtTokens?: number | null;
+  readonly foldAtSource?: 'compaction-point' | 'next-t1-point';
+}
+
+export interface PolicyRouteSession {
+  readonly windowTokens: number | null;
+  /**
+   * The live trigger view. Recomputed on every read, so a window change needs
+   * no restart; absent when the mount has no trigger for the session.
+   */
+  triggerView?(): PolicyTriggerView | null;
+}
+
+/** What the route needs from the live mount; no mount internals leak through. */
+export interface PolicyRouteHost {
+  readonly sessions: ReadonlyMap<string, PolicyRouteSession>;
+  readonly storageRoot: string | null;
+  readonly configWindowTokens: number | null;
+  readonly tiered: boolean;
+  readonly config: SessionPolicyConfigView;
+  /**
+   * ISSUE-1196: lazily resolve the context window of an existing host session
+   * from its request header's provider/model, without opening its ledger. Only
+   * the policy GET calls it, and only when neither the live entry nor
+   * `configWindowTokens` answers. A null (unknown model, absent header, absent
+   * model-info seam, non-positive answer) is kept as null: the route never
+   * invents a window. The callback caches successes per provider/model.
+   */
+  resolveWindowTokens?(sessionId: string): Promise<number | null>;
+  readPolicy(sessionId: string): SessionPolicy;
+  /** `null` removes `policy.json`. */
+  savePolicy(sessionId: string, policy: SessionPolicy | null): void;
+  /**
+   * ISSUE-1201 / ADR-0114: the all-sessions defaults in force now. The mount
+   * reads its config row's live `sessionDefaults` reference, so a value the
+   * popover or the config page saved one moment ago is what this answers.
+   */
+  readDefaults?(): SessionDefaults;
+  /**
+   * Store the given values in the plugin's own config row through the host's
+   * config editor. Absent when the host has no editor (a stub host, or a
+   * profile that takes no writes); a rejection is named to the caller. An empty
+   * object is the cleared record: no field is a default (ISSUE-1260).
+   */
+  saveDefaults?(defaults: StoredSessionDefaults): Promise<void>;
+}
+
+/** Where a failed registration goes: one warn line and one journal line. */
+export interface PolicyRouteReporter {
+  warn(message: string): void;
+  journal(fields: Record<string, unknown>): void;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function errorResponse(message: string, status = 400): Response {
+  return jsonResponse({ error: message }, status);
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function sessionIdOf(request: Request): string | null {
+  try {
+    const value = new URL(request.url).searchParams.get('session');
+    return value === null || value === '' ? null : value;
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Whether a write carries the browser's same-origin proof. The host's `/api`
+ * route compares the Origin a browser attaches to a non-GET request against
+ * the request's Host authority — both parsed as URLs, so case and a
+ * scheme-default port never decide it — and refuses an explicit cross-site
+ * marker. A missing, `null` or unparsable Origin is no proof at all.
+ *
+ * This check alone does not stop DNS rebinding: a rebound name reaches the
+ * loopback listener with both `Origin` and `Host` naming the attacker's
+ * domain. The dsh host's `webserver/authorize` fence runs before any route and
+ * is the other layer — it admits only a loopback hostname, the listener's own
+ * bind literal, or a declared `trustedHosts` authority.
+ */
+function hasSameOriginProof(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  const host = request.headers.get('host');
+  if (origin === null || host === null) return false;
+  if (request.headers.get('sec-fetch-site') === 'cross-site') return false;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  // Only http(s) names this listener: the opaque `null` already threw above,
+  // and another scheme must not match by hostname alone.
+  const scheme = originUrl.protocol === 'https:' ? 'https:'
+    : originUrl.protocol === 'http:' ? 'http:' : null;
+  if (scheme === null) return false;
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`${scheme}//${host}`);
+  } catch {
+    return false;
+  }
+  // A bare authority only: a userinfo, path, query or fragment smuggled into
+  // Host must not make a foreign URL read as this authority.
+  if (hostUrl.username !== '' || hostUrl.password !== ''
+    || hostUrl.pathname !== '/' || hostUrl.search !== '' || hostUrl.hash !== '') return false;
+  return originUrl.host === hostUrl.host;
+}
+
+/** The wall clock an opened ledger needs; a policy write records no event. */
+const POLICY_WRITE_CLOCK = { nowMs: () => Date.now() };
+
+/**
+ * Run one policy write inside the session ledger's cross-process lock
+ * (ISSUE-1118). Two mounts on one root read, merge and republish
+ * `policy.json`, so each merge must see the other writer's fact; the durable
+ * siblings (`mount-state.json`, `prune-round.json`) take the same lock and
+ * `storage.ts` holds its discipline and its bound. The section is synchronous,
+ * so no lock spans an await.
+ *
+ * ISSUE-1126: this route is a writer that can run before any mount of the
+ * session opened its ledger, and `withSessionLedgerLock` has no file to
+ * serialize on then. The ledger is opened first through the same path a mount
+ * opens it, so the lock has the mutex the other mount will also take; a
+ * crash-migration shape refuses there instead of being masked by an empty
+ * file. A lock that cannot be taken refuses the write by name and publishes
+ * nothing; `null` means the section ran.
+ */
+async function writeUnderSessionLock(storageRoot: string, sessionId: string,
+  write: () => void): Promise<Response | null> {
+  const target = resolveSessionStorage(storageRoot, sessionId);
+  if (!existsSync(target.databasePath)) {
+    try {
+      const ledger = await openLedger(target, POLICY_WRITE_CLOCK);
+      await ledger.close();
+    } catch (error) {
+      return errorResponse(`refusing to write policy.json without the backup's cross-process lock: `
+        + messageOf(error), 500);
+    }
+  }
+  const lock = withSessionLedgerLock(target, write);
+  if (lock.ran) return null;
+  // The section's own validation refusal is a 400, not a lock failure; the
+  // shared helper reports both as `ran: false` with the original error.
+  if (lock.error instanceof SessionPolicyError) {
+    return errorResponse(messageOf(lock.error));
+  }
+  return errorResponse(`refusing to write policy.json without the backup's cross-process lock: `
+    + messageOf(lock.error), 500);
+}
+
+/**
+ * The GET payload. `windowTokens` is the live entry's resolved window when the
+ * session is open, else the configured one, else the window the host resolves
+ * lazily from the existing session's request header (ISSUE-1196), else null;
+ * token counts are null exactly then. `t1BarTokens` is display-only: the unclamped configured-or-policy
+ * tier-1 bar the dock draws as its T1 value, null when the payload shows a stored
+ * ratio or the window is unknown (ADR-0097 decision 5, amended 2026-12-05). The
+ * `effective` block and `trigger.rearmAt` stay the clamped firing numbers, so no
+ * display field changes when a tier fires. `defaults` is the built-in three-tier
+ * proportion, not the configured values, so the client can always label "reset";
+ * `allSessions` is the layer saved in the plugin's own config row (ADR-0114).
+ */
+async function policyView(host: PolicyRouteHost, sessionId: string): Promise<unknown> {
+  const policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
+  const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
+  const entry = host.sessions.get(sessionId);
+  let windowTokens = entry?.windowTokens ?? host.configWindowTokens;
+  if (windowTokens === null && host.resolveWindowTokens !== undefined) {
+    // The resolver is the mount's narrow window seam: it answers only from the
+    // host session list and model-info cache, never by opening a ledger. A
+    // failure is "unknown", not a route error, and never a fabricated window.
+    try {
+      windowTokens = await host.resolveWindowTokens(sessionId);
+    } catch {
+      windowTokens = null;
+    }
+  }
+  const trigger = entry?.triggerView?.() ?? null;
+  return {
+    sessionId,
+    windowTokens,
+    t1BarTokens: t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce),
+    tiered: host.tiered,
+    policy,
+    effective: effectiveSessionPolicy(policy, windowTokens, host.config, defaultsInForce),
+    allSessions: storedDefaultsOf(defaultsInForce),
+    defaults: SESSION_POLICY_DEFAULTS,
+    trigger,
+    rearmAt: trigger?.rearmAt ?? null,
+  };
+}
+
+/**
+ * The numbers a session with no saved settings starts from (ISSUE-1259). It is
+ * the same resolution the popover reads for a session, with no session's own
+ * record and no host point: the all-sessions defaults, then the row config, then
+ * the shipped values. The config page draws its fields from this, so a page and
+ * a new session cannot disagree about what the session runs under; the page's
+ * own stored row is a write target, not the value in force.
+ *
+ * The window is the configured one, the same fallback `policyView` uses for a
+ * session that has not opened yet. An unknown window leaves `t1TriggerRatio`
+ * null unless a default names it, so the page is told a percent it cannot show
+ * rather than a percentage no session would run at.
+ */
+function defaultsView(host: PolicyRouteHost): unknown {
+  const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
+  const windowTokens = host.configWindowTokens;
+  return {
+    windowTokens,
+    tiered: host.tiered,
+    policy: {},
+    effective: effectiveSessionPolicy({}, windowTokens, host.config, defaultsInForce),
+    allSessions: storedDefaultsOf(defaultsInForce),
+    defaults: SESSION_POLICY_DEFAULTS,
+  };
+}
+
+/** True for the sessionless defaults read: `?defaults=1` and no session named. */
+function defaultsRequested(request: Request): boolean {
+  if (sessionIdOf(request) !== null) return false;
+  try {
+    return new URL(request.url).searchParams.get('defaults') === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The tier-1 bar the dock draws. ADR-0112: nothing clamps it — the T3 line no
+ * longer touches the displayed T1. An unknown window has no bar, a stored ratio
+ * is shown verbatim by the client and is not restated, else the policy's
+ * absolute bar, the configured bar, then the latch's half-window default.
+ * Presentation only: no firing number, latch or trigger reads it.
+ */
+function t1BarTokensOf(policy: SessionPolicy, windowTokens: number | null,
+  config: SessionPolicyConfigView,
+  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS): number | null {
+  if (windowTokens === null) return null;
+  if (policy.t1TriggerRatio !== undefined) return null;
+  // A default ratio is a share in force too, and the dock still names the count
+  // it fires at: report the tokens that share resolves to, so a session with no
+  // file of its own keeps the T1 count the panel shows otherwise (ADR-0114
+  // decision 3).
+  if (policy.pruneThresholdTokens === undefined && defaults.t1TriggerRatio !== undefined) {
+    return Math.max(1, Math.round(windowTokens * defaults.t1TriggerRatio));
+  }
+  return policy.pruneThresholdTokens ?? config.pruneThresholdTokens
+    ?? Math.max(1, Math.round(windowTokens * 0.5));
+}
+
+/** Answer one policy request. Every failure is a typed JSON response. */
+export async function handlePolicyRequest(host: PolicyRouteHost,
+  request: Request): Promise<Response> {
+  if (request.method === 'GET') {
+    // ISSUE-1259: the row config page's read. No session is named because the
+    // question is what a session with no saved settings starts from, and the
+    // answer is a read: nothing is written.
+    if (defaultsRequested(request)) {
+      try {
+        return jsonResponse(defaultsView(host));
+      } catch (error) {
+        return errorResponse(messageOf(error));
+      }
+    }
+    const sessionId = sessionIdOf(request);
+    if (sessionId === null) return errorResponse('session is required');
+    try {
+      return jsonResponse(await policyView(host, sessionId));
+    } catch (error) {
+      return errorResponse(messageOf(error));
+    }
+  }
+  if (request.method !== 'PUT' && request.method !== 'POST') {
+    return errorResponse('method not allowed', 405);
+  }
+  // A write is refused for every reason a page could fire it from another
+  // origin; the check comes before the body and the store are touched.
+  if (!hasSameOriginProof(request)) {
+    return errorResponse('a write needs a same-origin Origin header', 403);
+  }
+  const sessionId = sessionIdOf(request);
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return errorResponse('the request body is not valid JSON');
+  }
+  if (!isRecord(body)) return errorResponse('the request body must be a JSON object');
+  /**
+   * ISSUE-1260 / ADR-0114 decision 6: the one write that clears the saved
+   * all-sessions defaults. It names no session on purpose — the record is one
+   * per config row, and the page that carries the control has no session to
+   * name. It is the same `saveDefaults` write the save item uses, given an empty
+   * object, which is no record at all (no field is a default), so every session
+   * reads the row config's own chain again. A session's own `policy.json` is
+   * never touched. The answer is the sessionless `?defaults=1` view, so the page
+   * repaints the resolution it already draws instead of a second copy of it.
+   */
+  if ('resetDefaults' in body) {
+    if (body['resetDefaults'] !== true) return errorResponse('resetDefaults must be true');
+    if (Object.keys(body).length !== 1) {
+      return errorResponse('resetDefaults cannot be combined with other fields');
+    }
+    const clear = host.saveDefaults;
+    if (clear === undefined) {
+      return errorResponse('this host cannot store the all-sessions defaults');
+    }
+    try {
+      await clear({});
+    } catch (error) {
+      return errorResponse(messageOf(error));
+    }
+    return jsonResponse(defaultsView(host));
+  }
+  if (sessionId === null) return errorResponse('session is required');
+  const storageRoot = host.storageRoot;
+  if (storageRoot === null) {
+    return errorResponse('no durable storage root is configured for a session policy');
+  }
+  try {
+    if ('reset' in body) {
+      if (body['reset'] !== true) return errorResponse('reset must be true');
+      if (Object.keys(body).length !== 1) {
+        return errorResponse('reset cannot be combined with other fields');
+      }
+      const refused = await writeUnderSessionLock(storageRoot, sessionId,
+        () => { host.savePolicy(sessionId, null); });
+      if (refused !== null) return refused;
+      return jsonResponse(await policyView(host, sessionId));
+    }
+    // ISSUE-1201: copy this session's effective numbers into the plugin's own
+    // config row, so a session with no saved settings of its own starts there.
+    // The values are read exactly as the GET reads them, then rounded to the
+    // whole percent the config page's controls show.
+    if ('saveAsDefault' in body) {
+      if (body['saveAsDefault'] !== true) {
+        return errorResponse('saveAsDefault must be true');
+      }
+      if (Object.keys(body).length !== 1) {
+        return errorResponse('saveAsDefault cannot be combined with other fields');
+      }
+      const save = host.saveDefaults;
+      if (save === undefined) {
+        return errorResponse('this host cannot store the all-sessions defaults');
+      }
+      const current = await policyView(host, sessionId) as { effective: EffectiveSessionPolicy };
+      const values = sessionDefaultsFromEffective(current.effective);
+      try {
+        await save(values);
+      } catch (error) {
+        // The client prefixes its own "Not saved as default: ", so the message
+        // here is the host's reason alone; two prefixes read as one stutter.
+        return errorResponse(messageOf(error));
+      }
+      const view = await policyView(host, sessionId) as Record<string, unknown>;
+      return jsonResponse({ ...view, savedAsDefault: values });
+    }
+    const patch = validateSessionPolicy(body);
+    const refused = await writeUnderSessionLock(storageRoot, sessionId, () => {
+      const stored = host.readPolicy(sessionId);
+      const merged = mergeSessionPolicy(stored, patch);
+      // ADR-0112: T2 and T3 measure different things, so a T2 share above the
+      // T3 share is stored exactly as written and a stale inverted pair is left
+      // untouched. Only the per-field range is validated above.
+      if (isEmptySessionPolicy(merged)) host.savePolicy(sessionId, null);
+      else host.savePolicy(sessionId, merged);
+    });
+    if (refused !== null) return refused;
+    return jsonResponse(await policyView(host, sessionId));
+  } catch (error) {
+    if (error instanceof SessionPolicyError || error instanceof SessionPolicyUnavailable
+      || error instanceof RacoonsStorageError) {
+      return errorResponse(messageOf(error));
+    }
+    return errorResponse(messageOf(error), 500);
+  }
+}
+
+/** The Node request's headers, as the Fetch request carries them. */
+function nodeHeadersOf(request: IncomingMessage): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue;
+    headers[name] = Array.isArray(value) ? value.join(', ') : value;
+  }
+  return headers;
+}
+
+/** The body a write carries; a read's is never consumed. */
+async function bodyOf(request: IncomingMessage): Promise<Buffer | undefined> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return chunks.length === 0 ? undefined : Buffer.concat(chunks);
+}
+
+/**
+ * One Node request as the Fetch request the handler reads. The URL keeps the
+ * client's Host authority, because the same-origin proof compares the Origin
+ * against it.
+ */
+async function fetchRequestOf(request: IncomingMessage): Promise<Request> {
+  const headers = nodeHeadersOf(request);
+  const method = request.method ?? 'GET';
+  const init: RequestInit = { method, headers };
+  if (method !== 'GET' && method !== 'HEAD') {
+    const body = await bodyOf(request);
+    // A plain Uint8Array over a fresh ArrayBuffer: Node's Buffer carries a
+    // generic backing store the Fetch BodyInit union does not admit.
+    if (body !== undefined) init.body = Uint8Array.from(body);
+  }
+  return new Request(`http://${headers['host'] ?? 'localhost'}${request.url ?? '/'}`, init);
+}
+
+/** Answer the node response from the Fetch response; HEAD carries no body. */
+async function answerNode(response: ServerResponse, method: string | undefined,
+  answer: Response): Promise<void> {
+  const headers: Record<string, string> = {};
+  answer.headers.forEach((value, name) => { headers[name] = value; });
+  response.writeHead(answer.status, headers);
+  if (method === 'HEAD') {
+    response.end();
+    return;
+  }
+  response.end(Buffer.from(await answer.arrayBuffer()));
+}
+
+/**
+ * The handler the host calls for every method on the path. A request the Fetch
+ * layer cannot represent (a forbidden method, a client that dropped its body)
+ * still gets a typed JSON answer, never a throw into the host's router.
+ */
+function policyRouteHandler(host: PolicyRouteHost): (request: IncomingMessage,
+  response: ServerResponse) => Promise<void> {
+  return async (request, response) => {
+    try {
+      const answered = await handlePolicyRequest(host, await fetchRequestOf(request));
+      await answerNode(response, request.method, answered);
+    } catch {
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      try {
+        await answerNode(response, request.method, errorResponse('the request could not be read'));
+      } catch { /* the client is gone */ }
+    }
+  };
+}
+
+/**
+ * Register the route when the host has a webserver. Returns the disposer, or
+ * `null` when the host offers no registrar; the caller stays silent on `null`
+ * because a profile without a browser is not an error. A registrar that throws
+ * is named through the reporter (ISSUE-958) instead of reading as a host with
+ * no web server.
+ */
+export function registerPolicyRoute(webServer: unknown, host: PolicyRouteHost,
+  reporter?: PolicyRouteReporter): (() => void) | null {
+  if (typeof webServer !== 'object' || webServer === null) return null;
+  const register = (webServer as { register?: unknown }).register;
+  if (typeof register !== 'function') return null;
+  try {
+    const dispose: unknown = (register as (this: unknown, route: {
+      kind: 'prefix';
+      path: string;
+      handler: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+    }) => unknown).call(webServer, {
+      kind: 'prefix',
+      path: POLICY_ROUTE_PATH,
+      handler: policyRouteHandler(host),
+    });
+    return typeof dispose === 'function' ? dispose as () => void : () => {};
+  } catch (error) {
+    const reason = messageOf(error);
+    try { reporter?.warn(`endpoint registration failed for ${POLICY_ROUTE_PATH}: ${reason}`); }
+    catch { /* logging only */ }
+    try { reporter?.journal({ route: POLICY_ROUTE_PATH, reason }); }
+    catch { /* a sink must never alter outcomes */ }
+    return null;
+  }
+}

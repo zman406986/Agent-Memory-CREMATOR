@@ -13,12 +13,9 @@ import { privateCopy } from "./checks-shape.js";
 /**
  * One removal's recall identity, computed synchronously.
  *
- * `makeRecall` and the entry-shape planner must agree on the id byte for byte:
- * the planner renders the marker that carries it, and the guard mints the
- * archive under it. One implementation is the only way that agreement cannot
- * drift, so both call here — `digest` is `sha256Sync`, the same digest
- * `manifestSha256` computes asynchronously, so the identity is identical either
- * way and the caller needs no await.
+ * The id is the one the removal's archive is minted under, and `digest` is
+ * `sha256Sync` — the same digest `manifestSha256` computes asynchronously — so
+ * the identity is identical either way and the caller needs no await.
  */
 export function recallManifestFor(
   sessionId: SessionId, parts: readonly RecallManifestPart[],
@@ -40,17 +37,8 @@ export async function makeRecall(c: CheckContext, removal: Removal): Promise<Rec
   return makeRecallOver(c, removal, null);
 }
 
-/**
- * The same archive, banked over an EXPLICIT body instead of the node's current
- * bytes.
- *
- * The entry lane needs this: a shaped turn replaces the landed result, and the
- * plan carries the ORIGINAL body the port held before that. Banking the node's
- * current bytes would store the shaped body and the recall id in its marker
- * would restore the wrong content. Every other lane passes `null` and reads the
- * node, exactly as before.
- */
-export async function makeRecallOver(
+/** The archive itself: `override` banks an explicit body instead of the node's own bytes. */
+async function makeRecallOver(
   c: CheckContext, removal: Removal, override: Uint8Array | null,
 ): Promise<RecallRecord> {
   const order = [...c.nodes.keys()];
@@ -123,9 +111,9 @@ export async function checkEvidenceRecalls(c: CheckContext, ledger: Ledger, repo
       }
     } catch (error) {
       // A ledger I/O fault is transient storage trouble, not a manifest defect:
-      // let the guard classify it distinctly and keep it off the breaker
-      // (ISSUE-313). Only a storage fault qualifies; a missing row or a hash
-      // mismatch is a manifest defect and is refused by name (ISSUE-561).
+      // let the guard classify it distinctly (ISSUE-313). Only a storage fault
+      // qualifies; a missing row or a hash mismatch is a manifest defect and is
+      // refused by name (ISSUE-561).
       if (error instanceof LedgerError && error.code === "storage") throw error;
       report("recall-manifest-mismatch", "Evidence recall is unavailable or invalid", node.id);
     }

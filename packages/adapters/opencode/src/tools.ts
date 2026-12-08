@@ -17,7 +17,9 @@ import type { NodeId, RecallId, RecallRecord, ToolSpec } from '@cremator/core';
 import {
   RECALL_TOOL_DESCRIPTION, canonicalManifestBytes, normalizeRecallId, sha256Sync,
 } from '@cremator/core';
-import type { OpencodeToolContext, OpencodeToolDefinition } from './host.js';
+import type {
+  OpencodeToolContent, OpencodeToolContext, OpencodeToolDefinition,
+} from './host.js';
 
 /**
  * The core literal names what the tool does. The adapter appends only what a
@@ -32,6 +34,18 @@ const RECALL_TOOL_DESCRIPTION_OPENCODE = RECALL_TOOL_DESCRIPTION
   + ' that is the decoded tool-result text the unit was recorded under, and for a text or'
   + ' reasoning part it is that part\'s exact text. Several'
   + ' parts return one entry each in `parts`, and no field holds a joined body (`text` is null).';
+
+/**
+ * The whole answer a recall gives when this version holds no copy for the asked
+ * id (ADR-0084 decision 4: "The additive tools catch every failure of a recall
+ * … and return `no stored copy` as the tool's text. The call never throws into
+ * the host"; the ruling is unqualified and exempts no harness).
+ *
+ * The words are dsh's own, `src/tools.ts` `RECALL_MISSING_LINE`. Core exports no
+ * literal for them, so this adapter holds its own copy of the one sentence and
+ * a test pins it: the two harnesses answer the model with the same line.
+ */
+export const OPENCODE_RECALL_MISSING_LINE = 'no stored copy';
 
 /**
  * The one tool the mount registers. A recall is the restore path; the product
@@ -69,21 +83,28 @@ export const OPENCODE_TOOL_SPECS: readonly ToolSpec[] = deepFreeze<readonly Tool
     } },
 ]);
 
+/** The two lossless readings a recall part's `text` can carry (ISSUE-1240). */
+export type OpencodeRecallEncoding = 'utf-8' | 'base64';
+
 export interface OpencodeRecallPart {
   readonly nodeId: NodeId;
   readonly byteLength: number;
   readonly sha256: string;
+  /** How to read `text` back to the archived bytes: UTF-8 text or base64. */
+  readonly encoding: OpencodeRecallEncoding;
   readonly text: string;
 }
 
 /**
  * A restored record, one part at a time. Each entry carries that part's
- * `nodeId`, `sha256`, `byteLength` and its exact archived bytes decoded as
- * UTF-8; no entry spans two parts. For a tool-result unit those bytes are the
- * decoded result text; for a text or reasoning part they
+ * `nodeId`, `sha256`, `byteLength` and its exact archived bytes (`encoding:
+ * 'utf-8'` when they are UTF-8 text, otherwise `encoding: 'base64'` with the
+ * same bytes encoded); no entry spans two parts. For a tool-result unit those
+ * bytes are the decoded result text; for a text or reasoning part they
  * are the part's own text. `text` repeats the body only when the record has
- * exactly one part and is `null` when it has several, so nothing returned ever
- * claims bytes no single part held (ADR-0003).
+ * exactly one part that is UTF-8 text and is `null` otherwise, so nothing
+ * returned ever claims bytes no single part held (ADR-0003), and no decoding
+ * ever spends a stored copy (ISSUE-1240).
  */
 export interface OpencodeRecallOutput {
   readonly recallId: RecallId;
@@ -93,12 +114,32 @@ export interface OpencodeRecallOutput {
 }
 
 /**
+ * One part's bytes as the answer carries them, byte-exact either way (ISSUE-1240).
+ *
+ * The strict UTF-8 reader throws instead of substituting a character, so a
+ * binary part, a UTF-16 file or a broken sequence is carried as base64 rather
+ * than reported as a missing copy. `ignoreBOM` keeps a leading U+FEFF in the
+ * text, so the UTF-8 reading re-encodes to the same bytes.
+ */
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function partAnswerText(
+  bytes: Uint8Array,
+): { readonly encoding: OpencodeRecallEncoding; readonly text: string } {
+  try {
+    return { encoding: 'utf-8', text: strictUtf8.decode(bytes) };
+  } catch {
+    return { encoding: 'base64', text: Buffer.from(bytes).toString('base64') };
+  }
+}
+
+/**
  * Delegates verification to the core ledger (`ledger.recall` proves the manifest
  * hash, every body and every removed span) and checks only that the record it
  * received is the one asked for: the requested id and the manifest-derived id
- * must name the same archive. Decoding is lossless — invalid UTF-8 throws rather
- * than substituting replacement characters, and the BOM is kept — so a model
- * never reads text that is not the original bytes.
+ * must name the same archive. Nothing here throws on the bytes: UTF-8 is read
+ * strictly and any other bytes are carried as base64, so a model never reads a
+ * replacement character and never loses a stored copy (ISSUE-1240).
  *
  * **The mount's own byte proof (ISSUE-269).** The record's id and manifest hash
  * are hash facts over the manifest, not over the bodies: a same-length
@@ -114,18 +155,19 @@ export function recallText(record: RecallRecord, expected: RecallId): OpencodeRe
     || record.manifestSha256 !== manifestSha) {
     throw new Error('recall returned a record that is not the requested archive');
   }
-  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const parts = record.parts.map((part) => {
     const sha256 = sha256Sync(part.bytes);
     if (sha256 !== part.source.sha256 || part.bytes.length !== part.source.byteLength) {
       throw new Error('recall returned a part whose bytes do not match its archived source');
     }
     return { nodeId: part.source.nodeId,
-      byteLength: part.bytes.length, sha256, text: decoder.decode(part.bytes) };
+      byteLength: part.bytes.length, sha256, ...partAnswerText(part.bytes) };
   });
   // Per-part restore: a join would hand back bytes that belong to no single
-  // part, so `text` is populated only when there is exactly one body to name.
-  const only = parts.length === 1 ? parts[0]?.text : undefined;
+  // part, so `text` is populated only when there is exactly one body to name,
+  // and that body is UTF-8 text.
+  const single = parts.length === 1 ? parts[0] : undefined;
+  const only = single !== undefined && single.encoding === 'utf-8' ? single.text : undefined;
   return { recallId: record.id, text: only ?? null,
     byteLength: parts.reduce((sum, part) => sum + part.byteLength, 0), parts };
 }
@@ -136,10 +178,39 @@ export function recallText(record: RecallRecord, expected: RecallId): OpencodeRe
  * banked: a tool-result unit's decoded result text, or a
  * text/reasoning part's own text. A multi-part record has no single body, so it
  * is returned as JSON naming each part separately — never a join (ADR-0003).
+ * Each part names its `encoding`, so a base64 body is read back to the same
+ * bytes rather than mistaken for text (ISSUE-1240).
  */
 export function recallOutputText(output: OpencodeRecallOutput): string {
   return output.text ?? JSON.stringify({ recallId: output.recallId, text: null,
     byteLength: output.byteLength, parts: output.parts });
+}
+
+/**
+ * The delimited notice a recall answer adds when a durable tier record proves
+ * the unit's span is covered (ADR-0012 decision 2). It names the covering
+ * record and states that the bytes are returned unchanged, so a model reads
+ * the notice as an annotation, never as part of the restored bytes.
+ */
+export function recallCoverageNotice(
+  kind: 'tier-2 fold' | 'tier-3 summary', recordId: string,
+): string {
+  return `[cremator-coverage v1] the unit this recall id names is inside the span a durable `
+    + `${kind} covers (record ${recordId}). The archived bytes are returned unchanged; coverage `
+    + `narrows the restorability guarantee, never the recall path.`;
+}
+
+/**
+ * The host content of one recall answer. The archived answer is its own text
+ * block, and, when a durable record proves coverage, the delimited notice is a
+ * second block — the restored block stays the archived bytes. With no notice
+ * the content is the one string every earlier answer carried, byte-identical.
+ */
+export function recallAnswerContent(
+  output: OpencodeRecallOutput, notice: string | null,
+): string | readonly OpencodeToolContent[] {
+  const body = recallOutputText(output);
+  return notice === null ? body : [{ type: 'text', text: body }, { type: 'text', text: notice }];
 }
 
 /** What the adapter can answer today. */
@@ -150,6 +221,13 @@ export interface OpencodeToolSources {
    * the handler refuses an ambiguous multi-session host by name.
    */
   readonly recall: (id: RecallId, sessionId: string | null) => Promise<RecallRecord>;
+  /**
+   * The delimited coverage notice a durable tier record adds to this recall
+   * (ADR-0012 decision 2), or null when no record this mount holds proves
+   * coverage. Read after the recall resolved its session; a source that keeps
+   * no durable record omits it, and the answer is the one string it always was.
+   */
+  readonly coverageNotice?: (id: RecallId, sessionId: string | null) => string | null;
 }
 
 /**
@@ -179,8 +257,12 @@ function recallIdArg(input: unknown): RecallId {
 /**
  * The one tool 2.4.0's editor receives. `execute` returns `{content}`: the host
  * wraps it into the model's tool result, and a record that failed its id check
- * never reaches the model. An unknown or malformed id surfaces as a rejection
- * (the ledger's `not-found`, or the id check above), never as fabricated text.
+ * never reaches the model. A recall this version holds no copy for answers
+ * `no stored copy` as that content (`OPENCODE_RECALL_MISSING_LINE`, ADR-0084
+ * decision 4) and never throws into the host. A malformed argument still refuses
+ * by name (the id check above; the model's own error, the split
+ * `src/forget-tool.ts` draws for its tool), and a record whose bytes fail their
+ * own hash proof still throws: a broken payload is not an absent copy.
  *
  * `options.codemode: false` is what makes the tool visible by name. The host
  * splits registered tools: exactly `false` is a direct entry in the request's
@@ -200,8 +282,22 @@ export function createOpencodeTool(sources: OpencodeToolSources): OpencodeToolDe
     options: Object.freeze({ codemode: false }),
     execute: async (input: unknown, context: OpencodeToolContext) => {
       const id = recallIdArg(input);
-      return { content: recallOutputText(
-        recallText(await sources.recall(id, contextSessionId(context)), id)) };
+      const sessionId = contextSessionId(context);
+      let record: RecallRecord;
+      try {
+        record = await sources.recall(id, sessionId);
+      } catch {
+        // ADR-0084 decision 4: every failure of the read this adapter can see —
+        // an unknown id, a missing blob, a session with no backup open, no live
+        // session, an ambiguous multi-session host — is the one line, so the
+        // step continues and nothing throws into the host.
+        return { content: OPENCODE_RECALL_MISSING_LINE };
+      }
+      const output = recallText(record, id);
+      // ADR-0012 decision 2: coverage is read after the recall resolved its
+      // session, and only a durable record proves it.
+      const notice = sources.coverageNotice?.(id, sessionId) ?? null;
+      return { content: recallAnswerContent(output, notice) };
     },
   });
 }

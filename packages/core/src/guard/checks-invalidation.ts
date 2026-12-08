@@ -30,9 +30,8 @@ import { reporter } from "./context.js";
  *     detail names the write — its node, its step and the path spelling — so the
  *     refusal is checkable against the agent's own transcript.
  *
- * A refusal removes nothing and counts on the breaker, as every validation
- * failure does (PRD §6.7). Nothing is repaired or narrowed: the plan keeps its
- * shape and the whole batch is rejected.
+ * A refusal removes nothing (PRD §6.7). Nothing is repaired or narrowed: the
+ * plan keeps its shape and the whole batch is rejected.
  */
 export function checkInvalidation(c: CheckContext, plans: readonly RulePlan[]): void {
   if (!hasWrite(c)) return;
@@ -44,12 +43,11 @@ export function checkInvalidation(c: CheckContext, plans: readonly RulePlan[]): 
   if (invalidation.units.length === 0) return;
   for (const plan of plans) {
     plan.operations.forEach((op, index) => {
-      // Every operation kind that names a unit is covered: verdict, proof and
-      // shape (ISSUE-311). A proof burn names exactly the unit's own span, so
-      // `coversWholeSpan` admits it below; a shape's partial keep of a
-      // write-invalidated unit is refused just like a verdict's. `cap` and
-      // `seal` name no unit and are `checkOperations`' business.
-      if (op.kind !== "verdict" && op.kind !== "proof" && op.kind !== "shape") return;
+      // Every operation kind that names a unit is covered: verdict and proof
+      // (ISSUE-311). A proof burn names exactly the unit's own span, so
+      // `coversWholeSpan` admits it below. `cap` and `seal` name no unit and are
+      // `checkOperations`' business.
+      if (op.kind !== "verdict" && op.kind !== "proof") return;
       const row = invalidation.byUnit.get(op.unitId);
       if (row === undefined) return;
       const removal = plan.removals.find(candidate => candidate.id === op.removalId);

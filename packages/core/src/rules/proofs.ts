@@ -16,9 +16,8 @@ import type {
  *
  * The rules claim only what they can also see is applicable. A unit below a
  * warm watermark, or in a node another rule already reserved, would be refused
- * by the guard; a refusal with no request behind it would spend a breaker
- * failure for nothing, so the rule plans nothing instead. No content class is
- * held back (ADR-0020): the automatic protection layer is deleted, and every
+ * by the guard, so the rule plans nothing instead. No content class is held
+ * back (ADR-0020): the automatic protection layer is deleted, and every
  * candidate byte competes on its merits.
  *
  * There is no numeric bar and no heuristic (ADR-0006): each rule's callback

@@ -65,6 +65,19 @@ export type {
   OpencodeModelRef, OpencodeMount, OpencodeMountOptions, OpencodeMountPort, OpencodeRequestEstimate,
   OpencodeSessionEntry,
 } from './plugin.js';
+export {
+  clearDurableTierState, readDurableCremated, readDurableTierState,
+  writeDurableCremated, writeDurableTierState,
+} from './mount-state.js';
+export type { DurableCremated, DurableTierState } from './mount-state.js';
+export {
+  TIER_SYNTHETIC_ID_PREFIX, isTierSyntheticMessage, resolveOpencodeTieredCompaction,
+} from './tier-config.js';
+export type { OpencodeTieredCompactionInput } from './tier-config.js';
+export { foldOpencodeMessages, planOpencodeTierCut } from './tier-cut-fold.js';
+export type { OpencodeFoldResult, OpencodeTierCutPlan } from './tier-cut-fold.js';
+export { emptyTierState, replayTierState } from './tier-state.js';
+export type { TierReplayResult } from './tier-state.js';
 export { OpencodeApplicationPort, createOpencodePort } from './port.js';
 export type {
   OpencodePortOptions, OpencodePortSnapshotOptions, OpencodeStaging, OpencodeStagingRefusal,
@@ -89,5 +102,5 @@ export {
   createOpencodeTool, opencodeToolSpecs, recallOutputText, recallText,
 } from './tools.js';
 export type {
-  OpencodeRecallOutput, OpencodeRecallPart, OpencodeToolSources,
+  OpencodeRecallEncoding, OpencodeRecallOutput, OpencodeRecallPart, OpencodeToolSources,
 } from './tools.js';

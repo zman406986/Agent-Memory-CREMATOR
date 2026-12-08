@@ -7,18 +7,24 @@
 # settings form unaddressable.
 #
 # The config is the documented example, not a fixed policy: a profile patch
-# after the bundle layer can override any key. `contextWindowTokens` and
-# `pruneThresholdTokens` arm the depth-triggered table; omit both and only the
-# manual `/cremate` command runs a pass.
+# after the bundle layer can override any key. Tiered compaction (T1 expanded
+# pruning at 100k, T2 chronological fold, T3 cached summary fallback) is the
+# default product shape; set `tieredCompaction: false` to opt back into
+# single-tier mode.
 - insert:
     - id: cremator
       name: 'cremator-dsh/plugin'
       config:
         barBytes: 512
         enforcement: apply
-        contextWindowTokens: 400000
-        pruneThresholdTokens: 60000
-        entryAskTrigger: { mode: 'off' }
+        # The window is not pinned here: the routed model supplies W through the
+        # host's model-info seam (ADR-0071), so the depth line, the host point
+        # and the tier caps follow the model this profile routes to (ADR-0104,
+        # ADR-0106).
+        contextWindowTokens: null
+        tieredCompaction: true
+        pruneAskScope: expanded
+        pruneThresholdTokens: 100000
         nativeCompactionBackstop: true
     # Bare name: dsh's client-module scanner skips subpath rows.
     - id: cremator-client

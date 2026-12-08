@@ -1,7 +1,7 @@
 import type { Ledger } from '../ledger/types.js';
 import type { IntentId, SessionId } from '../types/identity.js';
 import type { ApplicationPort, ReceiptConflict } from './types.js';
-import { metadata, readEntries, receiptMatches, recordApplied } from './journal.js';
+import { metadata, readEntries, receiptMatches, receiptMismatchField, recordApplied } from './journal.js';
 
 export interface RecoveryOutcome {
   readonly status: 'clear' | 'reconciled' | 'blocked';
@@ -60,17 +60,25 @@ export async function recoverPending(
             reason: 'Host confirmed non-application; removal will not be replayed',
           });
         }
-      } else if (receiptMatches(event, lookup.receipt)) {
-        if (recorded !== undefined && (recorded.resultRevision !== lookup.receipt.resultRevision
-          || recorded.appliedAtMs !== lookup.receipt.appliedAtMs)) {
-          // The host and the ledger both hold a receipt and they disagree.
-          blocked = true;
-          conflicts.push({ intentId, host: 'applied' });
-        } else {
-          await recordApplied(ledger, lookup.receipt);
-        }
       } else {
-        blocked = true;
+        const mismatch = receiptMismatchField(event, lookup.receipt);
+        if (mismatch === null) {
+          if (recorded !== undefined && (recorded.resultRevision !== lookup.receipt.resultRevision
+            || recorded.appliedAtMs !== lookup.receipt.appliedAtMs)) {
+            // The host and the ledger both hold a receipt and they disagree.
+            blocked = true;
+            conflicts.push({ intentId, host: 'applied' });
+          } else {
+            await recordApplied(ledger, lookup.receipt);
+          }
+        } else {
+          // The host's `applied` answer does not have the prepared intent's
+          // shape. The block still names the intent and the field that differs,
+          // so the contradiction has a record instead of a bare latch
+          // (ISSUE-913).
+          blocked = true;
+          conflicts.push({ intentId, host: 'applied', field: mismatch });
+        }
       }
     } catch {
       // A failed lookup or failed reconciliation write cannot prove an outcome.

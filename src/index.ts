@@ -1,5 +1,21 @@
 export const PACKAGE_NAME = 'cremator-dsh';
 
+// ADR-0083 decision 6: the one flag the wrapper branch flips when this package
+// provides dsh's `compaction` service. The setup command refuses to disable
+// native compaction while it is false.
+export { PROVIDES_COMPACTION_SERVICE } from './compaction-service.js';
+// The install-time setup command (ADR-0083): the profile/preset edit plan, its
+// help text, and the one preset-override builder. Exported so a test or a rig
+// drives the same plan the bin drives.
+export {
+  SETUP_HELP, SETUP_REFUSAL, discoverProfiles, resolveHarnessHome, runSetup,
+} from './setup.js';
+export type {
+  ProfileSetup, SetupFileChange, SetupOptions, SetupResult,
+} from './setup.js';
+export { buildPresetOverride } from './setup-preset.js';
+export type { PresetEdit, PresetOverride } from './setup-preset.js';
+
 /**
  * Inert Loader entry. dsh's client-module scanner ignores rows whose `name` is
  * a package subpath such as `cremator-dsh/plugin`; this bare-name row exists
@@ -26,16 +42,10 @@ export {
 } from './envelope.js';
 export type {
   DshEnvelope, DshTranscriptItem, DshMessageItem, DshToolResultItem, DshRecordItem,
+  DshScopeItem, DshToolCallArgumentsItem, DshAssistantReasoningItem,
 } from './envelope.js';
-// The answered checkpoint's host-write contract (ISSUE-058 chunk P3a; ADR-0022
-// §11–§12): the turns one exchange occupies, the two writes that apply an
-// answer, and the typed refusal codes. Exported because the mount composes the
-// turn's summary and journals the write it performed.
-export { DshApplicationPort, composeEntryShapeTurn, createDshPort, entryShapePrefix } from './port.js';
-export type {
-  DshAskExchange, DshEntryApplyOutcome, DshEntryRefusal, DshEntryRefusalCode, DshPortOptions,
-  DshSessionState,
-} from './port.js';
+export { DshApplicationPort, createDshPort } from './port.js';
+export type { DshPortOptions, DshSessionState } from './port.js';
 export {
   applyValidatedRevert, NO_PARTIAL_KEEPS, partialKeepsFromArchives, planRevertAppend,
   planRevertPerNode, revertPlanSha256,
@@ -47,8 +57,10 @@ export type {
   DshSurfaceType,
 } from './revert.js';
 export {
-  DSH_RECALL_TOOL_NAME, DSH_TOOL_SPECS, createDshTools, dshToolSpecs, recallText, registerDshTools,
+  DSH_RECALL_TOOL_NAME, DSH_TOOL_SPECS, RECALL_MISSING_LINE, createDshRecallTool, createDshTools,
+  dshToolSpecs, recallMissing, recallText, registerDshTools,
 } from './tools.js';
+export type { DshRecallMissing } from './tools.js';
 export type {
   DshRecallOutput, DshRecallPart, DshToolHost, DshToolRegistration, DshToolSources,
 } from './tools.js';
@@ -66,20 +78,29 @@ export {
 export type {
   DshForgetDecision, DshForgetRefusal, DshForgetScheduled, DshForgetValue,
 } from './forget-tool.js';
-// The two retention rules every removal path clears (ISSUE-519). Exported so a
-// rig can read the verdict a unit would get without driving a mount.
+// The retention rules every removal path clears (ISSUE-519; ADR-0084 adds the
+// receipt-shape rule). Exported so a rig can read the verdict a unit would get
+// without driving a mount.
 export { dshRetentionOf } from './retention.js';
 export type { DshRetentionCode, DshRetentionVerdict } from './retention.js';
+// The receipt shape ADR-0084 decision 3 keeps out of every ask table.
+export { RECEIPT_LINE_PREFIX, isReceiptShapeText } from './receipt-shape.js';
 export { createDshAdapter } from './adapter.js';
 export type {
-  DshAdapter, DshAdapterOptions, DshAdapterPort, DshEngine, DshEntryAnswerOutcome,
+  DshAdapter, DshAdapterOptions, DshAdapterPort, DshEngine,
 } from './adapter.js';
 export {
   CREMATOR_PLUGIN_INJECT, CREMATOR_PLUGIN_NAME, createRacoonsMount, createRacoonsPlugin,
   defaultStorageRoot, engineConfig as pluginEngineConfig, racoonsPluginConfigKeys,
   resolvePluginConfig, resolveSessionStorage, resolveStorage as resolvePluginStorage,
 } from './plugin.js';
-export { RacoonsStorageError, RacoonsStorageRetryError, STORAGE_OPEN_ATTEMPTS } from './storage.js';
+// ADR-0084 decision 1: the versioned default root, and the storage seam's own
+// typed failures. The stored-copy predicate left with the offer gate: recall is
+// always in the tool list, so nothing asks whether a session holds a copy.
+export {
+  CREMATOR_STORAGE_DIRECTORY, RacoonsStorageError, RacoonsStorageRetryError,
+  STORAGE_OPEN_ATTEMPTS,
+} from './storage.js';
 // The closed journal vocabulary (CRITIC-022 P3 #14): a host or a rig can check
 // a line's kind against it instead of against a literal it half-remembers.
 export { CREMATOR_JOURNAL_KINDS } from './journal-kinds.js';
@@ -100,8 +121,8 @@ export type {
 } from './llm-ask.js';
 export { captureMainRequest, createMainWireCapture } from './main-wire.js';
 export type { CapturedMainRequest, MainWireCapture } from './main-wire.js';
-// The host route both surviving asks read (ADR-0028: the entry checkpoint and
-// the bulk prune). The seam file it used to live in is gone with the judge.
+// The host route the bulk prune's ask reads. The seam file it used to live in is
+// gone with the judge.
 export { JudgeRouteError, judgeRouteOf, normalizeJudgeRoute } from './route.js';
 export type { JudgeRoute, JudgeRouteField } from './route.js';
 export type { MountJournal } from './journal-kinds.js';
@@ -116,17 +137,8 @@ export { applyPrunePass } from './prune-apply.js';
 export type { PruneApplyEngine, PruneApplyOptions } from './prune-apply.js';
 export { PruneWindowTrigger } from './prune-trigger.js';
 export { PRUNE_ROUND_FILE, readPruneRound, readPruneTriggerState,
-  writePruneRound } from './prune-round-store.js';
+  readWithheldUnitIds, writePruneRound } from './prune-round-store.js';
 export { DSH_PARITY_CHECKLIST } from './parity.js';
 export type { DshParityRow } from './parity.js';
 export { WireRequestParseError, canonicalWireRequest, parseWireRequest } from './wire-request.js';
 export type { WireRequestParseErrorCode } from './wire-request.js';
-// The landed-then-ask entry checkpoint's ask (ISSUE-058 chunk P3c-1; ADR-0022
-// §3–§6, §14; anchor design §1, §4, §7): the body-free anchored ask, the one
-// bounded correction turn, and the fail-open refusal codes. Exported so the
-// mount (and a rig) drives the same seam without a second copy.
-export { askEntry, entryAskFacts, entryRetryAskMessage } from './entry-ask.js';
-export type {
-  EntryAskAnswered, EntryAskFacts, EntryAskOff, EntryAskOptions, EntryAskOutcome,
-  EntryAskRefused, EntryAskRefusalCode, EntryAskRetryCode, EntryAskRoute, EntryAskTurn,
-} from './entry-ask.js';

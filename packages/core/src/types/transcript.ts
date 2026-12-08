@@ -104,10 +104,43 @@ export interface RacoonsRecordNode extends TranscriptNodeBase {
   readonly recordId: string;
 }
 
+/**
+ * The argument payload one tool call carried, as a node of its own
+ * (ADR-0079). `bytes` are the host's argument string verbatim: never a
+ * re-render from the parsed input, because a re-render would be ghost context.
+ * `parentMessageNodeId` is the assistant message node whose block declared the
+ * call, so the call, its arguments and its result keep one identity chain.
+ *
+ * A scope node, never a `MessageNode` and never a `ToolResultNode`: it lives in
+ * `SessionSnapshot.scopeNodes`, so the surface-aligned `nodes` list — the list
+ * the guard turns into a revert cut — keeps its exact length.
+ */
+export interface ToolCallArgumentsNode extends TranscriptNodeBase {
+  readonly kind: "tool-call-arguments";
+  readonly callId: ToolCallId;
+  readonly parentMessageNodeId: NodeId;
+}
+
+/**
+ * The resendable reasoning one assistant turn carried (ADR-0079; the rule is
+ * ADR-0045's). `bytes` are the non-blank reasoning parts' text joined with a
+ * newline; a turn with any part the wire cannot resend is not a unit at all.
+ * `blockOrdinals` are the content-part indices the text was read from, in
+ * order. A scope node: it lives in `SessionSnapshot.scopeNodes`, never in
+ * `nodes`.
+ */
+export interface AssistantReasoningNode extends TranscriptNodeBase {
+  readonly kind: "assistant-reasoning";
+  readonly parentMessageNodeId: NodeId;
+  readonly blockOrdinals: readonly number[];
+}
+
 export type TranscriptNode =
   | MessageNode
   | ToolResultNode
-  | RacoonsRecordNode;
+  | RacoonsRecordNode
+  | ToolCallArgumentsNode
+  | AssistantReasoningNode;
 
 export interface ColdBoundary {
   readonly kind: "resume" | "idle-past-ttl" | "model-switch";
@@ -164,6 +197,15 @@ export interface SessionSnapshot {
   readonly completedThroughTurnOrdinal: number;
   readonly currentStepOrdinal: number;
   readonly nodes: readonly TranscriptNode[];
+  /**
+   * Units the host can table but not rewrite in place (ADR-0079): tool-call
+   * arguments and resendable assistant reasoning. Kept apart from `nodes` on
+   * purpose: `nodes` stays the surface-aligned list whose indices the guard
+   * turns into a revert cut, so one non-surface node there would desync every
+   * revert. Absent means "this host declares no scope nodes", which is exactly
+   * the shipped behavior; a reader that does not know the field never sees it.
+   */
+  readonly scopeNodes?: readonly TranscriptNode[];
   readonly cache: CacheState;
   readonly retentionEvidence: readonly RetentionEvidence[];
   /**

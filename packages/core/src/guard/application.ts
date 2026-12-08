@@ -19,11 +19,10 @@ export function makeApplication(value: ValidationInput, candidate: Candidate): V
   const body: ApplicationBody = {
     sessionId: value.snapshot.sessionId, eventId: value.input.eventId,
     baseRevision: value.snapshot.revision,
-    phase: value.input.kind === "entry" ? "entry" : "at-rest",
-    // A verdict removal is applied by checkpoint-revert, whatever event carried
-    // it; every other phase keeps its append/entry mode.
-    mode: value.input.kind === "entry" ? "entry"
-      : candidate.revert === null ? "append" : "revert",
+    phase: "at-rest",
+    // A verdict removal is applied by checkpoint-revert; an application with no
+    // revert payload appends its records instead.
+    mode: candidate.revert === null ? "append" : "revert",
     replacements: candidate.replacements, appendRecords: candidate.appendRecords,
     archives: candidate.archives, sealedEpisodeIds: candidate.sealedEpisodeIds,
     createdAtMs: value.nowMs,
@@ -43,4 +42,3 @@ function sealRevert(revert: Candidate["revert"]): ValidatedRevert {
   };
   return { ...approved, planSha256: digest(revertBytes(approved)) };
 }
-

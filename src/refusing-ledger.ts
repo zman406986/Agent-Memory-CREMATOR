@@ -37,7 +37,7 @@ export class RefusingLedger implements Ledger {
 
   /** One typed refusal naming the operation and the failed open. */
   private refusal(operation: string): LedgerError {
-    return new LedgerError('storage', `racoons: the trash ledger is unavailable (${this.code})`
+    return new LedgerError('storage', `racoons: the trash backup is unavailable (${this.code})`
       + `${this.path === null ? '' : ` at ${this.path}`}; refusing ${operation}: ${this.message}`);
   }
 

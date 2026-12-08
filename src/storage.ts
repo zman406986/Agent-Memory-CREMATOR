@@ -3,10 +3,12 @@
  *
  * The durable trash ledger lives in its own per-session SQLite file at
  * `<crematorStorageRoot>/sessions/<sessionId>/ledger.sqlite`, with the blob
- * store in a sibling `blobs/` directory. It never shares a file with dsh's
- * own storage: RACOONS stamps its own `application_id` and `user_version`
- * (`packages/core/src/ledger/schema.ts`), so a shared file is unreadable by
- * both sides. `:memory:` stays allowed for tests only.
+ * store in a sibling `blobs/` directory. The default root's name carries the
+ * layout version (`storages/cremator-v2`) and old-version state under
+ * `storages/cremator` is never opened (ADR-0084 decision 1). It never shares a
+ * file with dsh's own storage: RACOONS stamps its own `application_id` and
+ * `user_version` (`packages/core/src/ledger/schema.ts`), so a shared file is
+ * unreadable by both sides. `:memory:` stays allowed for tests only.
  *
  * The product path configures the storage ROOT only: every `databasePath` and
  * `blobRoot` is derived per session under it, so an explicit durable path pair
@@ -24,9 +26,10 @@
  * because `hostDomain` is empty for this adapter, so RACOONS neither reads nor
  * bumps the host's version.
  */
-import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { FileBlobStore, MemoryBlobStore, SqliteLedger } from '@cremator/core';
 import type { Clock, Ledger } from '@cremator/core';
 
@@ -100,7 +103,7 @@ export class RacoonsStorageRetryError extends RacoonsStorageError {
   constructor(sessionId: string, attempt: number, failure: {
     readonly code: string; readonly path: string | null; readonly message: string;
   }) {
-    super('open-retrying', `racoons: the durable ledger for session ${sessionId} did not open`
+    super('open-retrying', `racoons: the durable backup for session ${sessionId} did not open`
       + ` (attempt ${String(attempt)} of ${String(STORAGE_OPEN_ATTEMPTS)});`
       + ` retrying at the next step boundary: ${failure.message}`, failure.path);
     this.name = 'RacoonsStorageRetryError';
@@ -112,6 +115,21 @@ export class RacoonsStorageRetryError extends RacoonsStorageError {
 /** The literal a durable path uses per session; never a usable directory name. */
 export const SESSION_PLACEHOLDER = '<sessionId>';
 
+/**
+ * The on-disk root this build writes and reads (ADR-0084 decision 1): the
+ * directory name carries the version, `storages/cremator-v2`, and its inner
+ * layout is the shipped one (`sessions/<id>/ledger.sqlite`, `blobs/`, the
+ * sibling JSON files and `mounts/`). The old `storages/cremator` root is
+ * abandoned — never opened, listed, migrated or deleted. A future format change
+ * moves this one name and leaves the prior root inert.
+ */
+export const CREMATOR_STORAGE_DIRECTORY = 'cremator-v2';
+
+/** `<root>/sessions`: the only place a session's state is derived. */
+function sessionsUnder(root: string): string {
+  return join(root, 'sessions');
+}
+
 const MEMORY_STORAGE: ResolvedRacoonsStorage = Object.freeze({
   databasePath: ':memory:', blobRoot: ':memory:',
 });
@@ -121,10 +139,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The default durable root: `<DSH_HOME>/storages/cremator`. `DSH_HOME`
- * defaults to `~/.dsh`. The `storages` level is the dsh storage
- * root the rig also redirects (`dev/dsh-rig/run.mjs`); `cremator` is a
- * subdirectory, so no dsh file is ever shared.
+ * The default durable root: `<DSH_HOME>/storages/cremator-v2` (ADR-0084
+ * decision 1). `DSH_HOME` defaults to `~/.dsh`. The `storages` level is the dsh
+ * storage root; `cremator-v2` is
+ * a subdirectory, so no dsh file is ever shared, and the old
+ * `storages/cremator` root is never opened.
  */
 export function defaultStorageRoot(env: NodeJS.ProcessEnv = process.env,
   home: string = homedir()): string {
@@ -134,7 +153,7 @@ export function defaultStorageRoot(env: NodeJS.ProcessEnv = process.env,
   // A relative DSH_HOME is read relative to the home directory, never the cwd:
   // the mount must not depend on where the host process was started.
   const dshHome = isAbsolute(raw) ? raw : join(home, raw);
-  return join(dshHome, 'storages', 'cremator');
+  return join(dshHome, 'storages', CREMATOR_STORAGE_DIRECTORY);
 }
 
 /**
@@ -159,8 +178,8 @@ export function resolveStorage(raw: RacoonsStorageOptions | undefined,
   }
   if (databasePath !== undefined) {
     throw new RacoonsStorageError('explicit-storage-paths',
-      'cremator: an explicit databasePath would be one ledger shared by every session; '
-      + 'pass a storage root and each session derives its own ledger there '
+      'cremator: an explicit databasePath would be one backup shared by every session; '
+      + 'pass a storage root and each session derives its own backup there '
       + "(use ':memory:' for tests)", databasePath);
   }
   if (blobRoot !== undefined) {
@@ -174,7 +193,7 @@ export function resolveStorage(raw: RacoonsStorageOptions | undefined,
     throw new RacoonsStorageError('relative-root',
       `racoons: crematorStorageRoot must be an absolute path: ${configuredRoot}`, configuredRoot);
   }
-  const sessionDir = join(configuredRoot, 'sessions', SESSION_PLACEHOLDER);
+  const sessionDir = join(sessionsUnder(configuredRoot), SESSION_PLACEHOLDER);
   return Object.freeze({
     databasePath: join(sessionDir, 'ledger.sqlite'),
     blobRoot: join(sessionDir, 'blobs'),
@@ -329,7 +348,7 @@ export function resolveSessionStorage(root: string, sessionId: string): Resolved
     throw new RacoonsStorageError('invalid-session-id',
       `racoons: session id is not a safe directory name: ${JSON.stringify(sessionId)}`, sessionId);
   }
-  const sessionDir = join(root, 'sessions', sessionDirName(sessionId));
+  const sessionDir = join(sessionsUnder(root), sessionDirName(sessionId));
   return Object.freeze({
     databasePath: join(sessionDir, 'ledger.sqlite'),
     blobRoot: join(sessionDir, 'blobs'),
@@ -362,7 +381,62 @@ export async function openLedger(storage: ResolvedRacoonsStorage, clock: Clock):
     if (error instanceof RacoonsStorageError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     throw new RacoonsStorageError('durable-open-failed',
-      `racoons: cannot open the durable ledger at ${storage.databasePath}: ${reason}`,
+      `racoons: cannot open the durable backup at ${storage.databasePath}: ${reason}`,
       storage.databasePath, { cause: error });
+  }
+}
+
+/**
+ * How long one state write waits for the session ledger's write lock. The value
+ * is the ledger's own (`sqlite-ledger.ts` opens every ledger with
+ * `busy_timeout = 5000`), so a held lock is waited out for exactly as long as a
+ * ledger append is, and no state write is lost to contention it could have
+ * waited out. No new cap: the bound is the ledger's own (ADR-0060).
+ */
+const SESSION_LOCK_TIMEOUT_MS = 5000;
+
+/**
+ * The outcome of one locked section: the value it returned, or the failure that
+ * kept the lock from being taken. The caller names that failure in the journal
+ * vocabulary of the file it writes (`mount-state-error`, `prune-round-error`).
+ */
+export type SessionLockResult<T> =
+  | { readonly ran: true; readonly value: T }
+  | { readonly ran: false; readonly error: unknown };
+
+/**
+ * Run one synchronous read-modify-write under the session ledger's own
+ * cross-process write lock (ISSUE-578, ISSUE-905). The durable sibling files
+ * (`mount-state.json`, `prune-round.json`) are read, merged and republished by
+ * two processes that share one root; without a lock each could publish a
+ * document whose read missed the other's fact. `BEGIN IMMEDIATE` on this
+ * session's `ledger.sqlite` is the mutex every mount of the session already
+ * shares, and SQLite serializes it across processes. No ledger file means no
+ * mount has opened this session here, so there is no other writer of these
+ * files to interleave with and the section runs unlocked. The lock covers a
+ * synchronous section only, so no mount ever waits on another mount's ledger
+ * work while holding it, and this process's own ledger handle is never inside a
+ * transaction when a state write runs (JavaScript is single-threaded).
+ */
+export function withSessionLedgerLock<T>(storage: ResolvedRacoonsStorage, section: () => T):
+  SessionLockResult<T> {
+  const databasePath = storage.databasePath;
+  if (databasePath === ':memory:' || !existsSync(databasePath)) {
+    return { ran: true, value: section() };
+  }
+  let db: DatabaseSync;
+  try { db = new DatabaseSync(databasePath); }
+  catch (error) { return { ran: false, error }; }
+  try {
+    db.exec(`PRAGMA busy_timeout = ${String(SESSION_LOCK_TIMEOUT_MS)}`);
+    db.exec('BEGIN IMMEDIATE');
+    const value = section();
+    db.exec('COMMIT');
+    return { ran: true, value };
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* the section never started */ }
+    return { ran: false, error };
+  } finally {
+    try { db.close(); } catch { /* the section's own result stands */ }
   }
 }

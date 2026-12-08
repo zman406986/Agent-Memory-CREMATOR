@@ -45,8 +45,8 @@ function rereadLater(context: RuleContext, subject: ProofSubject): boolean {
   if (removed.length === 0) return false;
   // A witness a sibling plan removes is destroyed by the same batch application
   // (ISSUE-331; the ISSUE-174 survivor rule read on the planner side). Citing it
-  // would emit a plan the guard is guaranteed to refuse, spending a breaker
-  // failure for nothing, so the burn is cancelled here instead.
+  // would emit a plan the guard is guaranteed to refuse, so the burn is
+  // cancelled here instead.
   const reserved = new Set(context.reservedNodeIds);
   const nodes = context.snapshot.nodes;
   for (let at = subject.index + 1; at < nodes.length; at += 1) {
