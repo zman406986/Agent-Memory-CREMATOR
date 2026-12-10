@@ -17,7 +17,7 @@ Product as it stands vs. unmodified runs taken immediately after: cost (USD), th
 
 Median single runs, DeepSeek list: $0.793 against $1.317, 39.8% less.
 
-From the paper ([paper.pdf](paper.pdf)).
+From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 

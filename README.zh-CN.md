@@ -17,7 +17,7 @@
 
 单次运行的中位数，DeepSeek 价目表：$0.793 对 $1.317，低 39.8%。
 
-来自论文（[paper.pdf](paper.pdf)）。
+来自论文（[paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)）。
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
