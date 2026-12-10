@@ -2,11 +2,6 @@
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
-Early stage. The packages are on npm. Install the adapter you use. The core and the dsh adapter have
-been run against real dsh. The OpenCode adapter targets OpenCode 2.4.0; its live-run evidence is
-withdrawn (see [its README](packages/adapters/opencode/README.md)). No test suite ships in this
-repository. This library does not establish any effect on answer quality.
-
 CREMATOR is a TypeScript library for coding agents. It removes tool output that is provably dead, or
 that the agent marks as forgotten, soon after it lands. It works by subtraction: it removes what is
 dead or marked forgotten and leaves a short record — a negative fact for a failed search — rather
@@ -16,75 +11,18 @@ than rewriting history into summaries.
 
 ## Why
 
-A coding agent's context fills with tool output that may no longer matter. The agent can use a
-result without reading it again, so the host cannot tell from the transcript which results are
-still needed. Many harnesses leave that material in place until the window is nearly full, then
-shrink it: they ask the agent to summarize
-its own context, or truncate the oldest messages without asking. Compaction is lossy and fires
-mid-task, and the bytes it removes leave no recall id, so the agent must fetch the fact again.
+A coding agent's context fills with tool output that may no longer matter. Traditional compaction, which is basically asking the agent to summarize, is lossy and often causes needless re-reads of the same files, filling up agent context with junk again. Some existing tools attempt deterministic tool-result removal or truncation, but that cannot tell useful results from true garbage, and can incur the same lossy result.
 
-CREMATOR favors removal over summarization. Deterministic proofs establish that some content is dead;
-for the rest, the agent decides.
-
-Terms used below: the **mount** is the adapter instantiated by the harness; a **fork** is a copy of
-the conversation's wire state that the table ask appends to; the **token bar** is
-`pruneThresholdTokens`; the **byte threshold** is `barBytes`; the **entry ask** is an older
-per-result ask, off in the sample config.
+CREMATOR favors choice-driven forgetting over summarization, letting the agent decide what memory to burn away when no longer needed.
 
 ## How it works
 
-- **Only tool results are candidates.** No rule, verdict or ask can name user messages or the
-  agent's own output as candidates, or list them in the ask table. That is a scope choice, not a
-  safety guarantee. Outside a removal, the mount modifies only its own entry-ask turns; seal records
-  are pure appends.
-- **Deterministic proofs remove; the seal appends one negative fact for a failed search.** Bulk
-  candidates use the byte threshold `barBytes` (512 bytes by default), the entry ask uses its own
-  `floorBytes`, and a manual forget resolves to exactly one non-write result that hit the named
-  path, whatever its size; more than one match is refused as ambiguous. Deterministic code never
-  judges usefulness. It proves a stale read or a
-  superseded re-read and removes the result outright, without asking. A closed failed-search
-  episode is sealed: one negative-fact record is appended, nothing is removed; a later prune removes
-  the sealed miss bodies whole and also removes byte-identical duplicates and exact re-reads. What
-  no proof removes goes to the agent in a table, one row per result, and only the agent's
-  keep-or-forget answer decides there.
-- **Automatic duplicate removal never leaves a byte-identical class with no live copy.** Of a pair,
-  only the kept copy reaches the table; the duplicate is removed automatically. If the agent forgets
-  the kept copy, the survivor gate cancels that automatic removal (reason `survivor-removed`) and
-  the forget itself applies. The gate covers whole-result prune removals, including a table
-  `forgetall`, but its content-survival rule does not apply to closed-episode or call-echo removals
-  (a call-echo result only restates its own call's arguments). Partial-line keeps, manual forgets
-  and entry-ask answers are outside the gate; the guard validates their shape.
-- **Each table ask appends two turns to a fork: the ask and its reply.** The token bar fires a pass
-  when usage reaches `pruneThresholdTokens` and one of these holds: usage was below it since the
-  last pass ended (applied, refused or failed), no pass has run yet, or usage has grown one token
-  bar past the last pass's pre-pass baseline. A native host compaction clears the fired state, so
-  the next observation at or above the bar fires. The mount sends the table ask over the fork,
-  seeded from the latest request the main conversation dispatched. The main transcript and its
-  cache are untouched by table asks; the entry ask appends its exchange to main and rewinds it after
-  a keep-all or a forget. One request, one table: one row per result still undecided (a settled
-  entry keep is not re-listed), with its path, total line count and a few line anchors. The mount
-  keeps sending tables until every row is settled or the loop cannot continue: no text, a refused
-  fork append, or a refused send. A stop still lets the pass apply its deterministic removals, and
-  the unanswered rows are deferred. A refused row is re-asked once in the next table; rows still
-  refused then get one correction turn. A row whose answer is outside the allowed forms is never
-  re-asked. The table never repeats result bodies.
-- **Application is rewind plus append, never an edit.** A forget rewinds the transcript to the
-  forgotten units, keeps every node it does not name, and appends one receipt per forgotten result,
-  each receipt described below. A prune keeplines partial keep re-emits the kept byte ranges before
-  the receipt; the entry ask's shaped turn instead places one marker in each dropped gap. The ledger
-  also banks the whole result body, so recall restores it. The guard approves the whole application;
-  the adapter applies it. The plan is chosen before the first append: one
-  whole-span replacement is tried first; when the span starts at a tool result and shadows more than
-  one node, the fallback is one single-node replacement per forgotten node. Nothing inside a shared
-  prefix is rewritten, so the prefix is unchanged and can still be served from cache.
-- **Every content removal is reversible.** Removed bytes go to an append-only trash ledger under a
-  recall id. With the durable ledger the mounts use, a recall restores them byte-exact after a
-  restart, within the session that minted the id. A whole-result drop leaves one receipt line: the
-  path, the dropped line ranges when there are any, a short label when the drop has one, and the
-  recall id that `necromancy`, the restore tool, uses.
+CREMATOR works primarily by scheduling judgement passes (Tier 1) when new context reaches a preset threshold. It sends the agent a table with one row per memory candidate and asks which rows it can safely forget. Each forgotten row is replaced by a tombstone saying what and why was deleted, preventing re-reading, and carries a recall id, which the agent can use to get the text back.
 
-Two illustrative ask-table rows; below them, one receipt. That forget drops a whole result, so the
-receipt names no line ranges:
+If the context is still too large after the pass (usually several hundred turns into the session), a more aggressive step (Tier 2) takes compaction's place: folds older history but preserving user messages, key reasoning and tool-results, and skills evoked, so the agent still remembers the complete journey of how it got here, but with details about the first few hundred steps simplified. Tier 3 is a summary-based fallback, expected to be useful only when turn numbers rise into the thousands.
+
+Two illustrative ask-table rows; below them, one tombstone. That forget drops a whole result, so the
+tombstone names no line ranges:
 
 ```text
 1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
@@ -93,23 +31,18 @@ receipt names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-## Harness requirements
+The session settings are in the CREMATOR popover. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
 
-CREMATOR needs four seams: result interception, history rewrite or programmatic revert, additive
-tool registration, and an at-rest hook (a hook that runs between model calls). A harness missing any
-of them is unsupported. There is no mode that leaves the transcript completely untouched; even
-`record-only` needs all four seams. The adapter for dsh, the coding-agent harness this repo is
-developed against, has an `enforcement: record-only` mode: it records the table ask's answers and
-forget requests instead of applying them. The at-rest stale-read and superseded-read proofs, the
-seal's negative-fact records, and (when the entry ask is enabled) its answers still apply.
+- To give a model its own settings, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
+- "subagents always inherit parent session's settings" is a second switch. On, a subagent uses the parent session's settings, whatever model it runs. A forked session is not changed by it.
+- With the first switch off, every model uses the one set of settings, as before.
+- On OpenCode the same settings are written in its JSON config.
 
 ## Install
 
-Node `>=22.16.0 <23.0.0 || >=24.0.0`: `node:sqlite` is flagless from 22.13.0, but the trash ledger
-reads `DatabaseSync.prototype.isTransaction` after a failed ROLLBACK (22.16.0 and 24.0.0 only),
-so every 23 release is excluded.
+Requires Node `>=22.16.0 <23.0.0 || >=24.0.0`.
 
-On dsh, install the bundle. One command, and the mount comes with it:
+On dsh, install the bundle. One command, and the mount (the adapter the harness instantiates) comes with it:
 
 ```sh
 dsh plugin --profile web add cremator-dsh
@@ -125,55 +58,68 @@ npm install cremator-dsh
 npm install cremator-opencode
 ```
 
-`@cremator/core` installs automatically. For a source checkout, run `npm install`
-and `npm run build` in the cloned repository.
+`@cremator/core` installs automatically.
 
-Mount the adapter with a `dsh --patch` file containing one insert row that points at the built
-entry:
-
-```yaml
-- insert:
-    - id: cremator-mount
-      name: 'file:///path/to/Agent-Memory-CREMATOR/dist/plugin.js'
-      config:
-        barBytes: 512
-        enforcement: apply
-        contextWindowTokens: 400000
-        pruneThresholdTokens: 60000
-        entryAskTrigger: { mode: 'off' }
-        nativeCompactionBackstop: true
-```
-
-Replace `path/to/Agent-Memory-CREMATOR` inside the `file:///` URL; keep the prefix (on Windows,
-`file:///C:/...`). Every `config` key is optional (`pruneThresholdTokens` needs
-`contextWindowTokens`; omit the bar and the deprecated half-window fallback runs; omit both and the
-automatic trigger is disabled). The sample row sets the entry ask off; if you omit the key, the
-code default runs the per-result cadence. The entry ask uses `floorBytes`; absent, a per-model table
-decides, with 512 as the fallback.
-Mount details (config keys, storage layout, degradation behavior) are in
-[`README.dsh.md`](README.dsh.md). The default
-storage root is `<DSH_HOME>/storages/cremator` (`DSH_HOME` defaults to `~/.dsh`). For OpenCode, see
+For OpenCode, its config keys and storage layout are in
 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md).
-
-The bundle install above is the recommended path; the raw row is for mounting a local build.
 
 ## Packages
 
 | Package | What it carries |
 | --- | --- |
-| [`@cremator/core`](packages/core/README.md) | Meter, episodes, rules, prune families, guard, ledger, revert planner, engine; the core never imports harness code. |
-| [`cremator-dsh`](README.dsh.md) | dsh adapter: seam mapping, the mount entry, the `forget` and `necromancy` tools (`necromancy` restores forgotten bytes by recall id). |
+| [`@cremator/core`](packages/core/README.md) | Meter, episodes, rules, cremation families, guard, ledger, revert planner, engine; the core never imports harness code. |
+| `cremator-dsh` | dsh adapter: seam mapping, the mount entry, the `forget` and `necromancy` tools (`necromancy` restores forgotten bytes by recall id). |
 | [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode adapter: a thin seam mapping over OpenCode 2.4.0's context hooks and menu parts; functional tests only, live evidence withdrawn. |
 
 Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 `@cremator/core` installs as a dependency.
 
-## Publishing
+## Changelog
 
-Publish in dependency order: `@cremator/core@0.1.3` first, then `cremator-dsh@0.1.3` and
-`cremator-opencode@0.1.3`. Both adapters declare `"@cremator/core": "^0.1.3"`, so the core release
-must exist on the registry before either adapter tarball can install.
+### 0.2.0 (not published yet)
 
-## License
+- Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
+  host compaction's place, and a summary that runs only if the context is still too large after the
+  fold.
+- When the agent says to forget a tool call's arguments or one of its own reasoning blocks, a default
+  install now removes them. Before, that answer was stored but nothing was removed.
+- A default install now writes a journal file. When the steps that should run at the host's compaction
+  point do not start, the journal says why.
 
-Apache-2.0. See [LICENSE](LICENSE).
+- Settings can differ per model: whether CREMATOR runs on its own for a model, and the size at which
+  the Tier 1 pass starts for it.
+- The popover now shows two notes it did not show before: the Tier 1 pass is stood down, and a
+  trigger bar is set above the context window.
+- Until the app reports a model's context window, the popover shows token counts on a default window
+  and marks the count as a default.
+- In OpenCode, the session settings popover's buttons now have a visible edge, a button surface, and
+  hover, pressed and keyboard-focus looks.
+
+## Performance
+
+Both columns used the same model and the same 105 SWE tasks; each number is the median of three
+runs, the library's runs on 2026-12-09 and the unmodified runs on 2026-12-10, one day apart.
+
+| | Unmodified harness | With CREMATOR | Saving |
+| --- | --- | --- | --- |
+| Tasks solved (of 105) | 71 | 70 | one fewer |
+| Cost per run | $1.317 | $0.793 | 40% |
+| Tokens per run | 201.76M | 128.43M | 36% |
+| Host compactions per run | 4 | 0 (1 fold) | all four |
+| Turns per run | 935 | 817 | 13% |
+
+The cost saving does not depend on this model's cheap cache. Cache hits here cost about two percent
+of the raw input price, and the same runs, priced at any cache price from there to one as dear as
+raw input, keep the cost saving between about 36 and 39 percent, with output at four times input.
+On GLM 5.3, whose cache hits cost about a fifth of its input price, the saving is about 37
+percent. That is because CREMATOR removed more of the input paid at full price than of the input
+re-sent from the cache. The model behind the API changes over time, so runs from different weeks
+are not compared with each other.
+
+## Limitations
+
+CREMATOR needs four seams: result interception, history rewrite or programmatic revert, additive
+tool registration, and an at-rest hook (a hook that runs between model calls). A harness missing any
+of them is unsupported. Making it work on a harness it does not support today, such as Claude Code,
+Codex or WorkBuddy, is possible in principle, by intercepting and routing the model's requests
+before and after they reach the harness, but that is future work.

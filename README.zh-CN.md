@@ -2,35 +2,23 @@
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
-CREMATOR 是一个 TypeScript 库，专门给编码智能体的上下文做减法。常见的压缩都等窗口快满了才动手：让模型把历史重写成一篇摘要，或者把最旧的消息截掉。CREMATOR 反着来，趁内容还新鲜就删掉那些已经没用的工具结果，原地只留一条短回执。删掉的字节全部记进账本，凭召回 id 随时逐字节还原。
-
-项目还在早期。三个包都已发布到 npm：安装 `cremator-dsh` 或 `cremator-opencode`，`@cremator/core` 会作为依赖自动装好。core 和 dsh 适配器在真实 dsh 会话里跑过。OpenCode 适配器以 OpenCode 2.4.0 为目标，真实运行的证据已经撤回，接入前先读 [OpenCode README](packages/adapters/opencode/README.md)。这个仓库不带测试套件。这个库对回答质量的影响还没有得到证实。
+CREMATOR 是一个给编码智能体用的 TypeScript 库。工具输出落地后不久，它就把其中能证明已经没用的、或者被智能体标为“已忘掉”的内容删掉。它的办法是做减法：没用的、标为已忘的直接删，原地只留一条短记录——一次搜索落空，就留一条负面事实——而不是把历史改写成摘要。
 
 [English](README.md) · [中文](README.zh-CN.md)
 
----
-
 ## 问题在哪
 
-编码智能体的上下文里，占大头的是工具输出，而这些输出未必还有用。智能体可能用过一次就再也不读第二遍，宿主光看对话记录，判断不出哪些结果还需要留着。主流 harness（承载智能体的宿主程序）的路子都差不多：先全留着，等窗口快满了再缩——要么让智能体给自己的上下文写摘要，要么不打招呼截掉最旧的消息。三个毛病：有损；删了什么没账可查；时机不对，总在任务做到一半的时候触发。压掉的字节没有召回 id，原文找不回来；丢了哪条事实，只能重新读、重新跑，token 再付一遍。CREMATOR 反着来：删除可逆，账本可查。
+工具输出会不断堆进编码智能体的上下文，其中不少可能早已没用。传统的压缩，基本上就是让智能体来做摘要，这样做有损，而且常常让智能体把同样的文件白白再读一遍，垃圾又把上下文填满。有些现成的工具尝试确定性地删除或截断工具结果，但这样分不清哪些结果还有用、哪些是真垃圾，同样可能造成有损的结果。
+
+CREMATOR 更偏向有选择的遗忘，而不是做摘要：记忆不再需要时，让智能体自己决定烧掉哪些。
 
 ## CREMATOR 做什么
 
-一部分内容靠确定性证明就能断定没用；剩下的去留，交给智能体自己裁决。
+CREMATOR 主要这样工作：每当新上下文到达预设阈值，就安排一轮清理（Tier 1），交给智能体判断。它给智能体发一张表，每个候选记忆占一行，问它哪些行可以放心忘掉。被忘掉的行各换成一条墓碑，写明删了什么、为什么删，省得智能体再去重读；墓碑里带着召回 id，智能体凭它能取回原文。
 
-- **候选只有工具结果。** 用户消息和智能体自己的输出永远不进候选，任何规则、裁决、询问都碰不到它们。这是机制划定的范围，不是安全保证。批量询问看 `barBytes` 这道门槛，默认 512 字节：工具结果达到或超过它，整个结果算一个单元（unit）。entry 询问是结果刚落地时的单条询问，默认一个结果问一次，也可以攒几条一起问；它有自己的 `floorBytes`，不配就查 per-model 表，表里没有按 512 兜底。低于门槛的结果照常落地。手动 forget 不设字节门槛，只看证据：请求格式要对，行范围落在同一个单元内，而且恰好命中一个非写入、命中该路径的结果；命中多个就按歧义拒绝。
-- **能证明的，直接删，不问智能体。** 静止期是模型调用之间跑的检查，认两条读取证明：读取过期——后来的写入让这次读取作废；重读取代——后来一份同样字节的重读顶掉了它。prune 是批量清理，默认删三类：落空片段的正文、被重读顶掉的旧副本、字节完全相同的重复副本。另有两类可选证明，默认关闭：superseded-by-reread，后来的整文件读取盖住早先的读取；call-echo，结果只是把调用参数复述了一遍。这两类不做字节比较。删掉的结果整条离开，原地追加一条回执。
-- **搜索落空，先封存。** 围绕一次搜索、没找到目标的一组调用，算一个落空片段。封存就是追加一条负面事实：记下什么目标在哪些文件里没找到。原文先留着，后面的 prune 再把这整段结果删掉，留回执。
-- **证不出来的，进询问表，智能体裁决。** 只有没删掉的单元才进表。重复副本里保留的那份照常可以进表，其他排除规则照旧；entry 询问已经定了保留的不再列出。裁决时智能体要附一句短说明，落进回执的短标签里。
-- **触发看用量。** 上一次已计费请求的 prompt 达到 `pruneThresholdTokens`，就触发一轮 pass（一次批量处理）。用量以宿主上报的数为准，滞后一步；在第一条用量行出现之前才退回本地估算。第一次达到就触发。之后想再触发，要么用量曾回落到阈值以下，要么比基线又涨了一个阈值。触发开关（latch）在每轮 pass 结束后重置——不论这轮成败——pass 后的头一笔读数就是新基线。宿主自己做了原生压缩的话，触发记录清空，下次达到阈值就触发。
-- **询问表发在副本上，主对话不动。** 触发之后，适配器把主对话当前状态复制一份（fork），询问表接在副本尾巴上发出去。一张表一次模型调用，列出所有还没定论的单元。每行只带路径、总行数和几个行锚点，不带结果正文。裁决就两个动作：forgetall，整条忘掉；keeplines，只留指定的行。问答不写进主对话，裁决按下面说的方式生效。
-- **拒答有次数上限。** 拒掉的行，下一张表再问一次；还拒，再给一次纠正机会。同一行最多问三次。某张表一个字都没返回，只是停掉询问循环：没定论的单元留到下次触发，已证明的确定性删除照常应用。
-- **entry 询问走另一条通道。** 它在主对话上临时追加一问一答：正常两条消息，纠正成功四条，纠正失败什么都不追加。keepall（整条保留）和 forget 之后都回退这次交换。entry 的删除也走这条路：先回退问答，再落地带 shape 标记的 shaped 回合，不追加 [not retained] 回执。
-- **整条删除要过存活检查。** prune 里的整条删除——确定性规则和 forgetall——都要过守卫和存活检查（survivor gate）。守卫在应用前校验整次应用，要么全过、要么全拒。内容存活规则只在同一内容有多份候选时才查：对保留的那份 forgetall，取消的是"自动删副本"那条规则，forget 本身照常生效。落空片段和 call-echo 的删除靠自身证据，不受内容存活约束。静止期的两条读取证明不走这道检查；keeplines、forgetlines（只删指定行）、手动 forget 和 entry 回答由守卫校验，不走存活检查。
-- **应用是回退加追加，从不原地改。** 一次删除应用——不管是手动 forget、一批裁决、一轮 prune 的确定性删除，还是一次静止期删除——都先把对话倒回最早那条被删结果之前，再追加回执：删一条结果，留一条回执。原结果节点（对话里的一条消息）离开；裁决保下的行在替换内容里、回执之前重新写出。追加之前先规划：先试一次整段替换；只有当区间起点是工具结果、而且盖住不止一个节点时，才改走单节点替换，每个被删的节点各换一次。用户消息开头的跨节点区间仍走整段替换。整段替换按原顺序重写区间里没删的节点；单节点替换不动幸存节点。回退点之前的前缀不变，照样能命中缓存；换掉的后缀失效。
-- **每次删除都可逆。** 删掉的字节全进垃圾账本：只追加，按召回 id 归档。dsh 和 OpenCode 适配器都用持久账本，重启后照样逐字节还原；只用程序化 `storage` 选项时用内存账本，不跨重启。召回 id 只在本次会话内有效。回执里路径和召回 id 总在；行范围和短标签可省。
+这一轮清理之后上下文还是太大（通常是在会话进行到几百轮之后），就有更激进的一步（Tier 2）顶替宿主的压缩：把较早的历史折叠起来，但用户消息、关键推理和工具结果，以及调用过的 skill 都保留，所以智能体仍然记得自己是怎样一路走到这里的全过程，只是开头几百步的细节简化了。Tier 3 是基于摘要的兜底办法，预计只有轮数涨到几千时才用得上。
 
-下面截一段示意：表只列两行；回执只列一条——那次 forget 删的是整个结果，所以回执没有行范围。
+下面截一段示意：表里只列两行，墓碑只列一条——那次 forget 删的是整个结果，所以墓碑里没有行范围：
 
 ```text
 1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
@@ -39,62 +27,73 @@ CREMATOR 是一个 TypeScript 库，专门给编码智能体的上下文做减�
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-## 对 harness 的要求
+会话设置在 CREMATOR 的弹出面板里。默认情况下，所有模型共用一套设置：CREMATOR 要不要自动运行，以及 Tier 1 清理从多大开始。
 
-四条接缝，缺一不可：结果拦截、历史重写或程序化回退、追加式注册工具、静止期钩子（模型调用之间跑的钩子）。缺任何一条的 harness 都不支持；CREMATOR 也不做 MCP 代理。没有让对话记录完全不动的模式：record-only（只记录、不应用）下，prune 和 forget 都不应用，但静止期两条读取证明触发的删除、负面事实照常应用；entry 询问若开启，裁决也照常生效。
+- 想让某个模型单独设置，先打开“differentiate settings for different models”（按模型区分设置），选中这个模型，再设“Auto cremate for this model”（这个模型是否自动焚化）和“T1 trigger size for this model”（这个模型的 T1 触发大小，可以填上下文窗口的百分比，也可以填 token 数）。
+- “subagents always inherit parent session's settings”（子智能体一律沿用父会话的设置）是另一个开关。打开后，子智能体不管跑的是哪个模型，都用父会话的设置。分叉出来的会话不受它影响。
+- 第一个开关关着时，所有模型仍共用那一套设置，和以前一样。
+- 在 OpenCode 上，同样的设置写在它的 JSON 配置里。
 
 ## 安装
 
-Node `>=22.16.0 <23.0.0 || >=24.0.0`（`node:sqlite` 从 22.13.0 起不用加 flag，但垃圾桶账本在 ROLLBACK 失败后要读 `DatabaseSync.prototype.isTransaction`，这个成员只有 22.16.0 和 24.0.0 才有，23.x 一概没有，所以 23 整个系列都被排除）。
+需要 Node `>=22.16.0 <23.0.0 || >=24.0.0`。
 
-在 dsh 上装插件包，一条命令，挂载随包一起来：
+在 dsh 上装插件包，一条命令，挂载（harness 实例化出来的适配器）随包一起来：
 
 ```sh
 dsh plugin --profile web add cremator-dsh
 ```
 
-装完 dsh 的插件页会列出 CREMATOR，斜杠菜单里会多出 `/cremate`；直接输入 `/cremate` 也能触发同一轮清理。
+装完之后，dsh 的插件页会列出 CREMATOR，斜杠菜单里会多出 `/cremate`；直接输入 `/cremate` 也能触发同一轮清理。
 
-OpenCode、或者只想把适配器当库用、不挂 dsh：
+用 OpenCode，或者不挂 dsh、只把任一适配器当库用：
 
 ```sh
 npm install cremator-dsh
 npm install cremator-opencode
 ```
 
-`@cremator/core` 会自动装好。想改源码，就克隆仓库后运行 `npm install` 和 `npm run build`。
+`@cremator/core` 会自动装上。
 
-dsh 是本项目开发时用的编码智能体 harness。OpenCode 用适配器 `cremator-opencode`（`npm install cremator-opencode`），配置全见 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md)。其他 harness 要自己写适配器，四条接缝见前文。
-
-有 dsh 的话，用 dsh 适配器：把下面这段存成文件，传给 `dsh --patch`。`name` 是 file:/// URL，指向构建出来的入口：
-
-```yaml
-- insert:
-    - id: cremator-mount
-      name: 'file:///path/to/Agent-Memory-CREMATOR/dist/plugin.js'
-      config:
-        barBytes: 512
-        enforcement: apply
-        contextWindowTokens: 400000
-        pruneThresholdTokens: 60000
-        entryAskTrigger: { mode: 'off' }
-        nativeCompactionBackstop: true
-```
-
-每个 `config` 键都可省，但有讲究：只写 `pruneThresholdTokens`、不写 `contextWindowTokens`，直接抛错，挂载失败；只写 `contextWindowTokens`，走已弃用的半窗路径；两个都省，自动 prune 不触发。示例配置用 `entryAskTrigger: { mode: 'off' }` 关掉 entry 询问（这个键只有 dsh 适配器有）；不写它，默认每个结果落地时问一次。这条通道留给手动或兼容场景用。config 键、存储布局、降级行为详见 [`README.dsh.md`](README.dsh.md)。不配存储时，垃圾账本落在 `<DSH_HOME>/storages/cremator`；DSH_HOME 没设，就是 `~/.dsh/storages/cremator`。把 URL 里的路径换成你本地克隆的绝对路径，指向 `dist/plugin.js`；`file:///` 前缀保留，Windows 上写成 `file:///C:/...` 这种形式。
-
-上面那条 `dsh plugin --profile web add cremator-dsh` 是推荐路径；手写 patch 行只用于挂本地构建。
+OpenCode 的配置键和存储布局见 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md)。
 
 ## 包
 
-三个包都发布在 npm 上。用 `npm install <包名>` 安装；想改代码就从仓库构建。
-
 | 包 | 内容 |
 | --- | --- |
-| [`@cremator/core`](packages/core/README.md) | 计量器（估算 prompt 的 token 数）、片段（episode，围绕一个目标归组的对话段）、规则、全有或全无的守卫、只追加的 SQLite 垃圾账本、回退规划器（core 定回退点与回执挂点，适配器写回保留行）、引擎。不导入任何 harness 代码。 |
-| [`cremator-dsh`](README.dsh.md) | dsh 适配器：接缝映射、挂载入口、`forget` 与 `necromancy` 两个工具。`necromancy` 按召回 id 把删掉的字节原样还原。 |
-| [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode 适配器，细节见其 README。 |
+| [`@cremator/core`](packages/core/README.md) | 计量器、片段、规则、各类焚化规则、守卫、账本、回退规划器、引擎；core 从不导入 harness 代码。 |
+| `cremator-dsh` | dsh 适配器：接缝映射、挂载入口、`forget` 和 `necromancy` 两个工具（`necromancy` 按召回 id 把忘掉的字节还原）。 |
+| [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode 适配器：在 OpenCode 2.4.0 的上下文钩子和菜单部件上包一层很薄的接缝映射；只有功能测试，真实运行的证据已撤回。 |
 
-## 许可证
+用 `npm install cremator-dsh` 或 `npm install cremator-opencode` 安装；`@cremator/core` 会作为依赖装上。
 
-Apache-2.0，见 [LICENSE](LICENSE)。
+## 更新日志
+
+### 0.2.0（尚未发布）
+
+- 删除现在分三层：一轮清理，问智能体该忘掉什么；一次折叠，顶替宿主的压缩；还有一篇摘要，只在折叠之后上下文仍然太大时才写。
+- 智能体要求忘掉某次工具调用的参数、或者它自己的某段推理时，按默认配置安装的版本现在会真的删掉。以前，这个回答只是存了下来，什么也没删。
+- 按默认配置安装时，现在会写一个日志文件。本该在宿主压缩点运行的步骤没有启动时，日志会写明原因。
+
+- 设置可以按模型区分：某个模型要不要自动运行 CREMATOR，以及它的 Tier 1 清理从多大开始。
+- 弹出面板现在会显示两条以前不显示的提示：Tier 1 清理已停用；触发线设得比上下文窗口还高。
+- 应用还没报告模型的上下文窗口时，面板先按默认窗口算 token 数，并标明这是默认值。
+- 在 OpenCode 上，会话设置弹出面板里的按钮现在有边框和底色，鼠标悬停、按下、键盘聚焦时也各有样子。
+
+## 性能
+
+表中两列用的是同一个模型和同一批 105 道 SWE 题；每个数都是三次运行的中位数，其中装上 CREMATOR 的三次在 2026-12-09 跑，原版 harness 的三次在 2026-12-10 跑，中间隔一天。
+
+| | 原版 harness | 装上 CREMATOR | 节省 |
+| --- | --- | --- | --- |
+| 解出的题数（共 105 道） | 71 | 70 | 少了一道 |
+| 每次运行的成本 | $1.317 | $0.793 | 40% |
+| 每次运行的 token 数 | 201.76M | 128.43M | 36% |
+| 每次运行的宿主压缩次数 | 4 | 0（1 次折叠） | 四次全省了 |
+| 每次运行的轮数 | 935 | 817 | 13% |
+
+省下的成本并不取决于这个模型的缓存有多便宜。这里缓存命中的价格大约是未缓存输入的 2%；同一批运行，把缓存价从这个价一路调到和未缓存输入一样贵，不管按其中哪一档计价，成本节省都在 36% 到 39% 左右，前提是输出价是输入价的四倍。GLM 5.3 缓存命中的价格大约是输入价的五分之一，在它上面，节省约为 37%。这是因为 CREMATOR 删掉的输入里，按全价计费的那部分比从缓存重发的那部分多。API 背后的模型会随时间变化，所以不拿不同星期的运行互相比较。
+
+## 局限
+
+CREMATOR 需要四条接缝：结果拦截、历史重写或程序化回退、追加式注册工具，以及静止期钩子（模型调用之间运行的钩子）。缺任何一条的 harness 都不支持。让它跑在目前不支持的 harness 上（比如 Claude Code、Codex 或 WorkBuddy）原则上做得到：在发往模型的请求到达 harness 前后拦截并转发这些请求。不过这是以后的事。
