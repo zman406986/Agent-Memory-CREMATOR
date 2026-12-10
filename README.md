@@ -1,4 +1,5 @@
 # CREMATOR · 记忆焚化工
+[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
 
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
@@ -94,27 +95,6 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
   and marks the count as a default.
 - In OpenCode, the session settings popover's buttons now have a visible edge, a button surface, and
   hover, pressed and keyboard-focus looks.
-
-## Performance
-
-Both columns used the same model and the same 105 SWE tasks; each number is the median of three
-runs, the library's runs on 2026-12-09 and the unmodified runs on 2026-12-10, one day apart.
-
-| | Unmodified harness | With CREMATOR | Saving |
-| --- | --- | --- | --- |
-| Tasks solved (of 105) | 71 | 70 | one fewer |
-| Cost per run | $1.317 | $0.793 | 40% |
-| Tokens per run | 201.76M | 128.43M | 36% |
-| Host compactions per run | 4 | 0 (1 fold) | all four |
-| Turns per run | 935 | 817 | 13% |
-
-The cost saving does not depend on this model's cheap cache. Cache hits here cost about two percent
-of the raw input price, and the same runs, priced at any cache price from there to one as dear as
-raw input, keep the cost saving between about 36 and 39 percent, with output at four times input.
-On GLM 5.3, whose cache hits cost about a fifth of its input price, the saving is about 37
-percent. That is because CREMATOR removed more of the input paid at full price than of the input
-re-sent from the cache. The model behind the API changes over time, so runs from different weeks
-are not compared with each other.
 
 ## Limitations
 
