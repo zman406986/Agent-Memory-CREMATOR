@@ -233,11 +233,11 @@ function nextWithin(iterator: AsyncIterator<DshLlmChunk>,
  *
  * An `assistant` turn carries a `source`. The host requires one on every
  * assistant message: its replay filter reads `message.source.replayState` and
- * throws on an assistant message with no source (probe: every
- * assistant-bearing shape without one failed with `Cannot read properties of
- * undefined (reading 'replayState')`). A fork turn keeps only `{role, text}`,
- * so this projection supplies the source the host writes for a routed answer:
- * this ask's own
+ * throws on an assistant message with no source: every assistant-bearing
+ * shape tried without one failed with `Cannot read properties of undefined
+ * (reading
+ * 'replayState')`). A fork turn keeps only `{role, text}`, so this projection
+ * supplies the source the host writes for a routed answer: this ask's own
  * provider and model, and no `replayState`, which is the field that would make
  * the host try to replay a response this ask never received.
  */

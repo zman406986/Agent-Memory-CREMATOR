@@ -347,7 +347,7 @@ function restoreEpochOf(
  * so the record id (`receipts[i]`) changes on every pass while the recall id
  * does not. Keying on the record id made the lookup miss on every
  * re-application and fall back to the current intent id, which is the churn the
- * pre-1e gate measured. The index
+ * pre-1e launch run measured. The index
  * is this process's read cache of the ledger's applied rows, in the order those
  * passes landed (`port.ts` `appliedPlanOf`), and `recalls` names the recall ids
  * each pass applied. The earliest match is the pass that first inserted the
@@ -410,7 +410,7 @@ interface ExistingReceipt {
  * The receipt lines the observed array already carries, keyed by the recall id
  * each one names. **The line's own shape is the identity**, not the marker
  * field: the host keeps a receipt message's bytes when it rebuilds the request
- * but drops `racoonsRecordId` and the `racoons-record:` id, and a lookup that
+ * but drops `racoonsRecordId` and the `racoons-record:` id, so a lookup that
  * required either one missed every earlier line. A line qualifies only when
  * the whole message is the product's receipt line, so a prompt or a tool
  * result that quotes one is not copied. The first line for a recall id in
