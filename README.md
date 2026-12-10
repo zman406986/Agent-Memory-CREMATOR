@@ -76,7 +76,7 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ## Changelog
 
-### 0.2.0 (not published yet)
+### 0.2.0 (2026-12-11)
 
 - Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
   host compaction's place, and a summary that runs only if the context is still too large after the
