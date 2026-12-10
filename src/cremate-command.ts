@@ -60,9 +60,13 @@ export const CREMATE_NO_SESSION =
 /** The refusal when the invocation carries any text after `/cremate`. */
 const CREMATE_USAGE_TEXT = 'Use /cremate with no extra text.';
 
-/** The card when another cremate request is pending or its pass is running. */
-const CREMATE_BUSY_TEXT = 'A cremation pass is already running in this chat.'
-  + ' Ask again when it ends.';
+/**
+ * The note when another cremate request is pending or its pass is running
+ * (ADR-0132). A press is never silent and never reads as "the command did not
+ * run": the pass that is already running reports when it finishes.
+ */
+export const CREMATE_BUSY_TEXT = 'A cremation is already running in this chat;'
+  + ' it reports when it finishes.';
 
 /** The failure when the host cannot queue the marker turn. */
 export const CREMATE_NO_FOLLOWUP = 'this host cannot open the turn the pass needs';
@@ -79,37 +83,34 @@ export const MANUAL_T1_LABEL = 'T1 cremate now';
 export const MANUAL_T2_LABEL = 'T2 cremate now';
 
 /**
- * ADR-0122: the tier-2 item's answer when the fold was priced and not
- * written. Every sentence names its reason in numbers; the machine word for
- * it is in the `cremate-command` row.
+ * ADR-0122 / ADR-0132: the tier-2 item's answer when nothing was written. A
+ * press folds whatever the fold can fold, so the reasons left are that the
+ * chat has no early history to cut, that the fold's write was refused, or that
+ * the tier-3 share escalated it. Every sentence names its reason in numbers;
+ * the machine word for it is in the `cremate-command` row.
  */
 export function manualFoldSkipText(fold: {
   readonly postFoldTokens: number | null;
   readonly softLine: number | null;
+  readonly t3SoftLine?: number | null;
   readonly reason?: string;
-  readonly depth?: number;
   readonly tier3?: 'written' | 'refused' | null;
 }): string {
   if (fold.softLine === null) {
     return 'Cremation folded nothing: this chat has no context window yet,'
       + ' so there is no line to fold to.';
   }
-  /**
-   * ISSUE-1301: the press runs the automatic tier 1 first, so a pass that took
-   * the depth to the line ends the ladder there — the automatic path writes no
-   * fold on that surface either.
-   */
-  if (fold.reason === 't1-sufficient') {
-    return 'Cremation folded nothing: the tier-1 pass left the chat at '
-      + String(fold.depth ?? 0) + ' tokens, at or below the '
-      + String(fold.softLine) + ' token line, so no fold was needed.';
-  }
   if (fold.postFoldTokens === null) {
     return 'Cremation folded nothing: this chat has no early history to fold yet.';
   }
-  const dry = 'Cremation folded nothing: the fold would leave '
-    + String(fold.postFoldTokens) + ' tokens, at or over the '
-    + String(fold.softLine) + ' token line. Nothing was written.';
+  // ADR-0112 decision 2: the tier-3 share still decides, so a fold that would
+  // leave the chat over that line is abandoned for the summary instead.
+  const dry = fold.reason === 't3-line'
+    ? 'Cremation folded nothing: the fold would leave the chat at '
+      + String(fold.postFoldTokens) + ' tokens, at or over the '
+      + String(fold.t3SoftLine ?? fold.softLine) + ' token tier-3 line, so tier 3 ran instead.'
+    : 'Cremation folded nothing: the fold was priced at '
+      + String(fold.postFoldTokens) + ' tokens and its write was refused, so nothing was written.';
   return fold.tier3 === 'refused'
     ? dry + ' The tier-3 summary did not land either.' : dry;
 }
@@ -127,9 +128,14 @@ export type CrematePassResult =
   | { readonly status: 'finished'; readonly removed: number; readonly bytesRemoved: number }
   /**
    * ADR-0122: one tier-2 fold, written at the popover's `T2 cremate now` item.
-   * `postTokens` is the depth the fold leaves; `savedTokens` what it removed.
+   * ADR-0132 / ISSUE-1310: `postTokens` is the depth of the whole chat after
+   * the fold, counted when the fold is written: the fold text plus every row
+   * kept after it, on the meter that priced the fold. It never waits for a
+   * host reading. `savedTokens` is the fold's own price: what it removed.
+   * `countSource` names the counter: `host-meter` or `chars-over-four`.
    */
-  | { readonly status: 'folded'; readonly postTokens: number; readonly savedTokens: number }
+  | { readonly status: 'folded'; readonly postTokens: number; readonly savedTokens: number;
+    readonly countSource: 'host-meter' | 'chars-over-four' }
   /**
    * ADR-0122 / ISSUE-1301: the press's fold missed and its tier 3 wrote the
    * early-history summary, exactly as the automatic ladder's miss does.
@@ -229,19 +235,32 @@ export function cremateCardFor(result: CrematePassResult): DshCommandResult {
     };
   }
   if (result.status === 'folded') {
+    // ADR-0132: the depth is the whole chat after the fold — the fold text
+    // plus everything kept after it, the preserved tail included — and the
+    // saving is the fold's own: the early history it replaced, less its text.
+    // ISSUE-1310 (owner ruling, 2026-12-09): the depth is counted when the
+    // fold is written, with the counter that priced the fold. The card waits
+    // for no host reading, and a priced projection is never printed here.
     return {
       kind: 'success',
       text: `Cremation folded; early history replaced with its fold, `
-        + `${String(result.postTokens)} tokens now, `
-        + `${String(result.savedTokens)} saved.`,
+        + `${String(result.postTokens)} tokens now in the whole chat `
+        + `(the fold text plus everything kept after it, the preserved tail included), `
+        + `counted by CREMATOR itself when the fold was written, `
+        + `${String(result.savedTokens)} tokens saved by the fold itself `
+        + `(the early history it replaced, less the fold text).`,
     };
   }
   if (result.status === 'summarized') {
     return {
       kind: 'success',
+      // ADR-0132: the same two readings as the fold card, with tier 3's own
+      // replacement in the place the fold text holds there.
       text: `Cremation folded nothing; tier 3 replaced the early history with its summary, `
-        + `${String(result.postTokens)} tokens now, `
-        + `${String(result.savedTokens)} saved.`,
+        + `${String(result.postTokens)} tokens now in the whole chat `
+        + `(the summary plus everything kept after it, the preserved tail included), `
+        + `${String(result.savedTokens)} tokens saved by tier 3 `
+        + `(the chat's depth before the summary, less its depth after).`,
     };
   }
   if (result.status === 'fold-skipped') return { kind: 'error', text: result.text };

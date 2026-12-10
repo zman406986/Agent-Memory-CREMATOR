@@ -31,16 +31,20 @@
 import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
-  EffectiveSessionPolicy, SessionDefaults, SessionPolicy, SessionPolicyConfigView,
-  StoredSessionDefaults,
+  EffectiveSessionPolicy, ModelSettings, SessionDefaults, SessionPolicy, SessionPolicyConfigView,
+  SettingsLayer, StoredSessionDefaults,
 } from './session-policy.js';
 import {
-  EMPTY_SESSION_DEFAULTS, SESSION_POLICY_DEFAULTS, SessionPolicyError,
+  EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, SESSION_POLICY_DEFAULTS, SessionPolicyError,
   SessionPolicyUnavailable, effectiveSessionPolicy, isEmptySessionPolicy,
-  mergeSessionPolicy, sessionDefaultsFromEffective, storedDefaultsOf, validateSessionPolicy,
+  mergeSessionPolicy, modelEntryOf, readModelSettings, sessionDefaultsFromEffective,
+  settingsLayerOf, storedDefaultsOf, triggerOverridesOf, validateSessionPolicy,
 } from './session-policy.js';
 import { RacoonsStorageError, openLedger, resolveSessionStorage,
   withSessionLedgerLock } from './storage.js';
+// ISSUE-1377: the route's cold view and the mount's drawn target are one
+// function, so a session with no latch draws the same fire the latch would.
+import { t1TargetOf } from './host-point.js';
 
 export const POLICY_ROUTE_PATH = '/cremator/policy';
 
@@ -74,10 +78,37 @@ export interface PolicyTriggerView {
   readonly foldArmed?: boolean;
   readonly foldAtTokens?: number | null;
   readonly foldAtSource?: 'compaction-point' | 'next-t1-point';
+  /**
+   * ISSUE-1382: tier 1 is stood down by the pass that armed the fold, so the
+   * next fire line is not drawn at all. The statement the popover shows in its
+   * place names the point the fold runs at (foldAtTokens). Absent while tier 1
+   * still fires, so an older mount's answer reads as before.
+   */
+  readonly stoodDown?: boolean;
+  readonly stoodDownAtTokens?: number | null;
+  /**
+   * ISSUE-1375 / ADR-0140 decision 7: automatic cremate is off for this model,
+   * so no automatic pass and no fold run. The next fire is not drawn; the
+   * statement in its place says the switch is off rather than naming a fold
+   * point that will not run.
+   */
+  readonly automaticTriggerOff?: boolean;
+  /**
+   * ADR-0139 decision 5 (owner ruling 2026-12-10): whether the model's own
+   * window is known. The lookup is never waited for, so the step after a mount
+   * or a model switch has none. `false` comes with `defaultWindowTokens`, the
+   * default window the popover shows and marks as the default. Both are absent
+   * while the window is known, so an older mount's answer reads as before.
+   */
+  readonly windowKnown?: boolean;
+  readonly defaultWindowTokens?: number;
 }
 
 export interface PolicyRouteSession {
   readonly windowTokens: number | null;
+  /** The provider and model the live entry runs (ISSUE-1375); null until known. */
+  readonly windowProvider?: string | null;
+  readonly windowModel?: string | null;
   /**
    * The live trigger view. Recomputed on every read, so a window change needs
    * no restart; absent when the mount has no trigger for the session.
@@ -111,12 +142,36 @@ export interface PolicyRouteHost {
    */
   readDefaults?(): SessionDefaults;
   /**
+   * ISSUE-1377 (survey fault 2): apply the file this route just wrote to the
+   * live latch now, so a changed bar reaches the next fire without waiting for
+   * the next boundary. Absent when no entry is live for the session.
+   */
+  applyPolicyNow?(sessionId: string): void;
+  /**
    * Store the given values in the plugin's own config row through the host's
    * config editor. Absent when the host has no editor (a stub host, or a
    * profile that takes no writes); a rejection is named to the caller. An empty
    * object is the cleared record: no field is a default (ISSUE-1260).
    */
   saveDefaults?(defaults: StoredSessionDefaults): Promise<void>;
+  /**
+   * ISSUE-1375 / ADR-0140: the per-model record in force. The mount reads its
+   * config row's live `modelSettings` reference, so a save made one moment ago
+   * is what this answers. Absent means nothing was saved.
+   */
+  readModelSettings?(): ModelSettings;
+  /**
+   * ISSUE-1375 / ADR-0140 decision 8: the model keys the host's own catalog
+   * names, read-only. One ask per GET (the popover's open) and per save; absent
+   * means the host exposes no catalog seam and the page shows no list.
+   */
+  modelKeys?(): Promise<readonly string[]>;
+  /** The last list the mount asked for; answers a read that must not list. */
+  readModelKeys?(): readonly string[];
+  /** The parent `subagent/start` named for this session, or null. */
+  parentSessionOf?(sessionId: string): string | null;
+  /** Store the per-model record through the host's config editor. */
+  saveModelSettings?(settings: ModelSettings): Promise<void>;
 }
 
 /** Where a failed registration goes: one warn line and one journal line. */
@@ -252,34 +307,175 @@ async function writeUnderSessionLock(storageRoot: string, sessionId: string,
  * proportion, not the configured values, so the client can always label "reset";
  * `allSessions` is the layer saved in the plugin's own config row (ADR-0114).
  */
-async function policyView(host: PolicyRouteHost, sessionId: string): Promise<unknown> {
-  const policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
-  const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
-  const entry = host.sessions.get(sessionId);
-  let windowTokens = entry?.windowTokens ?? host.configWindowTokens;
+/**
+ * The session's context window: the live entry's resolved one, else the
+ * configured one, else the host's lazy answer for the request header. A failure
+ * is "unknown", not a route error, and never a fabricated window.
+ */
+async function windowOf(host: PolicyRouteHost, sessionId: string): Promise<number | null> {
+  let windowTokens = host.sessions.get(sessionId)?.windowTokens ?? host.configWindowTokens;
   if (windowTokens === null && host.resolveWindowTokens !== undefined) {
-    // The resolver is the mount's narrow window seam: it answers only from the
-    // host session list and model-info cache, never by opening a ledger. A
-    // failure is "unknown", not a route error, and never a fabricated window.
     try {
       windowTokens = await host.resolveWindowTokens(sessionId);
     } catch {
       windowTokens = null;
     }
   }
-  const trigger = entry?.triggerView?.() ?? null;
+  return windowTokens;
+}
+
+/**
+ * ISSUE-1377 (survey fault 6): the view a session with no live latch gets. It is
+ * the same one-function target the latch and the mounted popover use
+ * (t1TargetOf), so a fork's line and a live session's line can never disagree.
+ */
+function coldTriggerViewOf(host: PolicyRouteHost, policy: SessionPolicy,
+  windowTokens: number | null, defaultsInForce: SessionDefaults): PolicyTriggerView | null {
+  if (!host.tiered) return null;
+  const bar = t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce);
+  const target = t1TargetOf(null, bar, windowTokens);
+  return {
+    rebuildBaseline: false,
+    baselineTokens: null,
+    thresholdTokens: bar,
+    hostPointTokens: null,
+    hostPointSource: 'documented-defaults',
+    rearmAt: target === null ? null : target.rearmAt,
+    rearmCapped: target !== null && target.capped,
+  };
+}
+
+async function policyView(host: PolicyRouteHost, sessionId: string,
+  listModels = false): Promise<unknown> {
+  const policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
+  const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
+  const entry = host.sessions.get(sessionId);
+  const windowTokens = await windowOf(host, sessionId);
+  const record = host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS;
+  const modelKey = modelKeyOf(entry);
+  // ISSUE-1375 / ADR-0140 decision 6: with the override on and a parent named,
+  // the settings that run are the parent's, so the status line names the
+  // parent's layers. The window stays this child's own.
+  const parentId = record.subagentsInheritParent
+    ? host.parentSessionOf?.(sessionId) ?? null : null;
+  const source = parentId === null ? 'session' as const : 'parent' as const;
+  const sourceSession = parentId === null ? entry : host.sessions.get(parentId);
+  const sourcePolicy = parentId === null || host.storageRoot === null
+    ? (parentId === null ? policy : {}) : host.readPolicy(parentId);
+  const sourceModelKey = modelKeyOf(sourceSession);
+  const sourceEntry = modelEntryOf(record, sourceModelKey);
+  const layer = settingsLayerOf(sourcePolicy, sourceEntry);
+  // ADR-0140 decision 5: the entry's size is refused only when it is the layer
+  // that would fire and it is above the window; the other fields stay in force.
+  const sizeRefused = sourceEntry !== null && sourceEntry.t1Percent === undefined
+    && sourceEntry.t1Tokens !== undefined && windowTokens !== null
+    && sourceEntry.t1Tokens > windowTokens
+    && sourcePolicy.t1TriggerRatio === undefined
+    && sourcePolicy.pruneThresholdTokens === undefined;
+  /**
+   * ISSUE-1375 review: the popover's T1 slider and its count show the value in
+   * force for the selected model — the model's entry when it has one and the
+   * session's file does not, otherwise exactly today's value. The entry is
+   * resolved through the same function the trigger uses, so a refused size
+   * shows the next layer, never a number nobody chose.
+   */
+  const entryHasSize = sourceEntry !== null
+    && (sourceEntry.t1Percent !== undefined || sourceEntry.t1Tokens !== undefined);
+  const entryInForce = entryHasSize && sourcePolicy.t1TriggerRatio === undefined
+    && sourcePolicy.pruneThresholdTokens === undefined;
+  const resolvedEntry = entryHasSize
+    ? triggerOverridesOf(sourcePolicy, windowTokens, defaultsInForce, sourceEntry) : null;
+  const resolvedTokens = resolvedEntry?.t1Tokens ?? null;
+  // The trigger runs the source's chain: the session's own file, or the
+  // parent's when the override is on. The slider shows that same chain, never
+  // the child's own numbers beside a parent value that is the one in force.
+  const barPolicy = source === 'parent' ? sourcePolicy : policy;
+  const todayBar = t1BarTokensOf(barPolicy, windowTokens, host.config, defaultsInForce);
+  // A session's own stored ratio is shown verbatim by the client, so the route
+  // restates no count for it. A parent's ratio is not the child's stored value,
+  // so its count is stated: that is the bar the trigger runs.
+  const parentRatioBar = source === 'parent' && windowTokens !== null
+    && barPolicy.t1TriggerRatio !== undefined
+    ? Math.max(1, Math.round(windowTokens * barPolicy.t1TriggerRatio)) : null;
+  const sliderBar = entryInForce && resolvedTokens !== null ? resolvedTokens
+    : parentRatioBar ?? todayBar;
+  const todayEffective = effectiveSessionPolicy(barPolicy, windowTokens, host.config, defaultsInForce);
+  const sliderEffective = entryInForce && resolvedTokens !== null && windowTokens !== null
+    ? { ...todayEffective, t1TriggerRatio: resolvedTokens / windowTokens, t1Tokens: resolvedTokens }
+    : entryInForce && resolvedTokens !== null
+      ? { ...todayEffective, t1Tokens: resolvedTokens }
+      : todayEffective;
+  // ISSUE-1377 (survey fault 6): a forked session inherits a transcript and no
+  // latch, so its view had no next-fire line at all. With no live entry the
+  // route answers the cold target the latch itself would have: one bar above
+  // zero, capped by the window's stop line, from the same numbers the boundary
+  // would install. The mount's own answer always wins when it has one.
+  const trigger = entry?.triggerView?.() ?? coldTriggerViewOf(host, policy, windowTokens,
+    defaultsInForce);
   return {
     sessionId,
     windowTokens,
-    t1BarTokens: t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce),
+    t1BarTokens: sliderBar,
     tiered: host.tiered,
-    policy,
-    effective: effectiveSessionPolicy(policy, windowTokens, host.config, defaultsInForce),
+    // A subagent with the override on runs the parent's file, so the answer
+    // carries no stored reading of the child's own: every tier row reads the
+    // effective block, which is the parent's (ISSUE-1375 review).
+    policy: source === 'parent' ? {} : policy,
+    effective: sliderEffective,
     allSessions: storedDefaultsOf(defaultsInForce),
     defaults: SESSION_POLICY_DEFAULTS,
     trigger,
     rearmAt: trigger?.rearmAt ?? null,
+    // ISSUE-1375 / ADR-0140: the popover's model controls and its one status
+    // line read the same live record the boundary resolves through.
+    modelSettings: record,
+    modelKeys: await modelKeysOf(host, listModels),
+    modelKey,
+    settingsSource: source,
+    settingsLayer: layer,
+    settingsStatus: settingsStatusOf(source, layer, sizeRefused),
   };
+}
+
+/** The `provider/model` key a live session runs, or null while unknown. */
+function modelKeyOf(session: PolicyRouteSession | undefined): string | null {
+  if (session === undefined) return null;
+  const provider = session.windowProvider ?? null;
+  const model = session.windowModel ?? null;
+  return provider === null || model === null ? null : `${provider}/${model}`;
+}
+
+/**
+ * ADR-0140 decision 8: the list is asked at three moments and no others — the
+ * mount, the answer to a `modelSettings` save, and the popover's open. This
+ * host keeps the one copy: a list request refreshes it, every other read (a
+ * slider save, a reset, a config-page read) answers from it and never lists.
+ */
+async function modelKeysOf(host: PolicyRouteHost,
+  list: boolean): Promise<readonly string[]> {
+  if (list && host.modelKeys !== undefined) {
+    try {
+      const keys = await host.modelKeys();
+      return keys;
+    } catch { /* the last list still answers */ }
+  }
+  return host.readModelKeys?.() ?? [];
+}
+
+/** The plain words the popover's one status line shows (ISSUE-1375). */
+export function settingsStatusOf(source: 'session' | 'parent',
+  layer: SettingsLayer, refused: boolean): string {
+  let text;
+  if (layer === 'session') {
+    text = source === 'parent' ? "In force: the parent session's own saved settings"
+      : "In force: this session's own saved settings";
+  } else if (layer === 'model') {
+    text = source === 'parent' ? "In force: the parent session's model entry"
+      : "In force: this model's entry";
+  } else {
+    text = 'In force: the all-sessions defaults';
+  }
+  return refused ? `${text}, its T1 size refused: above the window` : text;
 }
 
 /**
@@ -295,7 +491,7 @@ async function policyView(host: PolicyRouteHost, sessionId: string): Promise<unk
  * null unless a default names it, so the page is told a percent it cannot show
  * rather than a percentage no session would run at.
  */
-function defaultsView(host: PolicyRouteHost): unknown {
+async function defaultsView(host: PolicyRouteHost, listModels = false): Promise<unknown> {
   const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
   const windowTokens = host.configWindowTokens;
   return {
@@ -305,7 +501,20 @@ function defaultsView(host: PolicyRouteHost): unknown {
     effective: effectiveSessionPolicy({}, windowTokens, host.config, defaultsInForce),
     allSessions: storedDefaultsOf(defaultsInForce),
     defaults: SESSION_POLICY_DEFAULTS,
+    // ISSUE-1375 / ADR-0140: the config page draws the record read-only, from
+    // the same live value the popover edits, so the two cannot disagree.
+    modelSettings: host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS,
+    modelKeys: await modelKeysOf(host, listModels),
   };
+}
+
+/** True when the popover named this read as its open (ADR-0140 decision 8). */
+function openRequested(request: Request): boolean {
+  try {
+    return new URL(request.url).searchParams.get('open') === '1';
+  } catch {
+    return false;
+  }
 }
 
 /** True for the sessionless defaults read: `?defaults=1` and no session named. */
@@ -350,7 +559,7 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     // answer is a read: nothing is written.
     if (defaultsRequested(request)) {
       try {
-        return jsonResponse(defaultsView(host));
+        return jsonResponse(await defaultsView(host));
       } catch (error) {
         return errorResponse(messageOf(error));
       }
@@ -358,7 +567,7 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     const sessionId = sessionIdOf(request);
     if (sessionId === null) return errorResponse('session is required');
     try {
-      return jsonResponse(await policyView(host, sessionId));
+      return jsonResponse(await policyView(host, sessionId, openRequested(request)));
     } catch (error) {
       return errorResponse(messageOf(error));
     }
@@ -403,9 +612,35 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     } catch (error) {
       return errorResponse(messageOf(error));
     }
-    return jsonResponse(defaultsView(host));
+    return jsonResponse(await defaultsView(host));
   }
   if (sessionId === null) return errorResponse('session is required');
+  /**
+   * ISSUE-1375 / ADR-0140: the per-model record is one per config row, not one
+   * per session. The record is stored as written and nothing is clamped; the
+   * boundary refuses an oversized size alone (keeping the entry's other fields
+   * in force), and the answer's status line names that refusal in plain words.
+   */
+  if ('modelSettings' in body) {
+    if (Object.keys(body).length !== 1) {
+      return errorResponse('modelSettings cannot be combined with other fields');
+    }
+    const save = host.saveModelSettings;
+    if (save === undefined) return errorResponse('this host cannot store the per-model settings');
+    const dropped: string[] = [];
+    const record = readModelSettings(body['modelSettings'], field => dropped.push(field));
+    if (dropped.length > 0) {
+      return errorResponse(`modelSettings has a field that is not a setting: ${dropped.join(', ')}`);
+    }
+    try {
+      await save(record);
+    } catch (error) {
+      return errorResponse(messageOf(error));
+    }
+    // The answer is the GET view, so the page repaints the record it just wrote
+    // and re-asks the host's model list (ADR-0140 decision 8's save moment).
+    return jsonResponse(await policyView(host, sessionId, true));
+  }
   const storageRoot = host.storageRoot;
   if (storageRoot === null) {
     return errorResponse('no durable storage root is configured for a session policy');
@@ -448,7 +683,9 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
       const view = await policyView(host, sessionId) as Record<string, unknown>;
       return jsonResponse({ ...view, savedAsDefault: values });
     }
-    const patch = validateSessionPolicy(body);
+    // ISSUE-1377: the window this session runs under is the one the save is
+    // checked against, so a bar above it is refused by name here.
+    const patch = validateSessionPolicy(body, await windowOf(host, sessionId));
     const refused = await writeUnderSessionLock(storageRoot, sessionId, () => {
       const stored = host.readPolicy(sessionId);
       const merged = mergeSessionPolicy(stored, patch);
@@ -459,6 +696,9 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
       else host.savePolicy(sessionId, merged);
     });
     if (refused !== null) return refused;
+    // ISSUE-1377 (survey fault 2): the latch takes the changed bar now, so the
+    // popover's next fire and the trigger's next fire are the same number.
+    host.applyPolicyNow?.(sessionId);
     return jsonResponse(await policyView(host, sessionId));
   } catch (error) {
     if (error instanceof SessionPolicyError || error instanceof SessionPolicyUnavailable

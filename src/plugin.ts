@@ -21,6 +21,7 @@
  * host that already owns durable storage may inject `openLedger` instead.
  */
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import {
@@ -90,10 +91,13 @@ import type { DurablePreinstallRecord } from './preinstall-record.js';
 import { PruneWindowTrigger, resolveContextWindowTokens,
   resolvePruneThresholdTokens } from './prune-trigger.js';
 import { applyPrunePass } from './prune-apply.js';
-import { EMPTY_SESSION_DEFAULTS, SESSION_DEFAULTS_CONFIG_KEY, SessionPolicyStore,
-  SessionPolicyUnavailable, readSessionDefaults, triggerOverridesOf } from './session-policy.js';
+import { EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, MODEL_SETTINGS_CONFIG_KEY,
+  SESSION_DEFAULTS_CONFIG_KEY, SessionPolicyStore, SessionPolicyUnavailable,
+  boundarySettingsOf, modelEntryOf, readModelSettings, readSessionDefaults,
+  settingsLayerOf } from './session-policy.js';
 import { racoonsConfigSchema } from './config-schema.js';
-import type { SessionDefaults, SessionPolicy, StoredSessionDefaults } from './session-policy.js';
+import type { ModelSettings, SessionDefaults, SessionPolicy, StoredSessionDefaults }
+  from './session-policy.js';
 import {
   STORAGE_OPEN_ATTEMPTS, defaultStorageRoot, normalizeMountRoot, openLedger,
   resolveSessionStorage, resolveStorage,
@@ -118,7 +122,7 @@ import type { RebuildMessage, RebuildOrigin, RebuildRemovedUnit } from './rebuil
 import {
   type MountRecordFile, joinMountRecords, readMountRecords, releaseMountRecord,
 } from './mount-records.js';
-import { runHijackPoint, runTieredBoundary } from './tiered-compaction.js';
+import { runHijackPoint, runQueuedTierThree, runTieredBoundary } from './tiered-compaction.js';
 import type { ForcedT1Outcome, HijackPoint, TieredBoundaryOutcome } from './tiered-compaction.js';
 
 export { resolveStorage } from './storage.js';
@@ -139,6 +143,14 @@ export const CREMATOR_PLUGIN_NAME = 'cremator';
  * so a custom title needs no host change — only the lifecycle pair below.
  */
 const ASK_CARD_NAME = 'Cremating memory trash';
+/**
+ * ADR-0139 (owner ruling 2026-12-10): the window a boundary acts under until the
+ * model's own number is known. The lookup is not waited for, so the first
+ * boundary after a model switch is drawn against this number; the popover marks
+ * it as the default. 200,000 is the context length dsh's shipped models declare,
+ * the number a session runs under when no window has been resolved.
+ */
+const DEFAULT_WINDOW_TOKENS = 200_000;
 
 /**
  * Services the plugin needs before dsh applies it.
@@ -699,6 +711,26 @@ export interface DshLlmService {
    * automatic latch off rather than guessing.
    */
   resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmModelInfo>;
+  /**
+   * The host's model catalog, read-only (ISSUE-1375, ADR-0140 decision 8). Both
+   * are optional so a stub host still mounts; a host without them shows no model
+   * list and the record is edited in the file.
+   */
+  listProviders?(): readonly DshLlmProviderInfo[];
+  listModels?(provider: string): Promise<readonly DshLlmModelEntry[]>;
+}
+
+/** One provider the host names; extra fields are ignored. */
+export interface DshLlmProviderInfo {
+  readonly id: string;
+  readonly name?: string;
+}
+
+/** One model the host names; extra fields are ignored. */
+export interface DshLlmModelEntry {
+  readonly provider: string;
+  readonly id: string;
+  readonly name?: string;
 }
 
 /** The host model-info answer this mount reads; extra fields are ignored. */
@@ -865,6 +897,15 @@ export interface RacoonsSessionEntry {
   windowModel: string | null;
   /** Route keys whose window lookup already wrote its one unresolved line (ADR-0071). */
   readonly windowUnresolved: Set<string>;
+  /** Route keys whose bounded lookup timed out and wrote its one row (ISSUE-1377). */
+  /**
+   * ISSUE-1377: the provider/model pair whose window was last asked for and
+   * answered. An unchanged pair is not asked again, so a boundary costs no host
+   * round trip and a catalog change lands at the next model switch.
+   */
+  lastWindowAsk: string | null;
+  /** ADR-0139: the window in force is the default, not the model's own number. */
+  windowFromDefault: boolean;
   /**
    * The local estimate of the request the last pre-step was about to send, and
    * the port revision that estimate describes (G8, ISSUE-045 D1). Held here
@@ -885,6 +926,19 @@ export interface RacoonsSessionEntry {
    * until the first usage row arrives.
    */
   billedPromptTokens: number | null;
+  /**
+   * ISSUE-1372: the output tokens the request that produced
+   * {@link billedPromptTokens} returned, from the same usage row. The host prices
+   * the prompt it is about to send, and that prompt carries this output, so the
+   * hijack's point is priced from the sum. Null with the billed prompt.
+   */
+  lastAssistantOutputTokens: number | null;
+  /**
+   * The window and model the restored baseline was measured under, carried from
+   * the stored trigger until the first boundary revalidates them. Null when no
+   * baseline was restored or the pair already agreed with this mount.
+   */
+  latchWindowStamp: { readonly windowTokens: number | null; readonly model: string | null } | null;
   /**
    * ISSUE-894: the scale of the reading that set the latch's current baseline
    * (or null when there is no baseline). The depth latch compares numbers, and
@@ -1117,10 +1171,36 @@ function markBaselinePendingAfterDrop(entry: RacoonsSessionEntry): void {
   }
 }
 
+/**
+ * ISSUE-1377 / ADR-0139: what one bounded host ask answered. `null` window with
+ * `timedOut` true means the bound expired: the window already known stays.
+ */
+interface HostWindowAnswer {
+  readonly window: number | null;
+  readonly defaultMaxTokens: number | null;
+  readonly timedOut: boolean;
+}
+
 export interface StepOutcome {
   readonly entry: RacoonsSessionEntry;
   readonly atRest: EngineResult | null;
   readonly appendRequest: RacoonsApplicationRequest | null;
+}
+
+/**
+ * ISSUE-1372: the depth the host is about to send. Two readings describe two
+ * different requests: the billed prompt is what the host charged for the LAST
+ * request, and the host compacts on the NEXT one, which also carries that
+ * request's output. Pricing the point from the billed prompt alone stands the
+ * interception down one output short of the point — the live session of
+ * 2026-12-10 read 398,865 where the host priced 401,245, and the harness
+ * compacted 1,135 tokens past a point the product never saw. A local estimate
+ * already describes the live surface, output included, so it is taken whole.
+ */
+export function pointReadingOf(billedPromptTokens: number | null,
+  lastAssistantOutputTokens: number | null, localEstimateTokens: number): number {
+  if (billedPromptTokens === null) return localEstimateTokens;
+  return billedPromptTokens + (lastAssistantOutputTokens ?? 0);
 }
 
 export interface TurnEndOutcome {
@@ -1139,6 +1219,23 @@ export interface TurnEndOutcome {
 interface SessionEnding {
   readonly entry: RacoonsSessionEntry | undefined;
   promise: Promise<void>;
+}
+
+/**
+ * ISSUE-1377 (survey fault 5): whether a restored baseline was measured under a
+ * window or model other than the one this session runs now. A file written
+ * before the stamp existed names neither, and an unknown pair is not a change:
+ * that baseline keeps the rule it was written under, so no resume behaves
+ * differently because of the stamp alone. A stamp that names a model is judged
+ * on it; one that names none (a configured window with no route yet) is judged
+ * on the window alone.
+ */
+export function baselineStampChanged(
+  stamp: { readonly windowTokens: number | null; readonly model: string | null },
+  windowTokens: number, model: string | null): boolean {
+  if (stamp.windowTokens === null) return false;
+  if (stamp.windowTokens !== windowTokens) return true;
+  return stamp.model !== null && stamp.model !== model;
 }
 
 export interface RacoonsMount {
@@ -1170,13 +1267,37 @@ export interface RacoonsMount {
    */
   readDefaults(): SessionDefaults;
   /**
+   * ISSUE-1375 / ADR-0140: the per-model record in force, read from the config
+   * row's live `modelSettings` reference at each call. The boundary resolves
+   * through it and the HTTP route reports it.
+   */
+  readModelSettings(): ModelSettings;
+  /**
+   * ISSUE-1377 (survey fault 2): apply one live session's stored overrides to
+   * its latch now, without waiting for the next boundary. ADR-0139: an answer
+   * the window store holds and the entry has not taken yet is taken first, the
+   * way the next step takes it. A session with no live entry is a no-op: the
+   * next open applies the file as it always did.
+   */
+  applySessionPolicyNow(sessionId: string): void;
+  /**
    * Exact-route context windows resolved from the host's model-info seam,
    * keyed by `provider\0model` (ADR-0071), owned by the boundary so one model
-   * answers once per mount. ISSUE-1196: the policy GET's lazy existing-session
-   * resolver uses a separate success-only map, so a window-only entry cannot
-   * clear the boundary's host-point cap. Values are positive safe integers.
+   * answers once per mount. ADR-0139: it is the one window store, which the
+   * boundary, the step probe and the policy GET's existing-session resolver
+   * all read (ISSUE-1196). Values are positive safe integers.
    */
   readonly modelWindows: Map<string, number>;
+  /**
+   * ADR-0139: the window for one provider-and-model pair, read from that one
+   * store without waiting. An unknown pair sends the ask once and answers null.
+   */
+  storedWindowOf(provider: string, model: string): number | null;
+  /**
+   * ADR-0139: the completion budget the same store holds for one pair, read
+   * without waiting and without asking. Null until the pair's answer is in.
+   */
+  storedCompletionDefaultOf(provider: string, model: string): number | null;
   /**
    * Every session id this mount still holds state for, across every per-session
    * map `close()` releases (ISSUE-433; ISSUE-474). Read-only inspection for a
@@ -1399,6 +1520,9 @@ export function sameTriggerState(a: StoredTriggerState | null,
     // ISSUE-1286: whether the baseline came from an arm decides whether the
     // post-pass stop holds it, so a change to it must reach the store.
     && a.lineArmBaseline === b.lineArmBaseline
+    // ISSUE-1351: whether a local estimate set the baseline decides whether the
+    // next billed reading replaces it, so a change to it must reach the store.
+    && a.baselineFromEstimate === b.baselineFromEstimate
     && a.scale === b.scale;
 }
 
@@ -1574,6 +1698,15 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
   if (floorBytes !== null && (!isCount(floorBytes) || floorBytes < 1)) {
     throw new Error('cremator: floorBytes must be a positive safe integer');
   }
+  // ADR-0130 (ISSUE-1332): the two unknown-window numbers reach the trigger, so
+  // a malformed one is refused here by name instead. A zero tier-1 bar fired
+  // tier 1 at reading 1, because the first reading is one token of growth.
+  if (!isCount(windowlessT1BarTokens) || windowlessT1BarTokens < 1) {
+    throw new Error('cremator: windowlessT1BarTokens must be a positive safe integer');
+  }
+  if (!isCount(windowlessEscalationTokens)) {
+    throw new Error('cremator: windowlessEscalationTokens must be a non-negative safe integer');
+  }
   if (pruneAskGrammar !== '3option' && !isTwoVerdictGrammar(pruneAskGrammar)) {
     throw new Error('cremator: pruneAskGrammar must be "3option", "nokeepall" or '
       + '"jsonl-20-nokeepall"');
@@ -1684,7 +1817,7 @@ export function unknownConfigKeys(raw: unknown): readonly string[] {
   // resolver never reads it as a plain value, because ADR-0114 keeps the object
   // live behind its volatile reference and `readSessionDefaults` reads it.
   const accepted = new Set([...racoonsPluginConfigKeys(), NESTED_PROTOCOL_KEY,
-    SESSION_DEFAULTS_CONFIG_KEY]);
+    SESSION_DEFAULTS_CONFIG_KEY, MODEL_SETTINGS_CONFIG_KEY]);
   return Object.freeze(Object.keys(config).filter((key) => !accepted.has(key)).sort());
 }
 
@@ -1705,6 +1838,25 @@ export function createSessionDefaultsReader(raw: unknown,
     warn(field === SESSION_DEFAULTS_CONFIG_KEY
       ? `${SESSION_DEFAULTS_CONFIG_KEY} is not a set of fields; every default is ignored`
       : `sessionDefaults.${field} is not in range; that field is not a default`);
+  });
+}
+
+/**
+ * The reader a mount calls for the per-model record (ISSUE-1375, ADR-0140). It
+ * reads the row's live reference at every call, so a save applies without a
+ * remount, and it names a refused field **once per name**: the node key when
+ * what stands there is not a set of fields, the field name when one field is out
+ * of range or of the wrong type. The rest of the record keeps answering.
+ */
+export function createModelSettingsReader(raw: unknown,
+  warn: (message: string) => void): () => ModelSettings {
+  const named = new Set<string>();
+  return () => readModelSettings(raw, (field) => {
+    if (named.has(field)) return;
+    named.add(field);
+    warn(field === MODEL_SETTINGS_CONFIG_KEY
+      ? `${MODEL_SETTINGS_CONFIG_KEY} is not a set of fields; every per-model setting is ignored`
+      : `modelSettings.${field} is not a setting; that field is dropped`);
   });
 }
 
@@ -2543,10 +2695,25 @@ export function createRacoonsMount(options: {
    * every session follows the row config, as before ADR-0114.
    */
   readonly readDefaults?: () => SessionDefaults;
+  /**
+   * ISSUE-1375 / ADR-0140: the per-model record in force, read at the boundary
+   * that is about to run. The plugin passes a reader over the config row's live
+   * `modelSettings` reference; absent means the switch is off and every model
+   * follows the chain from `policy.json` down.
+   */
+  readonly readModelSettings?: () => ModelSettings;
+  /**
+   * ISSUE-1375 / ADR-0140: a subagent's parent session id, as `subagent/start`
+   * named it and until `subagent/end` clears it. Absent (or null) leaves the
+   * override with nothing to inherit, and the child resolves by its own model.
+   */
+  readonly subagentParentOf?: (sessionId: string) => string | null;
 }): RacoonsMount {
   const { config, storage } = options;
   const clock: Clock = options.clock ?? { nowMs: () => Date.now() };
   const readDefaults = options.readDefaults ?? (() => EMPTY_SESSION_DEFAULTS);
+  const readModelSettingsRecord = options.readModelSettings ?? (() => EMPTY_MODEL_SETTINGS);
+  const subagentParentOf = options.subagentParentOf ?? ((): string | null => null);
   const emit = options.journal ?? (() => {});
   const journal = (kind: RacoonsJournalKind, fields: Record<string, unknown>): void => {
     try {
@@ -2656,13 +2823,17 @@ export function createRacoonsMount(options: {
 
   /**
    * ADR-0104: the model default completion budget at one window, the value the
-   * host probe reads from `info.defaultMaxTokens` and else 0. One resolution
+   * host probe reads from the same stored answer and else 0. One resolution
    * per model/window: the cache answers every later boundary and every other
    * session on the same route, so no boundary adds a host call of its own. A
    * seam that cannot answer leaves 0 — the probe's documented fallback — and
    * no key, so a later boundary may ask once more.
+   *
+   * ADR-0139: no path waits for the answer, the mount's opening included. A
+   * pending ask leaves the value already in force, and the answer is stored for
+   * the next boundary.
    */
-  async function resolveModelDefault(route: JudgeRoute, window: number,
+  async function resolveModelDefault(entry: RacoonsSessionEntry, route: JudgeRoute, window: number,
     signal?: AbortSignal): Promise<{ readonly value: number; readonly key: string | null }> {
     const key = modelDefaultKeyOf(route, window);
     const cached = modelDefaultMaxTokens.get(key);
@@ -2676,30 +2847,53 @@ export function createRacoonsMount(options: {
       modelDefaultMaxTokens.set(key, 0);
       return { value: 0, key };
     }
-    const pending = modelDefaultInFlight.get(key);
-    if (pending !== undefined) {
-      try {
-        return { value: await pending, key };
-      } catch {
-        return { value: 0, key: null };
-      }
+    const pairKey = `${route.provider}\u0000${route.model}`;
+    // ADR-0139: a pending ask is never sent twice and never waited for, whichever
+    // path sent it. The value already in force is used, and is never zero while a
+    // value was ever in force.
+    if (modelDefaultInFlight.get(key) !== undefined || windowAsksInFlight.has(pairKey)) {
+      return { value: entry.hostDefaultMaxTokens ?? 0, key: null };
     }
     const request = (async (): Promise<number> => {
       const answer = await resolveInfo.call(host, route.provider, route.model, signal);
       const candidate = answer?.defaultMaxTokens;
-      return typeof candidate === 'number' && Number.isSafeInteger(candidate)
+      const value = typeof candidate === 'number' && Number.isSafeInteger(candidate)
         && candidate >= 0 ? candidate : 0;
+      // ADR-0139: one answer per pair fills the one store. The window this
+      // answer names is the pair's own, which the step probe reads, so no second
+      // ask goes out for the pair.
+      const answeredWindow = answer?.context?.contextWindow;
+      if (typeof answeredWindow === 'number' && Number.isSafeInteger(answeredWindow)
+        && answeredWindow > 0) {
+        modelWindows.set(pairKey, answeredWindow);
+        modelDefaultMaxTokens.set(modelDefaultKeyOf(route, answeredWindow), value);
+      }
+      return value;
     })();
     modelDefaultInFlight.set(key, request);
-    try {
-      const value = await request;
-      modelDefaultMaxTokens.set(key, value);
-      return { value, key };
-    } catch {
-      return { value: 0, key: null };
-    } finally {
-      modelDefaultInFlight.delete(key);
+    // ADR-0139: an ask cancelled by the host signal is not pending any more. The
+    // next boundary asks again instead of waiting forever on an abandoned one.
+    if (signal !== undefined) {
+      const drop = (): void => { modelDefaultInFlight.delete(key); };
+      const alreadyAborted: boolean = signal.aborted;
+      if (alreadyAborted) drop();
+      else signal.addEventListener('abort', drop, { once: true });
     }
+    const settled: Promise<number> = request.then((value): number => {
+      modelDefaultMaxTokens.set(key, value);
+      return value;
+    }, (error: unknown): number => {
+      if (!isAborted(signal)) {
+        noteWindowUnresolved(entry, route, 'model-info-failed', messageOf(error));
+      }
+      return entry.hostDefaultMaxTokens ?? 0;
+    }).finally(() => {
+      modelDefaultInFlight.delete(key);
+    });
+    // ADR-0139: nothing waits for the answer, the mount's opening included.
+    // `settled` stores the value for the next boundary; it is not awaited here.
+    void settled;
+    return { value: entry.hostDefaultMaxTokens ?? 0, key: null };
   }
 
   /**
@@ -2727,14 +2921,18 @@ export function createRacoonsMount(options: {
       const key = modelDefaultKeyOf(route, configured);
       if (sameWindow && entry.hostDefaultKey === key) return;
       if (signal?.aborted === true) return;
-      const resolved = await resolveModelDefault(route, configured, signal);
+      // ADR-0139: never wait for the completion default; the probe reads 0 until
+      // the answer lands, and no key is stamped so the next boundary re-applies.
+      const resolved = await resolveModelDefault(entry, route, configured, signal);
       applyResolvedWindow(entry, route, configured, 'config', resolved.value, resolved.key);
       return;
     }
     const sameRoute = entry.windowProvider === route.provider
       && entry.windowModel === route.model;
-    if (sameRoute && entry.windowTokens !== null) return;
     if (signal?.aborted === true) return;
+    // ADR-0139: the pair is known, so the boundary reads the window it has and
+    // asks nothing. A known window is one the host answered for this pair.
+    if (sameRoute && entry.windowTokens !== null) return;
     const key = `${route.provider}\u0000${route.model}`;
     const cached = modelWindows.get(key);
     if (cached !== undefined) {
@@ -2747,41 +2945,166 @@ export function createRacoonsMount(options: {
         source: 'host-model-info-cache' });
       applyResolvedWindow(entry, route, cached, 'host-model-info',
         cachedDefault ?? 0, cachedDefault === undefined ? null : defaultKey);
+      entry.lastWindowAsk = key;
       return;
     }
-    const host = options.llm;
-    const resolveInfo = host?.resolveModelInfo;
-    if (typeof resolveInfo !== 'function') {
+    // A host with no model-info seam has no window to learn: the latch stays off
+    // and the miss is named once (ADR-0071).
+    if (typeof options.llm?.resolveModelInfo !== 'function') {
       noteWindowUnresolved(entry, route, 'no-model-info-seam',
         'the host exposes no model-info seam');
       applyResolvedWindow(entry, route, null, 'unresolved');
       return;
     }
-    try {
-      const answer = await resolveInfo.call(host, route.provider, route.model, signal);
-      const candidate = answer?.context?.contextWindow;
-      if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate > 0) {
-        const defaultKey = modelDefaultKeyOf(route, candidate);
-        const defaultMaxTokens = typeof answer?.defaultMaxTokens === 'number'
-          && Number.isSafeInteger(answer.defaultMaxTokens) && answer.defaultMaxTokens >= 0
-          ? answer.defaultMaxTokens : 0;
-        modelWindows.set(key, candidate);
-        modelDefaultMaxTokens.set(defaultKey, defaultMaxTokens);
-        entry.windowUnresolved.delete(key);
-        journal('window-resolved', { sessionId: entry.sessionId,
-          provider: route.provider, model: route.model, window: candidate,
-          source: 'host-model-info' });
-        applyResolvedWindow(entry, route, candidate, 'host-model-info',
-          defaultMaxTokens, defaultKey);
-        return;
+    // ADR-0139: the pair is not known yet. The ask goes out once and the boundary
+    // carries on with no window: the product stands aside for this step and the
+    // host point is refused by name, because a default is a guess and nothing
+    // automatic is drawn or armed against a guess. The answer is stored when it
+    // arrives, and the next boundary reads it here from the cache.
+    askWindowOnce(entry, route, signal);
+    applyResolvedWindow(entry, route, null, 'unresolved');
+  }
+
+  /**
+   * ADR-0139 (owner ruling 2026-12-10): the one window store, read without ever
+   * waiting. A known pair answers with its window; an unknown pair sends the ask
+   * once and answers null, so the caller stands aside exactly as the boundary does.
+   */
+  function storedWindowOf(provider: string, model: string): number | null {
+    const known = modelWindows.get(`${provider}\u0000${model}`);
+    if (known !== undefined) return known;
+    askWindowOnce(null, { provider, model } as JudgeRoute);
+    return null;
+  }
+
+  /**
+   * ADR-0139: the completion budget the same store holds for one pair, or null
+   * until the pair's answer is in. The budget is stored under the window the
+   * same answer named, so the pair's window finds it. A read only: nothing is
+   * asked and nothing waits.
+   */
+  function storedCompletionDefaultOf(provider: string, model: string): number | null {
+    const window = modelWindows.get(`${provider}\u0000${model}`);
+    if (window === undefined) return null;
+    return modelDefaultMaxTokens.get(
+      modelDefaultKeyOf({ provider, model } as JudgeRoute, window)) ?? null;
+  }
+
+  /**
+   * ADR-0139: put on the entry what the one store already holds for its route,
+   * the way the next step would. A read only: nothing is asked and nothing
+   * waits. Answers whether the entry took an answer it did not have in force.
+   */
+  function takeStoredWindow(entry: RacoonsSessionEntry): boolean {
+    const route = resolveRoute(entry.host);
+    if (route === null || route.provider.length === 0 || route.model.length === 0) return false;
+    const configured = config.contextWindowTokens;
+    if (configured !== null) {
+      // The entry's own route and window. A route change is the next step's to take.
+      if (entry.windowProvider !== route.provider || entry.windowModel !== route.model
+        || entry.windowTokens !== configured) return false;
+      const key = modelDefaultKeyOf(route, configured);
+      if (entry.hostDefaultKey === key) return false;
+      const stored = modelDefaultMaxTokens.get(key);
+      if (stored === undefined) return false;
+      applyResolvedWindow(entry, route, configured, 'config', stored, key);
+      return true;
+    }
+    if (entry.windowTokens !== null) return false;
+    const stored = modelWindows.get(`${route.provider}\u0000${route.model}`);
+    if (stored === undefined) return false;
+    const storedKey = modelDefaultKeyOf(route, stored);
+    const storedDefault = modelDefaultMaxTokens.get(storedKey);
+    applyResolvedWindow(entry, route, stored, 'host-model-info',
+      storedDefault ?? 0, storedDefault === undefined ? null : storedKey);
+    return true;
+  }
+
+  /**
+   * ADR-0139: whether the ask for a configured window's completion budget is
+   * out for this pair (`provider\u0000model`). That ask's keys carry the window
+   * after the pair, so the pair's keys share one prefix.
+   */
+  function completionDefaultAskOutFor(pairKey: string): boolean {
+    const prefix = `${pairKey}\u0000`;
+    for (const key of modelDefaultInFlight.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * ADR-0139 (owner ruling 2026-12-10): the host is asked once per
+   * provider-and-model pair and the answer is stored when it arrives. No path
+   * waits for it, so no timer exists. A pending ask is not sent again; a
+   * rejected ask is journaled once and the next boundary asks again.
+   */
+  function askWindowOnce(entry: RacoonsSessionEntry | null, route: JudgeRoute,
+    signal?: AbortSignal): void {
+    const key = `${route.provider}\u0000${route.model}`;
+    if (modelWindows.has(key) || windowAsksInFlight.has(key)) return;
+    // ADR-0139: a configured window's ask for the same pair is the pair's one ask.
+    if (completionDefaultAskOutFor(key)) return;
+    const host = options.llm;
+    const resolveInfo = host?.resolveModelInfo;
+    if (typeof resolveInfo !== 'function') {
+      if (entry !== null) {
+        noteWindowUnresolved(entry, route, 'no-model-info-seam',
+          'the host exposes no model-info seam');
       }
-      noteWindowUnresolved(entry, route, 'no-positive-context-window',
-        'the host model-info answer had no positive contextWindow');
-      applyResolvedWindow(entry, route, null, 'unresolved');
-    } catch (error) {
-      if (isAborted(signal)) return;
-      noteWindowUnresolved(entry, route, 'model-info-failed', messageOf(error));
-      applyResolvedWindow(entry, route, null, 'unresolved');
+      return;
+    }
+    const ask = resolveInfo as (provider: string, model: string,
+      given?: AbortSignal) => Promise<{ readonly context?: { readonly contextWindow?: unknown };
+      readonly defaultMaxTokens?: unknown } | undefined>;
+    const pending = (async (): Promise<void> => {
+      try {
+        const answer = await ask.call(host, route.provider, route.model, signal);
+        const window = answer?.context?.contextWindow;
+        if (typeof window !== 'number' || !Number.isSafeInteger(window) || window <= 0) {
+          if (entry === null) return;
+          noteWindowUnresolved(entry, route, 'no-positive-context-window',
+            'the host model-info answer had no positive contextWindow');
+          // An answer with no window leaves the latch off (ADR-0071) and the
+          // default is not a claim: the next boundary asks again.
+          applyResolvedWindow(entry, route, null, 'unresolved');
+          return;
+        }
+        const defaultKey = modelDefaultKeyOf(route, window);
+        const rawDefault = answer?.defaultMaxTokens;
+        const defaultMaxTokens = typeof rawDefault === 'number'
+          && Number.isSafeInteger(rawDefault) && rawDefault >= 0 ? rawDefault : 0;
+        modelWindows.set(key, window);
+        modelDefaultMaxTokens.set(defaultKey, defaultMaxTokens);
+        // ADR-0139: a configured window runs on the same answer. The host names
+        // the completion budget per model, not per window, so it is stored under
+        // the configured window too and no second ask goes out for the pair.
+        const configured = config.contextWindowTokens;
+        if (configured !== null) {
+          modelDefaultMaxTokens.set(modelDefaultKeyOf(route, configured), defaultMaxTokens);
+        }
+        entry?.windowUnresolved.delete(key);
+        if (entry !== null) entry.lastWindowAsk = key;
+        journal('window-resolved', { sessionId: entry?.sessionId ?? '',
+          provider: route.provider, model: route.model, window,
+          source: 'host-model-info' });
+      } catch (error) {
+        if (isAborted(signal)) return;
+        if (entry === null) return;
+        noteWindowUnresolved(entry, route, 'model-info-failed', messageOf(error));
+        // ADR-0071 stays true: a rejected ask invents no window and leaves the
+        // latch off; the default written a moment ago is withdrawn, and the next
+        // boundary asks again.
+        applyResolvedWindow(entry, route, null, 'unresolved');
+      } finally {
+        windowAsksInFlight.delete(key);
+      }
+    })();
+    windowAsksInFlight.set(key, pending);
+    if (signal !== undefined) {
+      const drop = (): void => { windowAsksInFlight.delete(key); };
+      if (signal.aborted === true) drop();
+      else signal.addEventListener('abort', drop, { once: true });
     }
   }
 
@@ -2801,7 +3124,7 @@ export function createRacoonsMount(options: {
    * (ADR-0072); the first resolution only enables the window.
    */
   function applyResolvedWindow(entry: RacoonsSessionEntry, route: JudgeRoute,
-    window: number | null, source: 'config' | 'host-model-info' | 'unresolved',
+    window: number | null, source: 'config' | 'host-model-info' | 'default' | 'unresolved',
     defaultMaxTokens = 0, defaultKey: string | null = null): void {
     const from = { provider: entry.windowProvider, model: entry.windowModel,
       window: entry.windowTokens };
@@ -2813,6 +3136,9 @@ export function createRacoonsMount(options: {
     entry.windowProvider = route.provider;
     entry.windowModel = route.model;
     if (from.window !== window) entry.pruneTrigger.setWindowTokens(window);
+    // ADR-0139: the view reads this to mark the number as the default, and the
+    // boundary reads it to look again for the model's own window.
+    entry.windowFromDefault = source === 'default';
     if (!switched) return;
     entry.pruneTrigger.noteColdBoundary();
     // ISSUE-1095 / ISSUE-921: the parked billed row was produced by the model
@@ -2822,6 +3148,8 @@ export function createRacoonsMount(options: {
     // first reading is all local, and the first fresh row under the new model
     // re-learns the scale (ISSUE-921's rule on this adapter).
     entry.billedPromptTokens = null;
+
+    entry.lastAssistantOutputTokens = null;
     entry.latchBaselineScale = null;
     const target = targets.get(entry.sessionId);
     if (target !== undefined) {
@@ -2840,6 +3168,8 @@ export function createRacoonsMount(options: {
    * `windowUnresolved`.
    */
   const modelWindows = new Map<string, number>();
+  // ADR-0139: the pair an ask is already out for, so it is never sent twice.
+  const windowAsksInFlight = new Map<string, Promise<void>>();
   /**
    * ADR-0104: the model-info completion budget for each `provider\0model\0window`
    * key. The open seed and the boundary both read it, so the route, latch and
@@ -2870,14 +3200,84 @@ export function createRacoonsMount(options: {
    * (ADR-0071). A missing or unreadable file restores the configured rules;
    * neither path touches the latch's counters or baseline.
    */
+  /** Sessions whose model-settings refusal was already named (ISSUE-1375). */
+  const modelSettingsRefused = new Set<string>();
+  /**
+   * A refused model size keeps its own mark: an earlier named failure in the
+   * same session must not silence the size's row (ISSUE-1375 review).
+   */
+  const modelSettingsSizeRefused = new Set<string>();
+  /** The `provider/model` key one live session runs, or null while unknown. */
+  function modelKeyOf(sessionId: string): string | null {
+    const live = sessions.get(sessionId);
+    if (live === undefined || live.windowProvider === null || live.windowModel === null) {
+      return null;
+    }
+    return `${live.windowProvider}/${live.windowModel}`;
+  }
   function applyBoundaryPolicy(entry: RacoonsSessionEntry): void {
+    revalidateRestoredBaseline(entry);
+    // ISSUE-1375 / ADR-0140 decision 6: one resolving function, the model key
+    // the window refresh just resolved, and the parent's settings only when the
+    // override is on and `subagent/start` named a parent. The child's own window
+    // is the one every share resolves against.
+    const record = readModelSettingsRecord();
+    const parentId = record.subagentsInheritParent ? subagentParentOf(entry.sessionId) : null;
+    /**
+     * ADR-0140 decision 5: a size above the window drops that size alone. The
+     * entry's off switch stays in force, and the refusal is named once per
+     * session in the journal, never clamped.
+     */
+    const refused = (message: string): void => {
+      if (modelSettingsSizeRefused.has(entry.sessionId)) return;
+      modelSettingsSizeRefused.add(entry.sessionId);
+      safeWarn(message);
+      journal('model-settings-refused', { sessionId: entry.sessionId,
+        model: entry.windowProvider !== null && entry.windowModel !== null
+          ? `${entry.windowProvider}/${entry.windowModel}` : null,
+        window: entry.windowTokens, message });
+    };
     try {
-      entry.pruneTrigger.applySessionPolicy(
-        triggerOverridesOf(readSessionPolicy(entry.sessionId), entry.windowTokens,
-          readDefaults()));
-    } catch {
+      const parent = parentId === null ? null : {
+        policy: readSessionPolicy(parentId), modelKey: modelKeyOf(parentId) };
+      entry.pruneTrigger.applySessionPolicy(boundarySettingsOf({
+        session: {
+          policy: readSessionPolicy(entry.sessionId),
+          modelKey: entry.windowProvider !== null && entry.windowModel !== null
+            ? `${entry.windowProvider}/${entry.windowModel}` : null,
+        },
+        parent,
+        windowTokens: entry.windowTokens,
+        defaults: readDefaults(),
+        modelSettings: record,
+      }, refused));
+    } catch (error) {
+      // Not a refused size: another read failed, so the boundary keeps running
+      // on the configured chain and the failure is named once per session.
+      if (!modelSettingsRefused.has(entry.sessionId)) {
+        modelSettingsRefused.add(entry.sessionId);
+        safeWarn(messageOf(error));
+      }
       entry.pruneTrigger.applySessionPolicy(null);
     }
+  }
+  /**
+   * ISSUE-1377 (survey fault 5): a baseline restored from disk names the window
+   * and model it was measured under. This is the one place a boundary rechecks
+   * that pair against the window just resolved: a mismatch (a smaller window, a
+   * model switch while the process was down, or a stamp a pre-1376 file never
+   * wrote) re-arms the latch from the next reading instead of judging an
+   * out-of-scale number against the new lines. The stamp is spent either way.
+   */
+  function revalidateRestoredBaseline(entry: RacoonsSessionEntry): void {
+    const stamp = entry.latchWindowStamp;
+    if (stamp === null || entry.windowTokens === null) return;
+    entry.latchWindowStamp = null;
+    if (!baselineStampChanged(stamp, entry.windowTokens, entry.windowModel)) return;
+    entry.pruneTrigger.noteColdBoundary();
+    journal('baseline-window-changed', { sessionId: entry.sessionId,
+      fromWindow: stamp.windowTokens, toWindow: entry.windowTokens,
+      fromModel: stamp.model, toModel: entry.windowModel });
   }
   /**
    * First opens still in flight per session id (ISSUE-500). The session map is
@@ -2934,6 +3334,10 @@ export function createRacoonsMount(options: {
    * could not be served, instead of one line per boundary.
    */
   const hijackFallbackJournaled = new Set<string>();
+/** ISSUE-1372 / ADR-0133: sessions whose unknown window was named once. */
+const hijackWindowJournaled = new Set<string>();
+/** ISSUE-1372 / ADR-0133: the open host compaction each session already named. */
+const hijackLockJournaled = new Map<string, number>();
   /**
    * The durable target this session's state lives in, or null when it is in
    * memory or the id was refused. Used by the typed-request fact (ISSUE-947),
@@ -3891,13 +4295,21 @@ export function createRacoonsMount(options: {
             const currentKept = readKeptUnits(durable, journal, sessionId);
             const parentKept = currentKept.filter(unit => parentKeptIds.has(unit.unitId));
             const keptAfter = currentKept.filter(unit => !parentKeptIds.has(unit.unitId));
-            if (writePruneRound(durable, 0, journal, sessionId, keepTrigger,
+            // ISSUE-1349 / ADR-0134 decision 1: the parent's latch is the child's
+            // starting point — the child inherits the transcript those numbers
+            // describe — so it is carried into the child's file, never zeroed. Only
+            // the round ordinal, the kept units and the first-ask flag are the
+            // parent's history and are dropped. A latch the mount-time snapshot
+            // could not read stays the parent's by position and is dropped with the
+            // round (ISSUE-572); a latch the child wrote after mount wins, as before.
+            const carriedTrigger = keepTrigger ?? facts.trigger;
+            if (writePruneRound(durable, 0, journal, sessionId, carriedTrigger,
               undefined, keptAfter, [...parentKeptIds], true)) {
               droppedRound = facts.headerRefused || facts.round > 0 || facts.trigger !== null;
               droppedLatch = facts.headerRefused
-                ? currentTrigger !== null : facts.trigger !== null;
+                ? currentTrigger !== null : false;
               droppedKept = parentKept.length;
-              if (keepTrigger !== null) keptForkTrigger = keepTrigger;
+              if (carriedTrigger !== null) keptForkTrigger = carriedTrigger;
               owedHeader.round = false;
             } else {
               roundLeft = facts.headerRefused ? 1
@@ -3927,6 +4339,7 @@ export function createRacoonsMount(options: {
             forgets: droppedForgets, appends: droppedAppends,
             ...(droppedRound ? { round: facts.headerRefused ? currentRound : facts.round,
               latch: droppedLatch } : {}),
+            ...(keptForkTrigger !== null ? { latchCarried: true } : {}),
             ...(droppedKept > 0 ? { keptUnits: droppedKept } : {}),
             ...(droppedTyped ? { typedPruneRequest: true } : {}),
             ...(droppedTableAsk ? { tableAskFired: true } : {}) });
@@ -4147,12 +4560,16 @@ export function createRacoonsMount(options: {
       windowProvider: null,
       windowModel: null,
       windowUnresolved: new Set<string>(),
+    lastWindowAsk: null,
+    windowFromDefault: false,
       requestEstimate: null, usageSeen: new Set<string>(), pendingForgets, floorBytes,
       floorProvider: (config.floorBytes === undefined || config.floorBytes === null)
         ? (openingRoute?.provider ?? null) : null,
       floorModel: (config.floorBytes === undefined || config.floorBytes === null)
         ? (openingRoute?.model ?? null) : null,
       billedPromptTokens: null,
+      lastAssistantOutputTokens: null,
+      latchWindowStamp: null,
       latchBaselineScale: null,
       hostReadingSeen: false,
       hostReservedCompletionTokens: 0,
@@ -4207,10 +4624,20 @@ export function createRacoonsMount(options: {
         // ADR-0104: the host boundary's own signal reaches the seam here, so
         // a cancelled step's open does not wait on a model-info answer it no
         // longer owns. A seam that never settles is released by that abort.
-        const resolved = await resolveModelDefault(openingRoute, configured, signal);
+        // ADR-0139: the mount's opening asks once and does not wait. The value
+        // in force is applied here; a stored answer is taken at the next step's
+        // policy apply.
+        const resolved = await resolveModelDefault(entry, openingRoute, configured, signal);
         applyResolvedWindow(entry, openingRoute, configured, 'config',
           resolved.value, resolved.key);
         defaultResolved = resolved.key !== null;
+      } else if (openingRoute !== null && openingRoute.provider.length > 0
+        && openingRoute.model.length > 0) {
+        // ADR-0139 decision 3: the pair in force at mount is asked once here, and
+        // the ask is not waited for either: a host that never answers must not
+        // hold a session open. The first boundary reads the cache; if the answer
+        // is not in yet, that boundary stands aside as any unknown pair does.
+        askWindowOnce(entry, openingRoute, signal);
       }
       entry.hostReservedCompletionTokens = hostReservedCompletionTokensOf(host, entry);
       entry.hostReservedKnown = headerMaxTokensOf(host) !== undefined || defaultResolved;
@@ -4229,6 +4656,13 @@ export function createRacoonsMount(options: {
       // scale to protect.
       entry.latchBaselineScale = persistedTrigger.scale
         ?? (persistedTrigger.lastFireUsage === null ? null : 'host');
+      // ISSUE-1377 (survey fault 5): a restored baseline names the window and
+      // model it was measured under. The first boundary whose window is known
+      // revalidates the pair (applyBoundaryPolicy) and re-arms on a mismatch.
+      entry.latchWindowStamp = persistedTrigger.lastFireUsage === null ? null : {
+        windowTokens: persistedTrigger.windowTokens ?? null,
+        model: persistedTrigger.windowModel ?? null,
+      };
       journal('prune-trigger-resumed', { sessionId, ...persistedTrigger });
     }
     // ISSUE-475: the fork clear keeps a latch the child wrote after mount. The
@@ -4247,6 +4681,18 @@ export function createRacoonsMount(options: {
       entry.retryInstallIdentity = () => { retry(); adoptKeptForkTrigger(); };
     } else {
       adoptKeptForkTrigger();
+    }
+    // ISSUE-1349 / ADR-0134 decision 3: dsh marks an ordinary fork by its stored
+    // log's inherited prefix alone — the header says `isSeeded` and names no parent
+    // — so a fork whose product folder is not the parent's copy has nothing to
+    // carry. It starts the way a cold boundary does: the first reading is the
+    // baseline, never a fire at the bar alone, which is the pass the owner saw after
+    // one request (one live session of 2026-12-09, 1,491 inherited events).
+    const inheritedEvents = host?.inheritedEventCount ?? 0;
+    if (!forked && inheritedEvents > 0
+      && entry.pruneTrigger.snapshot().lastFireUsage === null) {
+      entry.pruneTrigger.noteColdBoundary();
+      journal('fork-baseline-pending', { sessionId, inheritedEvents });
     }
     // ISSUE-901: a close that began while this open was awaiting must not
     // install an entry the release loop has already passed. Drop the observed
@@ -4425,6 +4871,7 @@ export function createRacoonsMount(options: {
       // bar still takes the host's own depth reading (ISSUE-092): it is a valid
       // row, it just has no estimate to be reconciled against.
       entry.billedPromptTokens = read.usage.inputTokens;
+      entry.lastAssistantOutputTokens = read.usage.outputTokens;
       journal('usage-missing', { sessionId: session.id, seq: event.seq, requestId,
         reason: 'no-request-estimate' });
       return;
@@ -4444,6 +4891,9 @@ export function createRacoonsMount(options: {
     // ISSUE-092: the accepted row is the bar's reading — the host's billed
     // prompt, whole, cached share included.
     entry.billedPromptTokens = read.usage.inputTokens;
+    // ISSUE-1372: the output this request produced is part of the surface the
+    // host prices for the next one.
+    entry.lastAssistantOutputTokens = read.usage.outputTokens;
     journal('usage-reconciled', { sessionId: session.id, seq: event.seq, requestId,
       revision: measured.revision,
       estimatedInputTokens: measured.inputTokens,
@@ -4564,6 +5014,8 @@ export function createRacoonsMount(options: {
           // that is left, so the row is dropped and the boundary falls back to
           // its own estimate of the compacted surface.
           entry.billedPromptTokens = null;
+
+          entry.lastAssistantOutputTokens = null;
           entry.pruneTrigger.noteNativeCompaction();
           // ADR-0104 decision 2: no baseline is set, and the baseline a pass
           // would leave is deferred to the first host-billed post-compaction
@@ -4839,6 +5291,8 @@ export function createRacoonsMount(options: {
     // ISSUE-567: same rule as the direct observation above — the pre-compaction
     // billed row does not describe the surface the host left behind.
     entry.billedPromptTokens = null;
+
+    entry.lastAssistantOutputTokens = null;
     entry.pruneTrigger.noteNativeCompaction();
     if (config.tieredCompaction !== null && entry.pruneTrigger.enabled) {
       entry.pruneTrigger.noteColdBoundary();
@@ -5048,7 +5502,10 @@ export function createRacoonsMount(options: {
  * ask, the dry quote on the post-pass reading, the same write test, the same
  * ledger and journal rows, and tier 3 when the fold misses. What a press still
  * does not get is the queue gate (the item folds whatever the tier state is);
- * the host's own compaction line is what that gate is for.
+ * the host's own compaction line is what that gate is for. ADR-0132 (the
+ * owner's 2026-12-09 ruling) takes the tier-2 line out of the press's write
+ * test as well: a press folds whatever the fold can fold, and the automatic
+ * ladder keeps the line.
  */
 async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEntry,
   ordinals: { turn: number; step: number }, signal: AbortSignal | undefined,
@@ -5078,9 +5535,17 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // one; a chat that never saw a host row prices its fold on its own surface.
     const billed = entry.billedPromptTokens;
     const reading = billed ?? estimate.totalTokens;
+    // ADR-0129 decision 5: the host's own count after the fold, asked for the
+    // fold's row only; a press starts no tier 3 from it.
+    const hostCompaction = options.hostCompaction;
+    const hostProbe = hostCompaction === undefined ? {} : {
+      probeHostCount: (fallbackReading: number) => hostCompaction(session,
+        { reading: fallbackReading, windowTokens }, signal),
+    };
     passRunning.add(session.id);
     try {
       const outcome = await runHijackPoint({
+        ...hostProbe,
         session, entry, tiered,
         turn: ordinals.turn, step: ordinals.step,
         reading, estimate, prefix,
@@ -5104,8 +5569,13 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const report = outcome.manual;
       if (report === undefined) return result;
       if (report.written) {
-        result = { status: 'folded', postTokens: report.postFoldTokens ?? reading,
-          savedTokens: Math.max(0, Math.round(reading - (report.postFoldTokens ?? reading))) };
+        // ISSUE-1310 (owner ruling, 2026-12-09): the depth of the whole chat
+        // is counted when the fold is priced — the fold text plus the kept
+        // tail, on the counter that priced the fold — so the card waits for
+        // no host reading. `postFoldTokens` is a priced projection, never that
+        // depth. The saving is the fold's own price, off the quote alone.
+        result = { status: 'folded', postTokens: report.wholeChatTokens,
+          savedTokens: report.savedTokens, countSource: report.wholeChatTokensSource };
         return result;
       }
       // ISSUE-1301: a miss runs tier 3, as the automatic ladder's miss does, so
@@ -5415,6 +5885,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       // its own (ISSUE-567, above): the next observation falls back to the
       // boundary's estimate of the surface the pass left.
       entry.billedPromptTokens = null;
+
+      entry.lastAssistantOutputTokens = null;
       // CRITIC-022 P1-1: a pass ends here whether it applied, refused or threw,
       // and every ending re-arms the latch. The next observation — the pass's
       // post-removal reading — is the new baseline, so the next fire needs one
@@ -5748,7 +6220,10 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     const state = entry.pruneTrigger.snapshot();
     const scale = state.lastFireUsage === null && !state.baselinePending
       ? null : entry.latchBaselineScale;
-    return withTriggerScale(state, scale);
+    // ISSUE-1377 (survey fault 5): the window and model the baseline was
+    // measured under ride the same record, so a resume can revalidate them.
+    return withTriggerScale(state, scale,
+      { windowTokens: entry.windowTokens, model: entry.windowModel });
   }
 
   /**
@@ -5802,6 +6277,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
    */
   function triggerViewOf(entry: RacoonsSessionEntry): PolicyTriggerView {
     const state = entry.pruneTrigger.snapshot();
+    // ISSUE-1375 / ADR-0140 decision 7: the whole automatic chain is off for
+    // this model, so no automatic tier 1 and no fold can run. The latch's own
+    // gate is the one the trigger reads, so the dock reads the same answer and
+    // never draws a fire that cannot happen.
+    const automaticTriggerOff = !entry.pruneTrigger.autoEnabled;
     const thresholdTokens = entry.pruneTrigger.threshold;
     const hostPointTokens = hostPointFor(entry);
     // ADR-0126: the target is the baseline plus the bar, bounded by the stop
@@ -5815,10 +6295,28 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
      * fold runs there. The mount reports the latch's own answers, so the row and
      * the trigger cannot name different points.
      */
-    const foldArmed = state.t2Queued === true;
+    const foldArmed = state.t2Queued === true && !automaticTriggerOff;
     const foldAtCompactionPoint = entry.pruneTrigger.stopAutoTriggerNearCompaction;
     const foldAtTokens = !foldArmed ? null
       : foldAtCompactionPoint ? hostPointTokens : (target === null ? null : target.rearmAt);
+    /**
+     * ISSUE-1382: a tier 1 that a pass stood down at the post-pass line fires
+     * nothing, so the popover may not draw a next fire beside it. The latch's
+     * stored arm is the fact (never a recomputation from the line in force), and
+     * the view names the point the fold runs at instead.
+     */
+    // ISSUE-1382: the latch's own decision, never a second rule here, so the
+    // dock and the trigger agree after a summary as well as after a pass.
+    const stoodDown = automaticTriggerOff
+      || (entry.pruneTrigger.t1StoodDown && foldAtCompactionPoint);
+    /**
+     * ADR-0139 decision 5 (owner ruling 2026-12-10): whether the model's own
+     * window is known. The lookup is never waited for, so the step after a mount
+     * or a model switch has none: the popover then shows the default window and
+     * marks it as the default, and no next fire is drawn. A number in force that
+     * is the default (`windowFromDefault`) is not the model's own.
+     */
+    const windowKnown = entry.windowTokens !== null && entry.windowFromDefault !== true;
     return {
       rebuildBaseline: state.rebuildBaseline === true,
       baselineTokens: state.lastFireUsage,
@@ -5829,6 +6327,12 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       hostPointSource: 'documented-defaults',
       rearmAt: target === null ? null : target.rearmAt,
       rearmCapped: target !== null && target.capped,
+      // ISSUE-1382: absent while tier 1 fires, so an older view reads the same.
+      ...(stoodDown ? {
+        stoodDown: true,
+        ...(automaticTriggerOff ? { automaticTriggerOff: true }
+          : { stoodDownAtTokens: hostPointTokens }),
+      } : {}),
       // ADR-0129: all three are absent while no fold is due, so an older row of
       // tests that writes the rest of the view verbatim still reads the same.
       ...(foldArmed ? {
@@ -5836,6 +6340,12 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         foldAtTokens,
         foldAtSource: foldAtCompactionPoint ? 'compaction-point' as const : 'next-t1-point' as const,
       } : {}),
+      // ADR-0139 decision 5: both are absent while the window is known, so the
+      // view a known window gets is the same object as before.
+      ...(windowKnown ? {} : {
+        windowKnown: false,
+        defaultWindowTokens: DEFAULT_WINDOW_TOKENS,
+      }),
     };
   }
 
@@ -5891,7 +6401,39 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // The at-rest pass plans against the surface as it stands at this boundary.
     syncPass(entry, session);
     const prefix = mainWire.last(entry.sessionId)?.wire ?? null;
+    // ADR-0139: the gate reads the SAME store the mount's ask writes. An answer
+    // that landed before this step put the pair's window in `modelWindows`; the
+    // entry takes it here, so the step is never named unknown after the host
+    // answered. No second store and no second read path: the mount and the
+    // boundary both go through this map.
+    if (entry.windowTokens === null) {
+      const gateRoute = resolveRoute(entry.host);
+      if (gateRoute !== null) {
+        const stored = modelWindows.get(`${gateRoute.provider}\u0000${gateRoute.model}`);
+        if (stored !== undefined) {
+          const storedKey = modelDefaultKeyOf(gateRoute, stored);
+          applyResolvedWindow(entry, gateRoute, stored, 'host-model-info',
+            modelDefaultMaxTokens.get(storedKey) ?? 0, storedKey);
+          // The policy's ratio is a share of the window in force, so the share is
+          // re-applied to the number just taken: ADR-0112's line follows it.
+          applyBoundaryPolicy(entry);
+        }
+      }
+    }
     const windowReady = config.contextWindowTokens !== null || entry.windowTokens !== null;
+    // An unknown window silences every automatic action on the route: no host
+    // point can be computed, so no probe answers. It is named once per session.
+    if (config.tieredCompaction !== null && !windowReady && !hijackWindowJournaled.has(session.id)) {
+      hijackWindowJournaled.add(session.id);
+      const route = resolveRoute(entry.host);
+      journal('tier-hijack-off', { sessionId: entry.sessionId, turn: ordinals.turn,
+        step: ordinals.step, reason: 'window-unknown', reading: null, threshold: null,
+        source: null, window: null, windowSource: 'unknown',
+        provider: route?.provider ?? null, model: route?.model ?? null });
+    }
+    // ISSUE-1372 / ADR-0133: the host point this boundary found due, kept past
+    // the tiered block so the hijack gate below can name a refusal of it.
+    let duePoint: HostCompactionPoint | null = null;
 
     const stepKey = `${String(ordinals.turn)}:${String(ordinals.step)}`;
     let tieredOutcome: TieredBoundaryOutcome | null = null;
@@ -5916,6 +6458,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     if (forgets.some(outcome => outcome.status === 'applied'
       && (outcome.removedBytes ?? 0) > 0)) {
       entry.billedPromptTokens = null;
+
+      entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
     const atRestId = eventIdFor(session.id, 'step',
@@ -5937,6 +6481,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // the bar's steady-state source (ISSUE-092) and stays.
     if (atRest !== null && atRest.status === 'applied' && (atRest.removedBytes ?? 0) > 0) {
       entry.billedPromptTokens = null;
+
+      entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
     // ADR-0009: the automatic pass fires after that boundary's at-rest pass and
@@ -5959,6 +6505,33 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // when the window is unknown, so the observation runs without a window. The
     // fold hijack below still prices itself, and refuses by name when it cannot.
     const manualTier2Step = cremateTier === 't2' && cremateMessageId !== undefined;
+    // ISSUE-1372 / ADR-0133: the tiered block's own refusals, so the three
+    // that skip the probe below still leave a due host point named. The host
+    // answers from its meter whatever reading the caller offers.
+    const tieredGateOff = config.tieredCompaction === null || manualTier2Step ? null
+      : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
+      : passRunning.has(session.id) ? 'pass-running'
+      : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced' : null;
+    // An open host compaction holds the point: no probe runs and no gate is
+    // reached, so the lock itself is named, once per open compaction.
+    const openLock = config.tieredCompaction !== null && !manualTier2Step
+      ? hostCompactionLockOf(session) : null;
+    if (openLock !== null && hijackLockJournaled.get(session.id) !== openLock) {
+      hijackLockJournaled.set(session.id, openLock);
+      journal('tier-hijack-off', { sessionId: entry.sessionId, turn: ordinals.turn,
+        step: ordinals.step, stepKey, reason: 'host-compaction-open', reading: null,
+        threshold: null, source: null, lockSeq: openLock,
+        window: config.contextWindowTokens ?? entry.windowTokens,
+        windowSource: entry.windowTokens === null ? 'unknown' : 'host-model-info' });
+    }
+    if (tieredGateOff !== null && options.hostCompaction !== undefined
+      && openLock === null) {
+      try {
+        const refused = await options.hostCompaction(session, { reading: 0,
+          windowTokens: config.contextWindowTokens ?? entry.windowTokens }, signal);
+        if (refused.found && refused.reading >= refused.thresholdTokens) duePoint = refused;
+      } catch { /* the hijack gate's row carries the condition, not the probe */ }
+    }
     if (config.tieredCompaction !== null && !manualTier2Step
       && entry.pruneTrigger.autoEnabled
       && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey) {
@@ -6002,6 +6575,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       // estimate and may still raise the observation (ADR-0108 decision 2).
       const pointDue = probePoint !== null && probePoint.source === 'host'
         && probePoint.reading >= probePoint.thresholdTokens;
+      if (pointDue) duePoint = probePoint;
       // ADR-0108 decision 1: the host's resolved point replaces the
       // documented-defaults one for this boundary's latch and ladder when the
       // probe answered at host scale. A host point lower than the mount's
@@ -6172,7 +6746,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           threshold: entry.pruneTrigger.threshold,
           window: entry.windowTokens,
           windowSource: config.contextWindowTokens !== null ? 'config'
-            : entry.windowTokens === null ? null : 'host-model-info',
+            : entry.windowTokens === null ? null
+              : entry.windowFromDefault ? 'default' : 'host-model-info',
           skipAt: entry.pruneTrigger.skipThreshold,
           postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
           latch, crossed, ...(firstHostReading ? { firstHostReading: true } : {}) });
@@ -6188,7 +6763,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           threshold: entry.pruneTrigger.threshold,
           window: entry.windowTokens,
           windowSource: config.contextWindowTokens !== null ? 'config'
-            : entry.windowTokens === null ? null : 'host-model-info',
+            : entry.windowTokens === null ? null
+              : entry.windowFromDefault ? 'default' : 'host-model-info',
           skipAt: entry.pruneTrigger.skipThreshold,
           postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
           latch: entry.pruneTrigger.snapshot(), crossed: false,
@@ -6284,6 +6860,54 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         source: 'command', messageId: pendingCommand.messageId,
         commandId: pendingCommand.commandId, busy: true });
     }
+    // ADR-0129 decision 4: the tier-3 summary a written fold owes. The fold ran
+    // at the host compaction point one step earlier and the host billed THIS
+    // step's request on the folded surface, so the reading the ladder just
+    // observed is the fold's measured result — the only reading that may buy the
+    // paid summary, never a priced projection (decision 5). At or under the line
+    // the latch released the hold at that same observation and nothing runs here.
+    if (config.tieredCompaction !== null && entry.pruneTrigger.autoEnabled
+      && entry.pruneTrigger.tierThreePending
+      && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey
+      && cremateMessageId === undefined && !manualRequested
+      && entry.t3RetainedPrefixAboveHostPoint !== true) {
+      const measured = entry.pruneTrigger.snapshot().lastFireUsage;
+      if (measured !== null) {
+        passRunning.add(session.id);
+        try {
+          const outcome = await runQueuedTierThree({
+            session,
+            entry,
+            tiered: config.tieredCompaction,
+            turn: ordinals.turn,
+            step: ordinals.step,
+            reading: measured,
+            readingScale: entry.latchBaselineScale === 'host' ? 'host' : 'local',
+            estimate,
+            prefix,
+            llm: options.llm,
+            target: targets.get(entry.sessionId),
+            journal,
+            syncPass,
+            measureRequest,
+            ...(options.estimateMessage === undefined
+              ? {} : { estimateMessage: options.estimateMessage }),
+            ...(options.flush === undefined ? {} : { flush: options.flush }),
+            timeoutMs: config.judgeTimeoutMs,
+            ...(signal === undefined ? {} : { signal }),
+          });
+          if (outcome.spliced) {
+            tieredSplicedSteps.set(session.id, stepKey);
+            estimate = outcome.estimate;
+          }
+        } catch (error) {
+          journal('prune-error', { sessionId: entry.sessionId, turn: ordinals.turn,
+            step: ordinals.step, message: error instanceof Error ? error.message : String(error) });
+        } finally {
+          passRunning.delete(session.id);
+        }
+      }
+    }
     // ADR-0099: the hijack point. The prepended listener is about to call
     // `next()`, which hands this pre-step to the host's own compaction
     // listener; that moment is the only place a queued tier 2 may run. If the
@@ -6304,13 +6928,50 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // own compaction as the next trigger (`t3RetainedPrefixAboveHostPoint` stands
     // until that compaction labels its start row), so the hijack stands down with
     // the queue intact: no fold and no second summary for the same cycle.
-    if (config.tieredCompaction !== null && entry.pruneTrigger.autoEnabled && windowReady
-      && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey
-      && entry.pruneTrigger.tierTwoQueued && cremateMessageId === undefined
-      && entry.t3RetainedPrefixAboveHostPoint !== true && !manualRequested) {
+    // ADR-0129 decision 4: the chain runs at the point whether or not a tier 2 is
+    // queued. The gate names the point, the locks and the step, and nothing about
+    // the latch's hold: the point is a trigger (ADR-0126 decision 1) and decides
+    // no tier, so a round that armed nothing still reaches the forced pass, the
+    // fold and the measured tier-3 test. ADR-0099's `tierTwoQueued` term here was
+    // the stand-down ADR-0126's Consequences left undecided; this record decides
+    // it.
+    // ISSUE-1372 / ADR-0133: the gate's own condition, so a due host point the
+    // chain did not start on is named with what refused it. Without this line
+    // the host's compaction is the only trace a stand-down leaves.
+    const hijackGateOff = config.tieredCompaction === null ? 'tiered-compaction-off'
+      : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
+      : !windowReady ? 'window-unknown'
+      : passRunning.has(session.id) ? 'pass-running'
+      : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
+      : cremateMessageId !== undefined ? 'cremate-command-step'
+      : entry.t3RetainedPrefixAboveHostPoint === true ? 't3-retained-prefix-above-host-point'
+      : manualRequested ? 'manual-request' : null;
+    // ISSUE-1372: the window state rides on every refusal row, known or not.
+    const windowSource = config.contextWindowTokens !== null ? 'config'
+      : entry.windowTokens === null ? 'unknown'
+        : entry.windowFromDefault ? 'default' : 'host-model-info';
+    if (hijackGateOff !== null && duePoint !== null) {
+      journal('tier-hijack-off', { sessionId: entry.sessionId, turn: ordinals.turn,
+        step: ordinals.step, stepKey, reason: hijackGateOff, reading: duePoint.reading,
+        // Which flag the gate saw: the typed request's message id and the
+        // command marker's id, or null for a flag this row's reason covers.
+        flag: hijackGateOff === 'manual-request'
+          ? (pruneRequests.has(session.id) ? 'typed-request' : 'command-marker') : hijackGateOff,
+        requestId: pendingCommand?.messageId ?? null,
+        threshold: duePoint.thresholdTokens, source: duePoint.source,
+        window: config.contextWindowTokens ?? entry.windowTokens, windowSource,
+        provider: entry.windowProvider ?? null, model: entry.windowModel ?? null });
+    }
+    if (config.tieredCompaction !== null && hijackGateOff === null) {
       const fallbackWindow = config.contextWindowTokens !== null
         ? config.contextWindowTokens : entry.windowTokens;
-      const fallbackReading = entry.billedPromptTokens ?? estimate.totalTokens;
+      // ISSUE-1372: the host prices the prompt of the request it is ABOUT to
+      // send, which carries this request's billed prompt plus the output that
+      // request produced. Pricing the point from the billed prompt alone leaves
+      // it one assistant message short, so the step reads as charged when the
+      // host is already over the point.
+      const fallbackReading = pointReadingOf(
+        entry.billedPromptTokens, entry.lastAssistantOutputTokens, estimate.totalTokens);
       // ADR-0099 R-B: the host's durable compaction lock. An unmatched
       // `compaction/start` is a compaction in flight (a manual one) or one a
       // killed process left behind; the host would fail this step's splice as
@@ -6466,9 +7127,17 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           ...(hijackReason === undefined ? {} : { reason: hijackReason }),
           ...(surfaced ? { gateReading: carriedHostPoint.reading } : {}),
         };
+        // ADR-0129 decision 5: the host's own count after the fold, a
+        // cross-check on the fold's row that decides nothing.
+        const hostCompaction = options.hostCompaction;
+        const hostProbe = hostCompaction === undefined ? {} : {
+          probeHostCount: (fallbackReading: number) => hostCompaction(session,
+            { reading: fallbackReading, windowTokens: fallbackWindow }, signal),
+        };
         passRunning.add(session.id);
         try {
           const outcome = await runHijackPoint({
+            ...hostProbe,
             session,
             entry,
             tiered: config.tieredCompaction,
@@ -6571,6 +7240,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       || forgets.some(outcome => outcome.status === 'applied'
         && (outcome.removedBytes ?? 0) > 0)) {
       entry.billedPromptTokens = null;
+
+      entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
     // The turn is closed and the next request follows this boundary: record the
@@ -6684,6 +7355,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // The one-line-per-life fallback marker is per-session state too
     // (ISSUE-1039): a reopened life journals its own hijack fallback line.
     hijackFallbackJournaled.delete(sessionId);
+  hijackWindowJournaled.delete(sessionId);
+  hijackLockJournaled.delete(sessionId);
     // A command card waiting on a vanished session fails by name instead of
     // waiting on state this eviction is releasing (ISSUE-535).
     abandonCremateWaits(sessionId, 'the session was released before the cremation pass ran');
@@ -6907,7 +7580,22 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
 
   return { sessions, storageRoot: storage.root ?? null, counters, observedSessionIds, sessionFor,
     syncTranscript, observe, requestPrune,
-    readSessionPolicy, writeSessionPolicy, readDefaults, modelWindows,
+    readSessionPolicy, writeSessionPolicy, readDefaults, readModelSettings: readModelSettingsRecord,
+    modelWindows, storedWindowOf, storedCompletionDefaultOf,
+    applySessionPolicyNow: (sessionId: string) => {
+      const entry = sessions.get(sessionId);
+      if (entry === undefined) return;
+      // ADR-0139: an answer the store holds and this entry has not taken yet is
+      // taken here first, the way the next step takes it. The policy's share is
+      // a share of the window in force, and the reserved budget follows the same
+      // answer. A read of the store only: nothing is asked and nothing waits.
+      if (takeStoredWindow(entry) && entry.host !== null) {
+        entry.hostReservedCompletionTokens = hostReservedCompletionTokensOf(entry.host, entry);
+        entry.hostReservedKnown = hostReservedCompletionTokensKnownOf(entry.host, entry);
+        entry.pruneTrigger.setHostPointTokens(hostPointFor(entry));
+      }
+      applyBoundaryPolicy(entry);
+    },
     beginCremate, claimCremate, cancelCremate, abandonCremateWaits,
     observeWire,
     // Each public boundary registers its work so a concurrent `endSession`
@@ -7781,17 +8469,26 @@ function hostCompactionLockOf(session: DshMountSession): number | null {
 /**
  * ADR-0099: the host-compaction prediction the prepended pre-step runs. It
  * prefers the host's own seams — `tokenMeter.measure` over the live session,
- * the `compaction` service's resolved config, and `llm.resolveModelInfo` for
- * the routed window and default completion — so the prediction is the host's
- * own decision. When any of those cannot be reached it falls back to the
- * mount's own reading and window under the host's documented defaults, names
- * the reason, and lets the caller journal it; with no reading or no window it
- * reports `found: false` and the host compacts on its own.
+ * the `compaction` service's resolved config, and the mount's one store for
+ * the routed window and default completion, which the mount's own ask fills
+ * from `llm.resolveModelInfo` — so the prediction is the host's own decision.
+ *
+ * ADR-0139 (owner ruling 2026-12-10): the probe asks the host for nothing and
+ * waits for nothing. It reads the store through the two readers the mount
+ * gives it. An unknown pair sends the ask once through the first reader, and
+ * that step stands aside with no host point priced.
+ *
+ * When any of those cannot be reached it falls back to the mount's own reading
+ * and window under the host's documented defaults, names the reason, and lets
+ * the caller journal it; with no reading or no window it reports `found: false`
+ * and the host compacts on its own.
  *
  * Verification only read the installed `dsh-compaction-basic` for these facts;
  * no host module is imported.
  */
-export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmService | undefined):
+export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmService | undefined,
+  storedWindowOf?: (provider: string, model: string) => number | null,
+  storedDefaultMaxTokensOf?: (provider: string, model: string) => number | null):
   (session: DshMountSession, fallback: HostCompactionFallback,
     signal?: AbortSignal) => Promise<HostCompactionPoint> {
   return async (session, fallback, signal) => {
@@ -7812,22 +8509,29 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
         const route = providerModelOfHeader(config, header);
         if (route === null) {
           reason = 'no-host-route';
-        } else if (llm?.resolveModelInfo === undefined) {
+        } else if (storedWindowOf === undefined && llm?.resolveModelInfo === undefined) {
           reason = 'no-host-model-info';
         } else {
           const { provider, model } = route;
-          const info = await llm.resolveModelInfo(provider, model, signal);
-          const windowTokens = info?.context?.contextWindow;
+          // ADR-0139: the probe never asks the host and never waits. It reads the
+          // one store the mount's ask writes; an unknown pair sends the ask once
+          // through that reader, and this step stands aside with no host point
+          // priced.
+          const windowTokens = storedWindowOf === undefined ? null : storedWindowOf(provider, model);
+          if (windowTokens === null) {
+            return { found: false, reason: 'host-window-unknown' };
+          }
           const policy = hostCompactionPolicyOf(compactor['config'], provider, model);
-          if (!Number.isInteger(windowTokens) || (windowTokens ?? 0) <= 0) {
-            reason = 'no-host-window';
-          } else if (policy === null) {
+          if (policy === null) {
             reason = 'no-host-threshold-config';
           } else {
             const maxTokens = config['maxTokens'];
-            const reserved = typeof maxTokens === 'number' ? maxTokens
-              : typeof info?.defaultMaxTokens === 'number' ? info.defaultMaxTokens : 0;
-            const threshold = hostPointOf({ windowTokens: windowTokens!,
+            // ADR-0139: the default completion comes from the same stored answer.
+            // Until it lands the probe reads 0, as a host names no default.
+            const storedDefault = storedDefaultMaxTokensOf === undefined
+              ? null : storedDefaultMaxTokensOf(provider, model);
+            const reserved = typeof maxTokens === 'number' ? maxTokens : storedDefault ?? 0;
+            const threshold = hostPointOf({ windowTokens,
               reservedCompletionTokens: reserved, ratio: policy.ratio,
               headroomTokens: policy.headroomTokens });
             if (threshold === null) {
@@ -7841,7 +8545,7 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
                 reason = 'no-host-reading';
               } else {
                 return { found: true, reading, thresholdTokens: threshold,
-                  windowTokens: windowTokens!, source: 'host' };
+                  windowTokens, source: 'host' };
               }
             }
           }
@@ -7887,18 +8591,20 @@ function providerModelOfHeader(config: Readonly<Record<string, unknown>>,
 /**
  * ISSUE-1196: resolve the window of an existing host session for the policy
  * GET, lazily and without opening its ledger. The provider/model come from the
- * session's in-memory request header, the window from `ctx.llm`'s model-info
- * seam, and successes are cached in this resolver's own `provider\0model` map so
- * a later GET reads the same answer once. The cache is deliberately not the
- * boundary's: the boundary needs the default max tokens from the same answer to
- * keep the host-point cap, and a window-only entry would clear that cap
- * (ISSUE-1196). Null is returned for an absent session, an absent header, an
- * absent seam, or a non-positive answer: the route reports a percent-only view
- * rather than inventing a window.
+ * session's in-memory request header. The window is read from the mount's one
+ * store, the same map the boundary reads, through the mount's own reader.
+ *
+ * ADR-0139: the resolver asks the host for nothing (`llm` is kept for the
+ * caller's shape and is never read) and waits for nothing. An unknown pair
+ * sends the ask once through the store's reader and answers null now; a later
+ * GET reads the stored answer. Null is also returned for an absent session, an
+ * absent header, a half route, or an answer with no window: the route reports
+ * a percent-only view rather than inventing a window (ISSUE-1196).
  */
 export function createExistingSessionWindowResolver(ctx: DshMountContext,
   llm: DshLlmService | undefined,
-  modelWindows: Map<string, number> = new Map<string, number>()):
+  modelWindows: Map<string, number> = new Map<string, number>(),
+  storedWindowOf?: (provider: string, model: string) => number | null):
   (sessionId: string) => Promise<number | null> {
   return async sessionId => {
     try {
@@ -7911,15 +8617,10 @@ export function createExistingSessionWindowResolver(ctx: DshMountContext,
       const key = `${route.provider}\u0000${route.model}`;
       const cached = modelWindows.get(key);
       if (cached !== undefined) return cached;
-      if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return null;
-      const answer = await llm.resolveModelInfo(route.provider, route.model);
-      const candidate = answer?.context?.contextWindow;
-      if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate)
-        || candidate <= 0) {
-        return null;
-      }
-      modelWindows.set(key, candidate);
-      return candidate;
+      // ADR-0139: the resolver never asks the host and never waits. An unknown
+      // pair goes through the mount's store reader, which sends the ask once and
+      // answers unknown now.
+      return storedWindowOf === undefined ? null : storedWindowOf(route.provider, route.model);
     } catch {
       return null;
     }
@@ -8323,10 +9024,77 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           [SESSION_DEFAULTS_CONFIG_KEY]: stored,
         }));
       };
+      /**
+       * ISSUE-1375 / ADR-0140: the per-model record. Declared volatile beside
+       * `sessionDefaults`, so a save applies in place; the reader names a
+       * refused field once and keeps the rest answering.
+       */
+      const rawModelSettings: unknown =
+        (hostConfig as Readonly<Record<string, unknown>>)[MODEL_SETTINGS_CONFIG_KEY];
+      const readModelSettingsRecord = createModelSettingsReader(rawModelSettings, warn);
+      /**
+       * ISSUE-1375 / ADR-0140 decision 4: `subagent/start` names the child and
+       * its parent; one map holds the pair until `subagent/end` clears it. A
+       * host without those events leaves it empty, so the override has nothing
+       * to inherit and the child resolves by its own model.
+       */
+      const subagentParents = new Map<string, string>();
+      /**
+       * ISSUE-1375 decision 8: the host's model catalog, read-only. One call to
+       * `listProviders` and one per provider to `listModels`; a host without the
+       * seam answers no list, and the popover then shows the empty-list sentence
+       * so the record is edited in the file.
+       */
+      // The last list the mount asked for; a route read that is not an open
+      // answers from it and never lists (ADR-0140 decision 8).
+      let lastModelKeys: readonly string[] = Object.freeze([]);
+      const listModelKeys = async (): Promise<readonly string[]> => {
+        const host = llm;
+        if (host?.listProviders === undefined || host.listModels === undefined) return [];
+        const keys: string[] = [];
+        for (const provider of host.listProviders()) {
+          if (provider === null || typeof provider.id !== 'string' || provider.id === '') continue;
+          let models: readonly DshLlmModelEntry[];
+          try {
+            models = await host.listModels.call(host, provider.id);
+          } catch {
+            continue;
+          }
+          for (const model of models) {
+            if (model === null || model.id === '') continue;
+            keys.push(`${provider.id}/${model.id}`);
+          }
+        }
+        lastModelKeys = Object.freeze(keys);
+        return lastModelKeys;
+      };
+      /**
+       * ISSUE-1375 / ADR-0140: one write path for the per-model record, the
+       * host's config editor on the row this plugin already runs as, exactly as
+       * `saveSessionDefaults`. Volatile means the edit applies in place.
+       */
+      const saveModelSettings = async (values: ModelSettings): Promise<void> => {
+        const entry = ctx.fiber?.entry;
+        const editor = ctx.get?.('configEditor');
+        const edit = isRecord(editor) ? editor['edit'] : undefined;
+        if (entry === undefined || typeof edit !== 'function') {
+          throw new Error('the host config editor is not available in this profile');
+        }
+        const write = edit as (target: unknown,
+          patch: (current: unknown) => unknown) => Promise<unknown>;
+        await write.call(editor, entry, (current: unknown) => ({
+          ...(isRecord(current) ? current : {}),
+          [MODEL_SETTINGS_CONFIG_KEY]: values,
+        }));
+      };
       // No capability argument (ADR-0078): a bar with no window source is named
       // at the mount, so nothing here decides whether the row is configurable.
       const config = resolvePluginConfig(hostConfig);
       const storage = resolveStorage(options.storage, config.crematorStorageRoot);
+      // ISSUE-1372 / ADR-0133: a mount given no sink and a durable root writes
+      // its journal to one file in that root, where the bench's rig writes its
+      // own. A supplied sink stands; the in-memory test pair writes none.
+      const journalSink = options.journal ?? fileJournalSink(storage.root);
       /**
        * ISSUE-424 / ISSUE-577 / ADR-0075: one live mount per durable root. The
        * registry is read before any session opens a ledger, so a second apply
@@ -8345,10 +9113,21 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       // drives. Absent, the bulk prune's ask journals its own off-line instead
       // of pretending it asked (ADR-0028).
       const llm = ctx.llm ?? undefined;
+      // ISSUE-1375 / ADR-0140: the one read at the mount. It is not kept: the
+      // popover's open asks again through the route, and a cache between the
+      // two would answer a list the host no longer holds. A host whose seam
+      // throws is named here once, at the start.
+      if (llm?.listProviders !== undefined) {
+        void listModelKeys().catch((error: unknown) => {
+          warn('the model list could not be read at the mount: ' + String(error));
+        });
+      }
       const hostBase = options.rebuildHostBase ?? process.argv[1] ?? '';
       const cachedHostMeter = loadHostRebuildMeter(hostBase);
       // ADR-0099: the host's own compaction prediction for the hijack point.
-      const hostCompaction = createHostCompactionProbe(ctx, llm);
+      const hostCompaction = createHostCompactionProbe(ctx, llm,
+        (provider, model) => mount.storedWindowOf(provider, model),
+        (provider, model) => mount.storedCompletionDefaultOf(provider, model));
       // ADR-0099 R-C: the host's optional deterministic tool-result pruner. A
       // host without the service would not prune either, so the hijack then
       // proceeds on the depth reading alone.
@@ -8367,7 +9146,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
        * mount was given and swallows a sink failure exactly as the mount does.
        */
       const wiringJournal: MountJournal = (kind, fields): void => {
-        const emit = options.journal;
+        const emit = journalSink;
         if (emit === undefined) return;
         // ISSUE-899: fields first, so the record's own kind and stamp always win.
         try { emit(Object.freeze({ ...fields, kind, atMs: nowMs() }) as RacoonsJournalRecord); }
@@ -8388,12 +9167,15 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       } else {
         mount = createRacoonsMount({ config, storage, clock: { nowMs },
           readDefaults,
+          readModelSettings: readModelSettingsRecord,
+          subagentParentOf: (sessionId: string): string | null =>
+            subagentParents.get(sessionId) ?? null,
           ...llm === undefined ? {} : { llm },
           ...options.judgeRoute === undefined ? {} : { judgeRoute: options.judgeRoute },
           ...options.rebuildHandoffs === undefined
             ? {} : { rebuildHandoffs: options.rebuildHandoffs },
           ...options.openLedger === undefined ? {} : { openLedger: options.openLedger },
-          ...options.journal === undefined ? {} : { journal: options.journal },
+          ...journalSink === undefined ? {} : { journal: journalSink },
           ...flushSession === undefined ? {} : { flush: flushSession },
           ...cachedHostMeter === null ? {} : { estimateMessage: cachedHostMeter },
           hostCompaction,
@@ -8454,15 +9236,26 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                 },
                 // ISSUE-1196: an existing host session has no live entry until
                 // its first request, so the GET asks this lazy resolver for the
-                // window its request header names. The resolver keeps its own
-                // provider/model cache, separate from the boundary's, so a GET
-                // cannot clear the boundary's host-point cap. Nothing scans or
-                // opens a ledger until a GET names one session.
+                // window its request header names. ADR-0139: the resolver reads
+                // the mount's one store through the mount's own reader, so a GET
+                // asks the host at most once per pair and waits for nothing.
+                // Nothing scans or opens a ledger until a GET names one session.
                 resolveWindowTokens:
-                  createExistingSessionWindowResolver(ctx, llm),
+                  createExistingSessionWindowResolver(ctx, llm, mount.modelWindows,
+                    (provider, model) => mount.storedWindowOf(provider, model)),
                 readPolicy: sessionId => mount.readSessionPolicy(sessionId),
                 savePolicy: (sessionId, policy) => mount.writeSessionPolicy(sessionId, policy),
                 readDefaults: () => mount.readDefaults(),
+                readModelSettings: () => mount.readModelSettings(),
+                modelKeys: listModelKeys,
+                readModelKeys: () => lastModelKeys,
+                // ISSUE-1375 / ADR-0140 decision 6: the override reads the
+                // parent's settings when `subagent/start` named one.
+                parentSessionOf: (sessionId: string) => subagentParents.get(sessionId) ?? null,
+                saveModelSettings,
+                // ISSUE-1377 (survey fault 2): a bar saved here reaches the
+                // live latch now, not at the next boundary.
+                applyPolicyNow: sessionId => mount.applySessionPolicyNow(sessionId),
                 saveDefaults: saveSessionDefaults,
               }, {
                 warn,
@@ -8855,6 +9648,21 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         void mount.endSession(session, 'session/disposed');
       });
 
+      // ISSUE-1375 / ADR-0140: the host names a subagent's parent at its start
+      // and clears the pair at its end. This map is the only thing the override
+      // reads; a host without these events leaves it empty and the child
+      // resolves by its own model.
+      ctx.on('subagent/start', (info: { sessionId?: unknown; parentSessionId?: unknown }) => {
+        const child = typeof info?.sessionId === 'string' ? info.sessionId : null;
+        const parent = typeof info?.parentSessionId === 'string' ? info.parentSessionId : null;
+        if (child === null || parent === null || child === parent) return;
+        subagentParents.set(child, parent);
+        mount.emitJournal('subagent-parent', { sessionId: child, parentSessionId: parent });
+      });
+      ctx.on('subagent/end', (info: { sessionId?: unknown }) => {
+        if (typeof info?.sessionId === 'string') subagentParents.delete(info.sessionId);
+      });
+
       // Main's outgoing request, captured where the runtime dispatches it
       // (ISSUE-026 chunk 3 / ADR-0010). The waterfall listener must call
       // `next()`: it is an observer, never an interceptor. The host hands over
@@ -9006,7 +9814,12 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           // A retryable storage open already warned inside the mount; the
           // boundary is simply skipped and the next one tries again.
           if (!(error instanceof RacoonsStorageRetryError)) {
-            warn(`pre-step: ${error instanceof Error ? error.message : String(error)}`);
+            const message = error instanceof Error ? error.message : String(error);
+            warn(`pre-step: ${message}`);
+            // ISSUE-1372 / ADR-0133: the step the host ran without this mount
+            // is named in the journal, not only in the host's warning log.
+            wiringJournal('prune-error', { sessionId: session.id, turn, step,
+              source: 'pre-step', message });
           }
         }
         // ISSUE-694: a pass whose verdicts stand hands the round to the watch.
@@ -9325,6 +10138,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                 count + span.range.endByteExclusive - span.range.startByte, 0), 0), 0);
           if (removedBytes > 0) {
             sessionEntry.billedPromptTokens = null;
+
+            sessionEntry.lastAssistantOutputTokens = null;
             markBaselinePendingAfterDrop(sessionEntry);
           }
           notePlannedCopies(sessionEntry, commitResult.outcome.landed, commitResult.outcome.plan.copies);
@@ -9410,5 +10225,30 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
   };
 }
 
-/** The default plugin instance a `file:///` patch row can name directly. */
-export default createRacoonsPlugin();
+/**
+ * ISSUE-1372 / ADR-0133: the journal file a default mount writes. One JSON line
+ * per record, appended; a failed append is dropped, as the bench's sink drops
+ * it — evidence only, never control flow.
+ */
+const JOURNAL_FILE = 'cremator-events.jsonl';
+function fileJournalSink(root: string | undefined): RacoonsJournalSink | undefined {
+  if (root === undefined) return undefined;
+  try { mkdirSync(root, { recursive: true }); } catch { return undefined; }
+  const file = join(root, JOURNAL_FILE);
+  return (record) => {
+    try { appendFileSync(file, `${JSON.stringify(record)}\n`); }
+    catch { /* evidence only, never control flow */ }
+  };
+}
+
+/**
+ * The default plugin instance a `file:///` patch row can name directly.
+ *
+ * ISSUE-1373 / ISSUE-693 / ADR-0086: the hand-off map the bench rig passes
+ * (`dev/dsh-rig/rig-plugin.mjs:220`), built the same way — one map per mounted
+ * process. Absent, the pass fills nothing and the `agent/request` listener
+ * writes no block: a default mount then stored the ask's `forgetall` verdicts on
+ * arguments and reasoning as ids that could never act, where ADR-0085's Law
+ * applies them on every mount. A mount that passes its own map is unchanged.
+ */
+export default createRacoonsPlugin({ rebuildHandoffs: new Map() });

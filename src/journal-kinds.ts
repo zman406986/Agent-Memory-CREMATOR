@@ -30,6 +30,10 @@ export const CREMATOR_JOURNAL_KINDS = [
   // still completes — a record is presence evidence, never an admission gate,
   // and `reason` names the failure. Other processes simply see one mount fewer.
   'mount-record-error',
+  // a subagent's parent as `subagent/start` named it (ISSUE-1375, ADR-0140):
+  // `sessionId` is the child, `parentSessionId` the session whose settings the
+  // override inherits. `subagent/end` clears the pair without a line.
+  'subagent-parent',
   // a session's clean ending released its open entry (ISSUE-377): the drain
   // flushed owed appends first, then the same per-entry release `close()` uses
   // closed the owned ledger and evicted the per-session maps. `reason` names
@@ -220,6 +224,8 @@ export const CREMATOR_JOURNAL_KINDS = [
   // naming the parent's header facts when one was dropped. Skipping a durable
   // fact is not removing it, and a later child mount would replay it as its own.
   'fork-state-dropped',
+  /** ISSUE-1349 / ADR-0134: a fork with no parent state starts cold (baseline at its first reading). */
+  'fork-baseline-pending',
   // a fork's clear of an inherited fact failed (ISSUE-456): `file` names the
   // sibling file (`mount-state.json` for a forget, `prune-round.json` for an
   // append), `fact` names the inherited fact and `count` how many copies
@@ -290,7 +296,16 @@ export const CREMATOR_JOURNAL_KINDS = [
   // `window-unresolved` names why a route's lookup produced no window, once per
   // route and session; `model-switch` names a route change that re-armed the
   // depth latch without forcing a pass.
-  'window-resolved', 'window-unresolved', 'model-switch',
+  // ISSUE-1377: `window-changed` names a route whose declared context window
+  // moved under a live mount (the one refresh path at the boundary), and
+  // `baseline-window-changed` names a restored baseline re-armed because the
+  // window or model it was measured under is not the one this mount runs.
+  'window-changed', 'baseline-window-changed',
+  // ISSUE-1375 / ADR-0140: a per-model T1 size above the window was refused
+  // and dropped; the entry's other fields stay in force.
+  'model-settings-refused',
+  'window-resolved', 'window-unresolved', 'window-changed',
+  'model-switch',
   // tiered compaction (ADR-0095): T2 deterministic fold and T3 checkpoint
   // summary applied or skipped, plus T3 ask cost accounting for token-alarm.
   // ADR-0099: `tier-hijack` records the prepended pre-step's prediction of the
@@ -302,6 +317,15 @@ export const CREMATOR_JOURNAL_KINDS = [
   // `tier-hijack-fallback` records the one session state where the hijack
   // moment could not be detected, naming `reason`; the host's compaction then
   // runs on its own.
+  // ADR-0129 decision 5: a `t2-folded` row carries the count of the folded chat
+  // taken at once — `foldCount`, `foldCountChars` by kind and `foldCountSource`
+  // `kept-rows`, or `foldCountReason` when none could be taken; `foldCountLine`,
+  // `foldCountBand` and `foldCountVerdict` (`over`, `within-band`, `under`,
+  // `unavailable`, `no-line`); `tier3Decision` (`runs-in-hijack` or
+  // `next-billed-reading`); and the host probe's cross-check `hostCount`,
+  // `hostCountSource` and `hostCountReason`. A `tier-hijack` row with `tier` `t3`
+  // and `reason` `fold-count-over-line` names the summary that count bought in
+  // the same hijack.
   // ISSUE-1181 D2: `tier-probe-fallback` records every boundary whose host
   // compaction probe threw and fell back to the mount's point. It names the
   // `source` (`fallback`), the `reason`, the local `estimatedTokens` and the
@@ -326,6 +350,15 @@ export const CREMATOR_JOURNAL_KINDS = [
   // `postPassReading` the fresh host reading a finished pass leaves the fold
   // (null when the pass failed and the pre-pass reading stands).
   'tier-hijack-t1',
+  // ISSUE-1372 / ADR-0133: a host point that was due while the chain's own
+  // gate was closed. `reason` names the one condition that refused it
+  // (`manual-request`, `cremate-command-step`, `pass-running`,
+  // `step-already-spliced`, `t3-retained-prefix-above-host-point`,
+  // `window-unknown`, `automatic-trigger-off`, `tiered-compaction-off`);
+  // `reading`, `threshold` and `source` are the probe's own answer; `window`,
+  // `windowSource`, `provider` and `model` name the window in force. A route
+  // whose model info names no window writes one `window-unknown` record.
+  'tier-hijack-off',
   // ADR-0122: the popover's two manual items. One row per press: `item` is
   // the label (`T1 cremate now` or `T2 cremate now`), `tier` the rung it ran,
   // `decision` `write-t2` or `skip`, plus the `reading`, the tier `softLine`,

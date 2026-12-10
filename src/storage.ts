@@ -141,7 +141,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * The default durable root: `<DSH_HOME>/storages/cremator-v2` (ADR-0084
  * decision 1). `DSH_HOME` defaults to `~/.dsh`. The `storages` level is the dsh
- * storage root; `cremator-v2` is
+ * storage root the rig also redirects (`dev/dsh-rig/run.mjs`); `cremator-v2` is
  * a subdirectory, so no dsh file is ever shared, and the old
  * `storages/cremator` root is never opened.
  */

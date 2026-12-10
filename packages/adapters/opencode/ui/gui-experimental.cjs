@@ -213,6 +213,8 @@ const STARTED = EVENTS[0];
 const ENDED = EVENTS[1];
 const FAILED = EVENTS[2];
 const APPLIED = EVENTS[3];
+const MENU_BUTTON_RULE = "[data-cremator-menu='session-settings']";
+const MENU_BUTTON_CSS = MENU_BUTTON_RULE + " button{box-sizing:border-box;padding:2px 8px;border:1px solid var(--v2-border-border-strong,currentColor);border-radius:var(--radius-sm,4px);background-color:var(--v2-background-bg-button-neutral,transparent);cursor:pointer;}" + MENU_BUTTON_RULE + " button:hover:not(:disabled){background-image:linear-gradient(var(--v2-overlay-simple-overlay-hover,transparent),var(--v2-overlay-simple-overlay-hover,transparent));}" + MENU_BUTTON_RULE + " button:active:not(:disabled){background-image:linear-gradient(var(--v2-overlay-simple-overlay-pressed,transparent),var(--v2-overlay-simple-overlay-pressed,transparent));}" + MENU_BUTTON_RULE + " button:focus-visible{outline:2px solid var(--v2-border-border-focus,currentColor);outline-offset:1px;}" + MENU_BUTTON_RULE + " button:disabled{cursor:not-allowed;opacity:0.5;}";
 const TOKEN_FIELDS = Object.freeze(["input", "output", "reasoning"]);
 const CACHE_FIELDS = Object.freeze(["read", "write"]);
 const KB = 1024;
@@ -595,6 +597,9 @@ function menuOf(ctx, store, setStore, session) {
   const root = doc.createElement("div");
   root.setAttribute("data-cremator-menu", "session-settings");
   root.style.cssText = "display:flex;flex-direction:column;gap:10px;min-width:280px;padding:2px;font:inherit;color:inherit;";
+  const shape = doc.createElement("style");
+  shape.textContent = MENU_BUTTON_CSS;
+  root.appendChild(shape);
   const title = doc.createElement("div");
   title.textContent = "Session settings";
   title.style.cssText = "font-weight:600;";

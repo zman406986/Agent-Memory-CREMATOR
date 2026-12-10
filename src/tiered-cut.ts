@@ -27,6 +27,11 @@ export type TieredCutPlan =
     readonly endSeq: number;
     readonly shadowedSeqs: readonly number[];
     readonly prefixSeqs: readonly number[];
+    /**
+     * ISSUE-1310: the rows the cut keeps after the span, in surface order —
+     * the fold's kept tail. A fold's quote counts them beside its own text.
+     */
+    readonly tailSeqs: readonly number[];
     readonly priorSummaryCount: number;
   }
   | {
@@ -153,6 +158,7 @@ export function planTieredCut(
   const startSeq = shadowedSeqs[0]!;
   const endSeq = shadowedSeqs[shadowedSeqs.length - 1]!;
   const prefixSeqs = surfaceSeqs.slice(0, result.cutIdx);
+  const tailSeqs = surfaceSeqs.slice(result.cutIdx);
   const priorSummaryCount = result.startIdx - (nodes[0]?.type === 'system/message' ? 1 : 0);
 
   return {
@@ -165,6 +171,7 @@ export function planTieredCut(
     endSeq,
     shadowedSeqs,
     prefixSeqs,
+    tailSeqs,
     priorSummaryCount,
   };
 }

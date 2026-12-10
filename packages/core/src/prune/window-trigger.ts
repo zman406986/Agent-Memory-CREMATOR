@@ -86,6 +86,47 @@ export function skipThresholdOf(windowTokens: number | null): number | null {
   return windowTokens === null ? null : Math.ceil(windowTokens * 0.7);
 }
 
+/** The tier-1 fire point: the reading this ladder fires at, and whether a line capped it. */
+export interface T1FireTarget {
+  /** The first reading that fires: baseline plus the bar, bounded by the 70% stop line. */
+  readonly at: number;
+  /** True when the stop line, not the baseline plus bar, is the point. */
+  readonly capped: boolean;
+}
+
+/**
+ * The one place the next tier-1 fire is computed (ADR-0121, ADR-0126). The
+ * coming reading fires at `baseline + bar`, and the 70% stop line bounds it:
+ * above that line native compaction is imminent. Every caller uses this
+ * function, so the trigger's own growth test and the number the popover draws
+ * cannot name different points. A missing baseline is the cold ladder, whose
+ * point is the bar itself. A missing window has no stop line, so the point is
+ * the growth alone. Null only when the bar is unusable.
+ */
+export function t1StoodDownOf(baselineOverPassLine: boolean,
+  baselineFromCompaction: boolean): boolean {
+  // ISSUE-1382: the one decision. A stand-down is a verdict on a pass's own
+  // result — its baseline sat at or over the post-pass line then in force. A
+  // baseline a compaction, a fold or a summary left is a fresh cycle: its
+  // reading is a rebuilt depth, not a pass that overspent, so no line judges it.
+  return baselineOverPassLine && !baselineFromCompaction;
+}
+
+export function t1FireTargetOf(baselineTokens: number | null, thresholdTokens: number | null,
+  windowTokens: number | null): T1FireTarget | null {
+  if (thresholdTokens === null || !Number.isFinite(thresholdTokens) || thresholdTokens <= 0) {
+    return null;
+  }
+  const baseline = baselineTokens !== null && Number.isSafeInteger(baselineTokens)
+    && baselineTokens >= 0 ? baselineTokens : null;
+  const uncapped = (baseline ?? 0) + thresholdTokens;
+  const stop = skipThresholdOf(windowTokens);
+  // ISSUE-1181 minor5: an odd window's half-window bar is fractional. Draw the
+  // point as the first integer at or above it, never as a null line.
+  const at = Math.ceil(stop === null ? uncapped : Math.min(uncapped, stop));
+  return { at, capped: stop !== null && at < uncapped };
+}
+
 /**
  * The single-tier post-pass stop line (the same ruling): the first reading OVER
  * 55% of the host window, which a pass must stay under for an automatic pass to
@@ -146,7 +187,13 @@ export const DEFAULT_TIERED_COMPACTION: TieredCompactionConfig = Object.freeze({
   keepReasoningTurns: 20,
 });
 
-export type BaselineReason = 'pass' | 'post-t1' | 'cold' | null;
+/**
+ * ADR-0129: `post-t2` is the fold's own result. A written tier-2 fold sets no
+ * baseline at the host compaction point — the host bills the next request on
+ * the folded surface, so the fold's measured result is the next boundary's
+ * reading, and that observation is the one this reason names.
+ */
+export type BaselineReason = 'pass' | 'post-t1' | 'post-t2' | 'cold' | null;
 
 export interface TierDecision {
   readonly fired: boolean;
@@ -166,10 +213,11 @@ export interface TierDecision {
      */
     | 'queued-tier-2';
   /**
-   * ADR-0105 decision 1: present only on the at-line stand-down that armed the
-   * tier-2 queue at THIS observation, so the mount journals and persists the
-   * arm without guessing from `tierState`. Every other decision keeps the three
-   * fields it always carried; the key is absent, not false.
+   * ADR-0129 decision 3 retired ADR-0105 decision 1's at-line arm, and this
+   * marker with it: only a tier's own pass result arms the hold, so no
+   * stand-down arms the queue from a reading and no decision carries the key.
+   * It stays in the type because a reader of an older decision still names it
+   * in its comparisons; every decision this build answers leaves it absent.
    */
   readonly t2Armed?: 'tier-line';
 }
@@ -201,12 +249,21 @@ export interface PruneWindowTriggerState {
   /**
    * ADR-0099: a tier-1 pass left the post-pass depth over the T2 line (40% of
    * the window by default; the field keeps its historic `t1Failed45` name), so
-   * tier 2 is queued for the host-compaction hijack point. ADR-0105 adds the
-   * other arming path: an at-line crossing that no boundary can turn into a
-   * tier-1 pass arms it here too. Part of the stored snapshot, so the queue
-   * survives a restart.
+   * tier 2 is queued for the host-compaction hijack point. ADR-0129 decision 3:
+   * that result is the ONLY arm — a bare reading over the line arms nothing.
+   * This stored fact is the hold on the automatic tier-1 trigger. Part of the
+   * stored snapshot, so the queue survives a restart.
    */
   readonly t2Queued?: boolean;
+  /**
+   * ADR-0129 decision 4: the tier-3 summary a written fold still owes. A fold
+   * is written at the host compaction point whether or not the line clears, and
+   * the host bills the next request on the folded surface; the first reading
+   * measured after the fold decides this fact. Over the line it stands and the
+   * summary runs at that boundary; at or under the line the hold is released.
+   * Part of the stored snapshot so a restart cannot lose a fold's verdict.
+   */
+  readonly t3Pending?: boolean;
   /**
    * ADR-0104: the current baseline came from a written T2 fold or T3 summary.
    * While it stands, a below-bar reading is the rebuilt depth, not a new low,
@@ -217,11 +274,11 @@ export interface PruneWindowTriggerState {
    */
   readonly rebuildBaseline?: boolean;
   /**
-   * ISSUE-1180 C1: the current baseline's relation to the host point is already
-   * accounted for — either the baseline was established at or above the point,
-   * or a point that moved below it was armed once. While it stands, an
-   * at/above-point reading does not arm a second time; a point that moves lower
-   * again clears it. Part of the stored snapshot. Absent means false.
+   * ISSUE-1180 C1's lowered-point arm, retired by ADR-0129 decision 3 with the
+   * rest of ADR-0105 decision 1's at-line arm: a reading arms nothing now. The
+   * field stays in the state type so a latch file written before that record
+   * still loads and validates; absent means false, and a restored value is
+   * ignored.
    */
   readonly pointBaselineConsumed?: boolean;
   /**
@@ -233,15 +290,21 @@ export interface PruneWindowTriggerState {
    */
   readonly pointFireConsumed?: boolean;
   /**
-   * ISSUE-1286: the standing baseline is the reading an at-line arm consumed
-   * (ADR-0105 decision 2), not one a pass left. ADR-0050 decision 7's second
-   * stop condition holds only a reading the last pass left, so this baseline
-   * does not hold it: the tier line no longer moves the tier-1 fire point and
-   * tier 1 fires on its own growth (ADR-0112). Every other baseline assignment
-   * clears the mark. Part of the stored snapshot, so a restart keeps the
-   * answer; absent means false (a writer that predates the field).
+   * ISSUE-1286's exemption mark, retired by ADR-0129 decision 3: no baseline is
+   * an arm's baseline any more, so the post-pass stop reads every baseline the
+   * same way and needs no exemption. The field stays in the state type so a
+   * latch file written before that record still loads and validates; absent
+   * means false, and a restored value is ignored.
    */
   readonly lineArmBaseline?: boolean;
+  /**
+   * ISSUE-1351 / ADR-0121 decision 2: the standing baseline was set by a local
+   * estimate, not by a host-billed reading. The two numbers are not on the same
+   * scale, so the first host-billed reading replaces this baseline up or down
+   * instead of only lowering it. Part of the stored snapshot, so a restart
+   * keeps the fact. Absent means false (a latch file written before the field).
+   */
+  readonly baselineFromEstimate?: boolean;
 }
 
 /**
@@ -315,6 +378,13 @@ export class PruneWindowTrigger {
    */
   private baselinePending = false;
   private baselineReason: BaselineReason = null;
+  /**
+   * ISSUE-1351 / ADR-0121 decision 2: the baseline above came from a local
+   * estimate. The mount measures the host's billed prompt and this module's own
+   * tally on two scales, so a baseline one of them set cannot be judged by a
+   * reading on the other; the first host-billed reading takes its place.
+   */
+  private baselineFromEstimate = false;
   private t1Count = 0;
   /**
    * ISSUE-888: the T1 fires counted in `t1Count` whose pass has not reported
@@ -344,25 +414,35 @@ export class PruneWindowTrigger {
    */
   private rebuildBaseline = false;
   /**
-   * ISSUE-1180 C1: true when an at/above-point at-line observation would only
-   * repeat a transition the latch already consumed. `setHostPointTokens` clears
-   * it when the point moves lower under the standing baseline; every baseline
-   * assignment records whether the new baseline already sits at or above the
-   * current point. Persisted, because a restart must not arm the same
-   * lowered-point transition twice.
+   * ISSUE-1382: the baseline in force came from a compaction (a cold boundary
+   * after the harness's own compaction, or a fold at the host point), not from a
+   * pass. The tiered post-pass stop is a verdict on a pass's own result, so it
+   * does not apply to such a baseline: the reading reset, and tier 1 re-arms one
+   * bar above it. Not persisted: a resume starts with the old rule.
    */
-  private pointBaselineConsumed = false;
+  private baselineFromCompaction = false;
   /**
-   * ISSUE-1286: the standing baseline is the reading an at-line arm consumed
-   * (ADR-0105 decision 2), not one a pass left. ADR-0050 decision 7's second
-   * stop condition names "the reading right after the last pass - the
-   * post-removal reading", so an arm's baseline does not hold it: ADR-0112
-   * keeps the tier line out of the tier-1 fire point, and tier 1 fires on its
-   * own growth. Every other baseline assignment clears the mark. Persisted,
-   * because a restart must not turn an arm's baseline back into a pass's;
-   * absent means false, so a record from an older writer reads as before.
+   * ISSUE-1382: whether the baseline in force was measured at or over the
+   * post-pass line in force when it was written. The verdict rides the baseline,
+   * so no later share or line change re-imposes or erases it. A restore, a cold
+   * boundary and a fold result clear it: none of them is a pass's own result.
    */
-  private lineArmBaseline = false;
+  private baselineOverPassLine = false;
+
+  /**
+   * ISSUE-1382: the dock reads this; the trigger reads the same function at its
+   * post-pass stop, so the two cannot disagree.
+   */
+  get t1StoodDown(): boolean {
+    return t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction);
+  }
+  /**
+   * ADR-0129 decision 4: the fold was written at the host compaction point and
+   * the reading measured after it is still over the line, so the tier-3 summary
+   * waits for the mount to run it at that boundary. Cleared by the summary, a
+   * release, a native compaction, a cold boundary and the ladder's reset.
+   */
+  private t3Pending = false;
   /** ADR-0130: the tier-1 bar a pass reads while the window is unknown. */
   private readonly windowlessBarTokens: number | null;
   /** ADR-0130: the post-pass reading that arms the fold while it is unknown. */
@@ -396,6 +476,7 @@ export class PruneWindowTrigger {
     t2Count: number;
     t1Failed45: boolean;
     t2Queued: boolean;
+    t3Pending: boolean;
     baselineReason: BaselineReason;
     /** ADR-0104: present only while a rebuild baseline stands. */
     rebuildBaseline?: boolean;
@@ -405,6 +486,7 @@ export class PruneWindowTrigger {
       t2Count: this.t2Count,
       t1Failed45: this.t1Failed45,
       t2Queued: this.t2Queued,
+      t3Pending: this.t3Pending,
       baselineReason: this.baselineReason,
       ...(this.rebuildBaseline ? { rebuildBaseline: true } : {}),
     };
@@ -417,6 +499,15 @@ export class PruneWindowTrigger {
    */
   get tierTwoQueued(): boolean {
     return this.t2Queued;
+  }
+
+  /**
+   * ADR-0129 decision 4: whether the fold's measured reading was over the line,
+   * so the tier-3 summary is owed. The mount runs it once, at the boundary whose
+   * reading set this fact.
+   */
+  get tierThreePending(): boolean {
+    return this.t3Pending;
   }
 
   /**
@@ -472,12 +563,13 @@ export class PruneWindowTrigger {
 
   /**
    * ADR-0106 decision 2: replace the host compaction point. ADR-0126 took it out
-   * of the tier line and out of the tier-1 growth target, so the point is read
-   * at one place now: the lowered-point arm of the tier-2 queue, whose
-   * `pointBaselineConsumed` mark this setter clears when the point moves under a
-   * standing baseline. The mount recomputes it whenever the window changes (a
-   * model switch, a later catalog resolution) and passes null when its host
-   * config resolves no point; null is "no point", not a guessed fallback.
+   * of the tier line and out of the tier-1 growth target, and ADR-0129 took the
+   * lowered-point arm out with the rest of the at-line arm, so the point is now
+   * a stored number no rule reads: the mount runs the chain when the host's own
+   * probe says this step is at or over it. The mount recomputes it whenever the
+   * window changes (a model switch, a later catalog resolution) and passes null
+   * when its host config resolves no point; null is "no point", not a guessed
+   * fallback.
    * @param tokens - the host point in tokens, or null when none resolves.
    */
   setHostPointTokens(tokens: number | null): void {
@@ -485,26 +577,13 @@ export class PruneWindowTrigger {
       && (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens < 1)) {
       throw new Error('cremator: hostPointTokens must be null or a positive safe integer');
     }
-    const previous = this.hostPointTokens;
-    this.hostPointTokens = tokens;
     /*
-     * ISSUE-1180 C1: a point that moves lower under a standing baseline is the
-     * lowered-point transition. Clear the consumed mark so the next
-     * at/above-point observation arms the tier-2 queue once; the pre-step
-     * resolving the same value every boundary changes nothing. On the first
-     * probe after a restore there is no previous point to compare (the point is
-     * derived and never persisted), so a point at or below the restored baseline
-     * already sits behind it and no transition is armed on the first host row.
-     * ADR-0126: this mark and this arm are about the queue, never about a
-     * tier-1 fire.
+     * ADR-0129 decision 3: the point is stored, and nothing arms from it. The
+     * lowered-point arm (ISSUE-1180 C1) was part of ADR-0105 decision 1's
+     * at-line arm, which that decision retires: a reading over the line in a
+     * round with no tier-1 pass leaves the ladder exactly as it was.
      */
-    if (tokens !== null && this.lastFireUsage !== null && tokens <= this.lastFireUsage) {
-      if (previous === null) {
-        this.pointBaselineConsumed = true;
-      } else if (tokens < previous) {
-        this.pointBaselineConsumed = false;
-      }
-    }
+    this.hostPointTokens = tokens;
   }
 
   /**
@@ -567,17 +646,19 @@ export class PruneWindowTrigger {
    */
   noteColdBoundary(): void {
     this.lastFireUsage = null;
+    this.baselineFromEstimate = false;
     this.belowSinceFire = false;
     this.baselinePending = true;
     this.t1Count = 0;
     this.t2Count = 0;
     this.t1Failed45 = false;
     this.t2Queued = false;
+    // ADR-0129 decision 6: a cold boundary is one of the results that release
+    // the hold, so the tier-3 summary a fold owed is released with it.
+    this.t3Pending = false;
     this.t1FiresPending = 0;
     this.baselineReason = 'cold';
     this.rebuildBaseline = false;
-    this.pointBaselineConsumed = false;
-    this.lineArmBaseline = false;
   }
 
   /** True when a configured bar (explicit or window-derived) arms the latch. */
@@ -716,22 +797,19 @@ export class PruneWindowTrigger {
   }
 
   /**
-   * ISSUE-1180 C1: records `reading` as the baseline and whether that baseline
-   * already sits at or above the current host point. A baseline at or above the
-   * point is not a lowered-point crossing by itself; a point that later moves
-   * under it clears the mark through {@link setHostPointTokens}.
+   * Records `reading` as the baseline. ADR-0129 decision 3: a baseline is just
+   * the depth the ladder measures growth from — no arm mark rides it, because
+   * nothing arms from a reading any more.
    *
-   * ISSUE-1200: an at-rest pass baseline (`atRest`) is not a new crossing of the
-   * point, so it keeps a consumed mark instead of re-arming the queue's arm.
-   * ADR-0126: this mark decides the queue only; no tier-1 fire reads it.
+   * ISSUE-1351: `billed` records the scale the reading came in on. A local
+   * estimate may stand as the baseline (a pass result read before any usage
+   * row), but it is marked as such, so the first host-billed reading replaces
+   * it rather than being lowered against it. A caller with no scale to report
+   * (a written fold's post-splice count) passes a measured reading.
    */
-  private noteBaselineAt(reading: number, atRest = false): void {
+  private noteBaselineAt(reading: number, billed = true): void {
     this.lastFireUsage = reading;
-    // ISSUE-1286: every baseline assignment starts from "a pass left it".
-    // Only the at-line arm below clears the mark again.
-    this.lineArmBaseline = false;
-    this.pointBaselineConsumed = (this.hostPointTokens !== null && reading >= this.hostPointTokens)
-      || (atRest && this.pointBaselineConsumed);
+    this.baselineFromEstimate = !billed;
   }
 
   /**
@@ -758,7 +836,7 @@ export class PruneWindowTrigger {
     if (!this.isTiered) {
       if (this.baselinePending) {
         this.baselinePending = false;
-        this.lastFireUsage = reading;
+        this.noteBaselineAt(reading, billed);
         /*
          * ISSUE-1175 / ADR-0104 decisions 2-3: a reading the cold boundary
          * consumed as its baseline is not an excursion in single-tier mode
@@ -792,7 +870,7 @@ export class PruneWindowTrigger {
         return { fired: false, tier: null, reason: 'no-growth' };
       }
       this.belowSinceFire = false;
-      this.lastFireUsage = reading;
+      this.noteBaselineAt(reading, billed);
       this.rebuildBaseline = false;
       return { fired: true, tier: 't1', reason: 't1' };
     }
@@ -819,54 +897,100 @@ export class PruneWindowTrigger {
     // Step 1: pending post-pass baseline
     if (this.baselinePending) {
       this.baselinePending = false;
-      // ADR-0105/ADR-0106: the deferred reading is a baseline, so it never
-      // fires, but it is also the only observation some crossings get. When it
-      // lands at or above the effective line, arm the tier-2 queue here; no
-      // later boundary can see the crossing a first host reading just skipped
-      // over.
-      const coldBaseline = this.baselineReason === 'cold';
-      const wasQueued = this.t2Queued;
-      const baselineAtLine = tierLine !== null && reading >= tierLine;
-      this.noteBaselineAt(reading, !coldBaseline);
       /*
-       * ISSUE-1175 / ADR-0104 decisions 2-3: a reading the cold boundary
+       * ADR-0129 decision 3: only a tier's own pass result arms the hold and the
+       * next tier. A baseline taken at any other boundary — a cold boundary, a
+       * drop, a pass of another kind, a fold's own result — arms nothing from the
+       * reading, so nothing here writes a queue on a bare at-line reading. What a
+       * measured result CAN do is release a hold the line has cleared (decision
+       * 6), which the two release branches below do.
+       */
+      const coldBaseline = this.baselineReason === 'cold';
+      const postPass = this.baselineReason === 'post-t1';
+      const postFold = this.baselineReason === 'post-t2';
+      /*
+       * ISSUE-1334: a drop (an at-rest removal, a manual forget) removes
+       * content, so its reading is no new high. ADR-0121 decision 2: the
+       * baseline is the lowest billed point since the last fire. A drop step is
+       * therefore judged by the ordinary rule (`lowerBaselineTo`): a
+       * host-billed reading lowers the baseline, a local estimate leaves it.
+       * Only a pass, a fold or a cold boundary resets the baseline to its
+       * own reading. With no baseline yet, the reading is the first one.
+       *
+       * ISSUE-1351 / ADR-0121 decision 2: this is also the step both mounts
+       * consume to re-base a baseline a local estimate set (a pass result read
+       * before any usage row). That baseline is not a billed point and the two
+       * scales are not comparable, so the first host-billed reading REPLACES it
+       * up or down. A billed baseline keeps the drop rule above; an estimate
+       * reading still never becomes the baseline, whatever stands.
+       */
+      const replacesEstimate = billed && this.baselineFromEstimate;
+      if (this.baselineReason !== null || this.lastFireUsage === null || replacesEstimate) {
+        this.noteBaselineAt(reading, billed);
+      } else {
+        this.lowerBaselineTo(reading, billed);
+      }
+      // ISSUE-1382: the post-pass verdict is decided HERE, once, against the
+      // post-pass line in force at this reading, and kept on the baseline it
+      // judges. A later bar, share or line change moves the growth point and the
+      // stop line; it does not re-judge a baseline that was already measured
+      // (lowering it under the measured baseline would put the ladder down for
+      // the rest of the session, promising a fire no reading can reach).
+      this.baselineOverPassLine = softLine === null
+        ? false : reading >= softLine;
+      /*
+      * ISSUE-1175 / ADR-0104 decisions 2-3: a reading the cold boundary
        * consumed as its baseline is not an excursion, even below the bar. The
        * cold baseline becomes the rebuilt depth, so a later below-bar read is
-       * no new low and the next fire is baseline + effective bar.
+       * no new low and the next fire is baseline + effective bar. ADR-0129: a
+       * fold's measured result is the rebuilt depth too — the fold removed
+       * content, so a lower reading is where the LADDER stands, not a dip.
        */
+      if (coldBaseline || postFold) this.rebuildBaseline = true;
       this.belowSinceFire = this.rebuildBaseline || coldBaseline ? false : reading < bar;
-      if (this.baselineReason === 'post-t1' && softLine !== null) {
+      /*
+       * ISSUE-1382: the post-pass stop below is a verdict on a PASS result, so
+       * it must follow the result that set the baseline in force, never the line
+       * as it stands now. A compaction (the harness's own, or the fold at the
+       * host point) resets the reading: the cycle restarts, and the baseline it
+       * leaves is judged by growth alone. A pass clears the exemption, because
+       * its own result is the verdict.
+       */
+      if (coldBaseline || postFold) this.baselineFromCompaction = true;
+      if (postPass) this.baselineFromCompaction = false;
+      if (postPass && softLine !== null) {
         // ADR-0099: the latest tier-1 pass decides the queue. A post-pass
         // reading over 40% queues tier 2 for the host-compaction hijack point;
         // a pass that brought the depth back to 40% or below clears the queue
         // the previous pass armed, because the premise ("the previous tier-1
         // trigger failed to bring the depth down to 40%") no longer holds.
-        // ADR-0105 decision 2 / ISSUE-1180 C3: the consumed post-pass baseline
-        // at or above the line is not itself a crossing, so the queue follows
-        // the 40% test only; the line arm is charged when the line is crossed,
-        // not when the pass baseline happens to land over it.
+        // ADR-0129 decision 3: this is the ONE arm — a pass result over the line.
         this.t1Failed45 = reading >= softLine;
-        // ADR-0099 decision 10: the total the pass left decides the rung. The
-        // host point is where the hijack may run and never a reason to arm the
-        // queue, so a post-pass depth at or above it arms nothing on its own; a
-        // pass that leaves the depth at or below the share clears the queue.
         this.t2Queued = this.t1Failed45;
-      } else if (baselineAtLine) {
-        // No tier-1 pass ran, so `t1Failed45` is untouched; the baseline is the
-        // first at-line reading of the cycle and arms the hijack.
-        this.t2Queued = true;
+        // ADR-0129 decision 6: a pass result at or under the line releases any
+        // hold a fold left standing; the hold is this pass's own result now.
+        if (!this.t1Failed45) this.t3Pending = false;
+      } else if (postFold && softLine !== null) {
+        /*
+         * ADR-0129 decisions 4-6: the fold was written at the host compaction
+         * point and the host billed this reading on the folded surface, so THIS
+         * is the fold's measured result. It is the only reading that may buy the
+         * paid tier-3 summary, and the only one that may release the hold: at or
+         * under the line the hold is released and tier 1 fires one bar above this
+         * baseline, over it the summary waits for the mount at this boundary.
+         */
+        this.t3Pending = reading >= softLine;
+        this.t2Queued = this.t3Pending;
+        this.t1Failed45 = false;
+      } else if (softLine !== null && reading < softLine) {
+        // ADR-0129 decision 6: whatever clears the line releases the hold — a
+        // summary's result, a resumed baseline under the line, a drop.
+        this.t2Queued = false;
+        this.t1Failed45 = false;
+        this.t3Pending = false;
       }
       this.baselineReason = null;
-      if (coldBaseline) this.rebuildBaseline = true;
-      return {
-        fired: false,
-        tier: null,
-        reason: 'baseline',
-        // ADR-0105 decision 1: the marker names a queue that started here.
-        // The post-T1 branch can leave `t2Queued` false on an at-line baseline,
-        // so the flag, not the geometry, decides the marker.
-        ...(baselineAtLine && this.t2Queued && !wasQueued ? { t2Armed: 'tier-line' as const } : {}),
-      };
+      return { fired: false, tier: null, reason: 'baseline' };
     }
 
     /**
@@ -884,7 +1008,8 @@ export class PruneWindowTrigger {
      * does not pass through here: it runs a pass because a person asked for one,
      * not because a reading crossed a line.
      */
-    const foldHoldsFire = this.policyStopAutoNearCompaction && this.t2Queued;
+    const foldHoldsFire = this.policyStopAutoNearCompaction
+      && (this.t2Queued || this.t3Pending);
 
     // ADR-0121: the baseline is the lowest host-billed point the context reached
     // since the last fire, so a reading under it brings it down and the next fire
@@ -917,62 +1042,28 @@ export class PruneWindowTrigger {
         this.t1Count += 1;
         this.t1FiresPending += 1;
         this.belowSinceFire = false;
-        this.noteBaselineAt(reading);
+        this.noteBaselineAt(reading, billed);
         this.rebuildBaseline = false;
         return { fired: true, tier: 't1', reason: 't1-tier-line' };
       }
       /**
-       * ADR-0105 decision 1: a step can jump from below the bar past the line,
-       * so no boundary below sees the crossing and no completed tier-1 pass can
-       * queue tier 2 for the hijack point. The stand-down arms the queue itself,
-       * once per crossing: the arm keeps the reading as the baseline, so a retry
-       * or a same-depth boundary does not arm again while a crossing from below
-       * the line, a below-bar excursion or a full bar of growth does. A baseline
-       * below the line is itself the crossing (a first host reading, or a depth
-       * this cycle has not passed), so the arm does not wait for one bar of
-       * growth the jump already skipped. `t1Failed45` stays false and no tier
-       * counter moves — no tier-1 pass ran here.
+       * ADR-0129 decision 3: a bare reading over the line arms nothing. It is
+       * the context growing, and tier 1 keeps the trigger ADR-0121 and ADR-0126
+       * decision 2 give it — its own bar of growth — so this branch only declines
+       * to fire UNDER that growth point. It writes no baseline, moves no counter
+       * and carries no `t2Armed` marker. A reading above the growth point falls
+       * through to the ordinary fire below; with no baseline at all the ladder
+       * has no growth point yet and the crossing is that fire.
        *
-       * ISSUE-1180 C1: a host point that routing moved below the standing
-       * baseline is the same kind of crossing. The surface is already at or
-       * over the point, so the pre-step cannot leave it stood down with an
-       * empty queue. The arm consumes the transition once; a same-depth retry
-       * does not arm again, while a below-bar excursion, a baseline below the
-       * line or a full bar of growth still does.
+       * ADR-0129 also retires ADR-0105 decision 1's at-line arm, ISSUE-1180 C1's
+       * lowered-point arm and ISSUE-1286's `lineArmBaseline`: a hold comes from a
+       * pass result and from nothing else.
        */
-      const crossedLine = this.lastFireUsage === null
-        || this.lastFireUsage < tierLine;
-      const grewByBar = this.lastFireUsage !== null
-        && reading >= this.lastFireUsage + bar;
-      const loweredPoint = this.hostPointTokens !== null && this.lastFireUsage !== null
-        && this.lastFireUsage >= this.hostPointTokens
-        && reading >= this.hostPointTokens
-        && !this.pointBaselineConsumed;
-      // ISSUE-1200 / ISSUE-1286: the ordinary growth fire must be reachable
-      // here; the arm stands down only while the reading is under
-      // `baseline + bar` or at or over the 70% stop line. ADR-0126: no host-point
-      // latch sits in this branch either.
-      const latchGrowth = this.lastFireUsage !== null
-        && reading >= this.lastFireUsage + bar
+      const lineTarget = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens);
+      const latchGrowth = this.lastFireUsage !== null && lineTarget !== null
+        && reading >= lineTarget.at
         && (stopLine === null || reading < stopLine);
-      if (!latchGrowth) {
-        if (!this.t2Queued
-          && (this.belowSinceFire || crossedLine || grewByBar || loweredPoint)) {
-          this.t2Queued = true;
-          this.noteBaselineAt(reading);
-          /*
-           * ISSUE-1286: this reading is one an arm consumed, not one a pass
-           * left, so the tiered post-pass stop below does not hold it
-           * (ADR-0050 decision 7 names "the reading right after the last
-           * pass"). ADR-0112: the line no longer moves the tier-1 fire point,
-           * so this baseline only queues tier 2 and tier 1 fires on its own
-           * growth from here. ADR-0126 retired the host-point cap latch, so no
-           * host-point mark holds a later fire.
-           */
-          this.lineArmBaseline = true;
-          this.belowSinceFire = false;
-          return { fired: false, tier: null, reason: 'stood-down', t2Armed: 'tier-line' };
-        }
+      if (!latchGrowth && this.lastFireUsage !== null) {
         return { fired: false, tier: null, reason: 'stood-down' };
       }
     }
@@ -994,13 +1085,22 @@ export class PruneWindowTrigger {
     if (stopLine !== null && reading >= stopLine) {
       return { fired: false, tier: null, reason: 'stood-down' };
     }
-    if (!this.belowSinceFire && this.lastFireUsage !== null
-      && softLine !== null && this.lastFireUsage >= softLine
-      // ISSUE-1286: an arm's baseline is not "the reading right after the last
-      // pass" (ADR-0050 decision 7), so this stop does not hold it; tier 1
-      // fires on its own growth (ADR-0112). Every pass, splice, cold boundary
-      // and fire baseline still holds it.
-      && !this.lineArmBaseline) {
+    /*
+     * The post-pass stop reads the ARM the pass result stamped, not the live
+     * line against the live baseline. A pass whose post-pass reading was over
+     * the line set `t1Failed45` at that moment, and that fact is the hold; a
+     * cold boundary, a fold's result and a reading at or under the line all
+     * clear it, so the ladder re-arms where a compaction reset the surface. The
+     * old test recomputed `lastFireUsage >= softLine` at every boundary, so
+     * lowering `t2PostPassRatio` under an already-measured baseline put the
+     * ladder down for the rest of the session: no reading ever went below the
+     * bar again, no excursion could clear it, and the popover kept drawing a
+     * fire that could not happen (live session of 2026-12-10: baseline 112,507
+     * against a 100,001 line, target 172,507, stood down from 17:18:43 on).
+     */
+    if (!this.belowSinceFire
+      && t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction)
+      && this.lastFireUsage !== null) {
       return { fired: false, tier: null, reason: 'stood-down' };
     }
     /*
@@ -1012,9 +1112,8 @@ export class PruneWindowTrigger {
      */
     // ADR-0121: growth is the only fire route; the excursion mark no longer
     // skips this test, it lowered the baseline above instead.
-    if (this.lastFireUsage !== null
-      && reading < Math.min(this.lastFireUsage + bar,
-        stopLine ?? Number.POSITIVE_INFINITY)) {
+    const fire = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens);
+    if (this.lastFireUsage !== null && fire !== null && reading < fire.at) {
       return { fired: false, tier: null, reason: 'no-growth' };
     }
 
@@ -1023,7 +1122,7 @@ export class PruneWindowTrigger {
     // ADR-0129: with the option on, an armed fold holds this fire too.
     if (foldHoldsFire) return { fired: false, tier: null, reason: 'queued-tier-2' };
     this.belowSinceFire = false;
-    this.noteBaselineAt(reading);
+    this.noteBaselineAt(reading, billed);
     this.rebuildBaseline = false;
     this.t1Count += 1;
     this.t1FiresPending += 1;
@@ -1050,7 +1149,12 @@ export class PruneWindowTrigger {
    */
   private lowerBaselineTo(reading: number, billed: boolean): void {
     if (!billed || this.lastFireUsage === null) return;
-    if (reading < this.lastFireUsage) this.lastFireUsage = reading;
+    if (reading < this.lastFireUsage) {
+      this.lastFireUsage = reading;
+      // ISSUE-1351: a billed reading is a measured point, so an estimate mark
+      // does not survive it.
+      this.baselineFromEstimate = false;
+    }
   }
 
   /**
@@ -1107,6 +1211,11 @@ export class PruneWindowTrigger {
     this.rebuildBaseline = true;
     this.baselinePending = false;
     this.baselineReason = null;
+    // ISSUE-1382: the summary removed content, so its result is a fresh cycle,
+    // not a pass that overspent. No line in force later can stand it down.
+    this.baselineFromCompaction = true;
+    // ISSUE-1382: the summary spent the hold, so the dock reads armed.
+    this.t1Failed45 = false;
     return true;
   }
 
@@ -1130,18 +1239,23 @@ export class PruneWindowTrigger {
   }
 
   /**
-   * ADR-0099: a queued tier-2 fold was written at the hijack point. The queue
-   * and the T2-line miss are consumed, the tier-2 counter records the pass, and the
-   * post-splice reading becomes the baseline immediately — the same shape as
-   * {@link noteTierSpliceCompleted}, which a non-queued splice uses. `true`
-   * means the reading became the baseline; an invalid reading or a latch with
-   * no bar stores nothing and answers `false`.
+   * ADR-0099: a tier-2 fold was written at the host compaction point. The queue
+   * and the T2-line miss are spent, the tier-2 counter records the pass, and the
+   * fold's own result is deferred to the next observation: ADR-0129 decision 5
+   * makes the measured reading the only judge, and no reading has been billed on
+   * the folded surface yet. That observation takes the `post-t2` baseline, which
+   * decides the owed tier-3 summary and releases the hold at or under the line.
+   *
+   * Nothing is stored here, so no priced projection can become a baseline: the
+   * estimate of the fold's span and of its replacement is a different quantity
+   * from the host's billed reading (ADR-0129 decision 5).
    */
-  noteT2FoldCompleted(postSpliceTokens: number): boolean {
+  noteT2FoldCompleted(): void {
     this.t2Queued = false;
     this.t1Failed45 = false;
     this.t2Count += 1;
-    return this.noteTierSpliceCompleted(postSpliceTokens);
+    this.baselinePending = true;
+    this.baselineReason = 'post-t2';
   }
 
   /**
@@ -1158,6 +1272,9 @@ export class PruneWindowTrigger {
     this.t2Count = 0;
     this.t1Failed45 = false;
     this.t2Queued = false;
+    // ADR-0129 decision 4: the owed summary is spent before the paid call, so a
+    // restart cannot buy it twice.
+    this.t3Pending = false;
     this.t1FiresPending = 0;
     this.baselineReason = null;
   }
@@ -1178,7 +1295,7 @@ export class PruneWindowTrigger {
   notePassSkipped(): void {
     if (this.threshold === null) return;
     this.lastFireUsage = null;
-    this.pointBaselineConsumed = false;
+    this.baselineFromEstimate = false;
     /**
      * ISSUE-888: a fire that reaches here counted its crossing in `t1Count`,
      * but no pass ran, so the count was never a pass. Give it back — only a
@@ -1231,16 +1348,16 @@ export class PruneWindowTrigger {
   private resetLadder(): void {
     this.baselinePending = false;
     this.lastFireUsage = null;
+    this.baselineFromEstimate = false;
     this.belowSinceFire = false;
     this.t1Count = 0;
     this.t2Count = 0;
     this.t1Failed45 = false;
     this.t2Queued = false;
+    this.t3Pending = false;
     this.t1FiresPending = 0;
     this.baselineReason = null;
     this.rebuildBaseline = false;
-    this.pointBaselineConsumed = false;
-    this.lineArmBaseline = false;
   }
 
   /**
@@ -1255,6 +1372,7 @@ export class PruneWindowTrigger {
         belowSinceFire: this.belowSinceFire,
         baselinePending: this.baselinePending,
         ...(this.rebuildBaseline ? { rebuildBaseline: true } : {}),
+        ...(this.baselineFromEstimate ? { baselineFromEstimate: true } : {}),
       };
     }
     return {
@@ -1267,9 +1385,8 @@ export class PruneWindowTrigger {
       t1Failed45: this.t1Failed45,
       t2Queued: this.t2Queued,
       ...(this.rebuildBaseline ? { rebuildBaseline: true } : {}),
-      ...(this.pointBaselineConsumed ? { pointBaselineConsumed: true } : {}),
-
-      ...(this.lineArmBaseline ? { lineArmBaseline: true } : {}),
+      ...(this.t3Pending ? { t3Pending: true } : {}),
+      ...(this.baselineFromEstimate ? { baselineFromEstimate: true } : {}),
     };
   }
 
@@ -1293,6 +1410,8 @@ export class PruneWindowTrigger {
       pointBaselineConsumed,
       pointFireConsumed,
       lineArmBaseline,
+      t3Pending,
+      baselineFromEstimate,
     } = state;
     if (lastFireUsage !== null
       && (typeof lastFireUsage !== 'number' || !Number.isSafeInteger(lastFireUsage)
@@ -1307,9 +1426,11 @@ export class PruneWindowTrigger {
       throw new Error('cremator: trigger state baselinePending must be a boolean');
     }
     if (baselineReason !== undefined && baselineReason !== null
-      && baselineReason !== 'pass' && baselineReason !== 'post-t1' && baselineReason !== 'cold') {
+      && baselineReason !== 'pass' && baselineReason !== 'post-t1'
+      && baselineReason !== 'post-t2' && baselineReason !== 'cold') {
       throw new Error(
-        'cremator: trigger state baselineReason must be null, "pass", "post-t1", or "cold"');
+        'cremator: trigger state baselineReason must be null, "pass", "post-t1", '
+        + '"post-t2", or "cold"');
     }
     if (t1Count !== undefined
       && (typeof t1Count !== 'number' || !Number.isSafeInteger(t1Count) || t1Count < 0)) {
@@ -1339,16 +1460,30 @@ export class PruneWindowTrigger {
     if (lineArmBaseline !== undefined && typeof lineArmBaseline !== 'boolean') {
       throw new Error('cremator: trigger state lineArmBaseline must be a boolean');
     }
+    if (t3Pending !== undefined && typeof t3Pending !== 'boolean') {
+      throw new Error('cremator: trigger state t3Pending must be a boolean');
+    }
+    if (baselineFromEstimate !== undefined && typeof baselineFromEstimate !== 'boolean') {
+      throw new Error('cremator: trigger state baselineFromEstimate must be a boolean');
+    }
     this.lastFireUsage = lastFireUsage;
+    // ISSUE-1351: absent means the baseline is a billed one, which keeps the
+    // ISSUE-1334 drop rule in force for a latch written before this field.
+    this.baselineFromEstimate = baselineFromEstimate ?? false;
+    // ISSUE-1382: the verdict rides the baseline, so a resumed latch takes the
+    // one that was stored with it. `t1Failed45` IS that verdict — the last pass
+    // left the depth over its line — so a restart re-judges nothing.
+    this.baselineFromCompaction = false;
     // ADR-0104: the mark keeps the excursion mark clear while it stands, so a
     // stored pair that contradicts that rule normalizes to the no-excursion side.
     this.belowSinceFire = rebuildBaseline === true ? false : belowSinceFire;
     this.rebuildBaseline = rebuildBaseline ?? false;
-    this.pointBaselineConsumed = pointBaselineConsumed ?? false;
-    this.lineArmBaseline = lineArmBaseline ?? false;
     // ADR-0126: a restored `pointFireConsumed` is validated above and then
     // ignored; no fire reads it any more, so an older latch restores at the
-    // behaviour this build has.
+    // behaviour this build has. ADR-0129 decision 3 retires
+    // `pointBaselineConsumed` and `lineArmBaseline` the same way: both are
+    // validated by name above and neither is stored, because nothing arms from a
+    // reading any more.
     this.baselinePending = baselinePending;
     this.baselineReason = baselineReason ?? null;
     this.t1Count = t1Count ?? 0;
@@ -1371,5 +1506,26 @@ export class PruneWindowTrigger {
      * snapshot) restores as not queued exactly as the explicit field says.
      */
     if (t2Queued === false) this.t1Failed45 = false;
+    this.t3Pending = t3Pending ?? false;
+    /**
+     * ADR-0129 decision 6: a resumed latch must not hold tier 1 on a baseline
+     * the line has cleared. A stored queue whose carried baseline is at or under
+     * the line is a hold no result of this build can have armed — the pass that
+     * armed it left that reading, and this build only arms on a reading over the
+     * line — so the restore releases it here. Tier 1 then fires one bar above
+     * that carried baseline like any other cleared hold.
+     */
+    const line = this.t2SoftLine;
+    if (this.lastFireUsage !== null && line !== null && this.lastFireUsage < line) {
+      this.t2Queued = false;
+      this.t1Failed45 = false;
+      this.t3Pending = false;
+    }
+    // ISSUE-1382: the verdict rides the baseline, so a resumed latch takes the
+    // one stored with it — derived after every normalisation above, because a
+    // cleared hold means no verdict stands. A later share or line change does
+    // not re-judge it; only a new baseline does.
+    this.baselineOverPassLine = this.t1Failed45;
+    this.baselineFromCompaction = false;
   }
 }

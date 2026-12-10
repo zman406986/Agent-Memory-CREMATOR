@@ -884,6 +884,12 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
   // restores with the stop it always had.
   const lineArmBaseline = value['lineArmBaseline'];
   if (lineArmBaseline !== undefined && typeof lineArmBaseline !== 'boolean') return null;
+  // ISSUE-1351: whether the standing baseline came from a local estimate.
+  // Absent means false, so a mount state written before the field restores with
+  // the drop rule its baseline was measured under.
+  const baselineFromEstimate = value['baselineFromEstimate'];
+  if (baselineFromEstimate !== undefined
+    && typeof baselineFromEstimate !== 'boolean') return null;
   return {
     lastFireUsage,
     belowSinceFire,
@@ -900,6 +906,7 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
     ...(pointBaselineConsumed === true ? { pointBaselineConsumed: true } : {}),
     ...(pointFireConsumed === true ? { pointFireConsumed: true } : {}),
     ...(lineArmBaseline === true ? { lineArmBaseline: true } : {}),
+    ...(baselineFromEstimate === true ? { baselineFromEstimate: true } : {}),
   };
 }
 

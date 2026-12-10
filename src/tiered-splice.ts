@@ -131,6 +131,67 @@ function charHeuristic(value: unknown): number {
   return Math.ceil(serialized.length / 4);
 }
 
+/**
+ * The counter that prices a splice, applied to one session row (ISSUE-1310):
+ * the host's meter over the message the host derives from the row when both
+ * exist, the character heuristic over the row otherwise. `quoteTieredSpan`
+ * sums it over the shadowed span, and a fold's quote sums the same function
+ * over the rows kept after the span, so the fold's price and its kept tail
+ * are counted by one counter. A row the host cannot turn into a message
+ * counts 0 there, exactly as it does in the span.
+ */
+export function rowTokensOf(
+  session: Pick<TieredSpliceSession, 'deriveEventMessage'>,
+  estimateMessage: ((msg: unknown) => number) | undefined,
+  event: unknown,
+): number {
+  if (typeof estimateMessage === 'function' && typeof session.deriveEventMessage === 'function') {
+    const pricedMessage = session.deriveEventMessage(event);
+    if (pricedMessage === null || pricedMessage === undefined) return 0;
+    return estimateMessage(withoutByteFacts(pricedMessage));
+  }
+  return charHeuristic(event);
+}
+
+/** Which counter gave a fold's chat its number. */
+export type FoldedChatCountSource = 'host-meter' | 'chars-over-four';
+
+/** The depth of the whole chat behind one fold, and the counter that gave it. */
+export interface FoldedChatCount {
+  readonly tokens: number;
+  readonly source: FoldedChatCountSource;
+}
+
+/**
+ * Count the whole chat behind a fold (ISSUE-1310): the fold's own text,
+ * already priced by its quote, plus every row the cut keeps after it, each
+ * by the same counter that priced the fold's span (`rowTokensOf`). It is
+ * called while the fold is priced, so the card has its number at once and
+ * waits for no host reading. The density is uncalibrated: the host's meter
+ * over each row's message when the host gives one, else one token per four
+ * characters of the row. Kept small and named apart so the card can switch
+ * to a calibrated per-type count without rewriting the card.
+ */
+export function countFoldedChat(input: {
+  readonly session: TieredSpliceSession;
+  readonly estimateMessage: ((msg: unknown) => number) | undefined;
+  readonly foldTokens: number;
+  readonly keptSeqs: readonly number[];
+}): FoldedChatCount {
+  const { session, estimateMessage, foldTokens, keptSeqs } = input;
+  const source: FoldedChatCountSource =
+    typeof estimateMessage === 'function' && typeof session.deriveEventMessage === 'function'
+      ? 'host-meter'
+      : 'chars-over-four';
+  let tokens = foldTokens;
+  for (const seq of keptSeqs) {
+    const event = session.eventAt?.(seq);
+    if (event === undefined) continue;
+    tokens += rowTokensOf(session, estimateMessage, event);
+  }
+  return { tokens, source };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -277,14 +338,7 @@ export function quoteTieredSpan(input: TieredSpliceInput): TieredSpliceQuote {
   for (const seq of input.shadowedSeqs) {
     const event = session.eventAt?.(seq);
     if (event === undefined) continue;
-    if (useHostEstimator) {
-      const pricedMessage = session.deriveEventMessage!(event);
-      if (pricedMessage !== null && pricedMessage !== undefined) {
-        shadowedTokenCount += estimateMessage!(withoutByteFacts(pricedMessage));
-      }
-    } else {
-      shadowedTokenCount += charHeuristic(event);
-    }
+    shadowedTokenCount += rowTokensOf(session, estimateMessage, event);
 
     const byteMessage = shadowedMessageOf(session, event);
     const text = contentTextOf(byteMessage);

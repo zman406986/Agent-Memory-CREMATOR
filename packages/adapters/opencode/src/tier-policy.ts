@@ -11,6 +11,8 @@
  * today's mount behavior.
  */
 
+import type { OpencodeModelSettingsEntry } from './tier-config.js';
+
 /** What one session stores. Every field may defer to the mount. */
 export interface OpencodeSessionPolicy {
   /** The auto-prune switch; null keeps the mount's `enabled`. */
@@ -377,14 +379,32 @@ export function overridesOf(
   policy: OpencodeSessionPolicy,
   windowTokens: number | null,
   mount: OpencodePolicyMount | null,
+  /** ISSUE-1375 / ADR-0140: the model's own entry, read between the session
+   * record and the mount's config. */
+  modelEntry: OpencodeModelSettingsEntry | null = null,
 ): OpencodePolicyOverrides | null {
-  if (isEmptyPolicy(policy)) return null;
+  if (isEmptyPolicy(policy) && modelEntry === null) return null;
   const window = usableWindow(windowTokens);
+  let modelTokens: number | null = null;
+  // A session's own bar is the first layer: when it names one, the entry's
+  // size is inert and is neither used nor refused (ISSUE-1375).
+  if (modelEntry !== null && policy.t1Percent === null) {
+    if (modelEntry.t1Percent !== undefined) {
+      modelTokens = window === null ? modelEntry.t1Tokens ?? null
+        : tokensOfPercent(modelEntry.t1Percent, window);
+    } else if (modelEntry.t1Tokens !== undefined) {
+      modelTokens = modelEntry.t1Tokens;
+    }
+  }
+  if (modelTokens !== null && window !== null && modelTokens > window) {
+    throw new Error(`cremator: the model's T1 bar ${String(modelTokens)} is above its`
+      + ` context window ${String(window)}; a bar above the window can never fire`);
+  }
   return {
-    enabled: policy.autoPrune ?? mount?.enabled ?? true,
-    t1Tokens: policy.t1Percent === null || window === null
-      ? null
-      : tokensOfPercent(policy.t1Percent, window),
+    enabled: policy.autoPrune ?? modelEntry?.enabled ?? mount?.enabled ?? true,
+    t1Tokens: policy.t1Percent !== null && window !== null
+      ? tokensOfPercent(policy.t1Percent, window)
+      : modelTokens,
     t2PostPassRatio: policy.t2Percent === null ? null : policy.t2Percent / 100,
     tierLineRatio: policy.t3Percent === null ? null : policy.t3Percent / 100,
     // ADR-0129: on when neither the session nor the defaults name it, the same

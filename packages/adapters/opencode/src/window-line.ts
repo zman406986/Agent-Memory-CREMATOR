@@ -2,8 +2,9 @@
  * The landed record's per-unit line fields (ISSUE-755).
  *
  * The `units` array a `window-applied` or `window-unchanged` line carries —
- * the reader's contract. Its own module with no imports at runtime, so a
- * plain-node reader — no tsconfig paths, no built core — can
+ * the bench reader's contract (`dev/bench/opencode-run.mjs`,
+ * `windowLaneRecordOf`). Its own module with no imports at runtime, so the
+ * bench reader's test — plain node, no tsconfig paths, no built core — can
  * feed a journal written by the adapter's own line writer instead of a
  * hand-written fixture of the line. `plugin.ts` composes it into the landed
  * journal call; `window.ts`'s build owns where each receipt byte length comes
@@ -20,7 +21,8 @@ export interface WindowLandedUnit {
   /**
    * The byte length of the receipt line the unit left in the record's window.
    * Absent when the unit was banked after that window was built, so no receipt
-   * of its own stands anywhere: the reader counts it unmeasured, never zero.
+   * of its own stands anywhere: the bench reader counts it unmeasured, never
+   * zero (`dev/bench/opencode-run.mjs` `windowLaneRecordOf`).
    */
   readonly receiptBytes?: number;
   readonly recallId: string;

@@ -83,7 +83,17 @@
       option: 'stop auto trigger if nearing compaction',
       // The row that says the fold is due and where it runs (ADR-0129).
       foldArmed: 'Fold due; runs at the compaction point',
-      foldArmedNextT1: 'Fold due; runs at the next T1 point'
+      foldArmedNextT1: 'Fold due; runs at the next T1 point',
+      // ISSUE-1382: tier 1 is stood down, so no next fire is drawn.
+      t1StoodDown: 'Tier 1 is stood down; the fold runs at the compaction point',
+      // ISSUE-1375 / ADR-0140: the model's automatic chain is off, so no
+      // automatic pass and no fold run; the line says just that.
+      t1AutoOff: 'Automatic cremate is off for this model',
+      // ISSUE-1377: a saved bar above the context window is shown, not clamped.
+      barAboveWindow: 'T1 bar is above the context window, so automatic tier 1 cannot fire',
+      // ADR-0139 decision 5: the one word that marks a count drawn on the
+      // default window while the model's own window is not known yet.
+      windowDefault: 'default'
     },
     zh: {
       t1: { prefix: '增量每 >', suffix: '时触发 T1 自动焚化' },
@@ -91,7 +101,11 @@
       t3: { prefix: '当T2结果 >', suffix: '时触发 T3 压缩古早内容' },
       option: '接近压缩点时停止自动触发',
       foldArmed: '折叠已排队；将在压缩点执行',
-      foldArmedNextT1: '折叠已排队；将在下一个 T1 点执行'
+      foldArmedNextT1: '折叠已排队；将在下一个 T1 点执行',
+      t1StoodDown: 'T1 已停用；折叠将在压缩点执行',
+      t1AutoOff: '该模型已关闭自动焚化',
+      barAboveWindow: 'T1 增量高于上下文窗口，自动 T1 不会触发',
+      windowDefault: '默认'
     }
   };
   function menuLanguage() {
@@ -128,6 +142,8 @@
   // reports for this line; when the slider still shows the server's own
   // percentage, that count is the label, so a rounded percent cannot name a
   // different bar than the trigger fires at.
+  // ADR-0139 decision 5: while the mount says the window is not known, the row
+  // draws its count on the default window and marks it with the one word.
   function tokensLabel(windowTokens, percent, key, exactTokens) {
     if (typeof exactTokens === 'number' && isFinite(exactTokens) && exactTokens > 0) {
       var exactK = Math.round(exactTokens / 1000);
@@ -164,6 +180,9 @@
       var effective = payload.effective;
       if (!effective || typeof effective !== 'object') return null;
       var stored = payload.policy && typeof payload.policy === 'object' ? payload.policy : {};
+      // ISSUE-1375: which layer runs. A subagent with the override on runs the
+      // parent's settings, so its own stored T1 is not the number on screen.
+      var settingsSource = payload.settingsSource === 'parent' ? 'parent' : 'session';
       var trigger = payload.trigger && typeof payload.trigger === 'object' ? payload.trigger : {};
       var windowTokens = typeof payload.windowTokens === 'number'
         && isFinite(payload.windowTokens) && payload.windowTokens > 0 ? payload.windowTokens : null;
@@ -195,14 +214,39 @@
       // ADR-0112 removed the tier-line clamp, so the route's effective block is
       // that same value, not a lowered one. With no stored ratio the route
       // reports the bar it used (`t1BarTokens`).
-      var storedT1Percent = percentOfStored(stored.t1TriggerRatio);
-      var storedT2Percent = percentOfStored(stored.t2PostPassRatio);
-      var storedT3Percent = percentOfStored(stored.tierLineRatio);
+      var storedT1Percent = settingsSource === 'parent' ? null
+        : percentOfStored(stored.t1TriggerRatio);
+      // ISSUE-1375: a subagent with the override on runs the parent's file, so
+      // no tier row may read the child's own stored shares.
+      var storedT2Percent = settingsSource === 'parent' ? null
+        : percentOfStored(stored.t2PostPassRatio);
+      var storedT3Percent = settingsSource === 'parent' ? null
+        : percentOfStored(stored.tierLineRatio);
       var t1BarTokens = countOf(payload.t1BarTokens);
       var t1BarPercent = t1BarTokens !== null && windowTokens !== null
         ? clampPercent((t1BarTokens / windowTokens) * 100, SLIDER_MAX) : null;
+      // ADR-0139 decision 5: the mount writes `windowKnown: false` with the
+      // default window (`defaultWindowTokens`) while the model's own window is
+      // not known yet, which is the step after a mount or a model switch. The
+      // rows then draw their counts on the default window and mark each one,
+      // and no next fire is drawn. A number the endpoint answers that is not
+      // the default is the model's own window, so it is shown as before. An
+      // older mount's answer carries neither field and reads as before.
+      var defaultWindowTokens = countOf(trigger.defaultWindowTokens);
+      var windowKnown = trigger.windowKnown !== false
+        || (windowTokens !== null && windowTokens !== defaultWindowTokens);
+      var shownWindowTokens = windowTokens !== null ? windowTokens
+        : (windowKnown ? null : defaultWindowTokens);
       return {
-        windowTokens: windowTokens,
+        // The window the rows draw their counts on: the model's own, else the
+        // default while it is not known.
+        windowTokens: shownWindowTokens,
+        // ISSUE-1387: the saved tier-1 bar, as the route reports it. The note
+        // for a bar above the window reads it beside `windowTokens`; the view
+        // never carried it, so that note (ISSUE-1377) never drew.
+        t1BarTokens: t1BarTokens,
+        // ADR-0139 decision 5: false while the model's own window is not known.
+        windowKnown: windowKnown,
         tiered: tiered,
         enabled: effective.enabled !== false,
         // A session-stored T1 keeps its own value even above a lower tier
@@ -235,7 +279,11 @@
         // Which controls the session's own policy file overrides, so the menu
         // can name a stored value instead of showing config as if it were
         // stored (ISSUE-939). An absolute tier-1 bar is a stored T1 rule too.
-        stored: {
+        // ISSUE-1375: with the override on, the child's own file is not in
+        // force, so no row marks a value as stored for it.
+        stored: settingsSource === 'parent' ? {
+          auto: false, t1: false, t2: false, t3: false, stopNear: false
+        } : {
           auto: stored.enabled !== undefined,
           t1: stored.t1TriggerRatio !== undefined || stored.pruneThresholdTokens !== undefined,
           t2: stored.t2PostPassRatio !== undefined,
@@ -245,7 +293,9 @@
         // The stored ratio, shown as a marker on the row. ADR-0112 removed the
         // caps, so this is the same share the row now shows as active. A stored
         // absolute T1 bar has no percentage to name.
-        storedPercent: {
+        storedPercent: settingsSource === 'parent' ? {
+          t1: null, t2: null, t3: null
+        } : {
           t1: percentOfStored(stored.t1TriggerRatio),
           t2: percentOfStored(stored.t2PostPassRatio),
           t3: percentOfStored(stored.tierLineRatio)
@@ -264,7 +314,27 @@
         stopNear: effective.stopAutoTriggerNearCompaction !== false,
         foldArmed: trigger.foldArmed === true,
         foldAt: countOf(trigger.foldAtTokens),
-        foldAtCompaction: trigger.foldAtSource === 'compaction-point'
+        foldAtCompaction: trigger.foldAtSource === 'compaction-point',
+        // ISSUE-1386: the stand-down row reads these two and the view carried
+        // neither, so the row never rendered (ADR-0135). `foldAtTokens` is the
+        // point the row names in brackets: the same number `foldAt` shows.
+        stoodDown: trigger.stoodDown === true,
+        foldAtTokens: countOf(trigger.foldAtTokens),
+        // ISSUE-1375 / ADR-0140: the row's per-model record, the models the
+        // host's own config lists, the model this session runs, and which layer
+        // is in force. The block below edits only the record.
+        modelSettings: payload.modelSettings && typeof payload.modelSettings === 'object'
+          ? payload.modelSettings : null,
+        modelKeys: Array.isArray(payload.modelKeys)
+          ? payload.modelKeys.filter(function (key) { return typeof key === 'string'; }) : [],
+        modelKey: typeof payload.modelKey === 'string' ? payload.modelKey : null,
+        settingsLayer: typeof payload.settingsLayer === 'string' ? payload.settingsLayer : 'defaults',
+        // The words the one status line shows: the route names the layer that
+        // actually runs, the parent's when the override is on, and a refused
+        // size (ADR-0140 decisions 5 and 6).
+        settingsSource: settingsSource,
+        settingsStatus: typeof payload.settingsStatus === 'string' ? payload.settingsStatus : null,
+        autoTriggerOff: trigger.autoTriggerOff === true
       };
     } catch (error) {
       return null;
@@ -550,6 +620,257 @@
       }
     }
 
+    /**
+     * ADR-0122, ISSUE-1302: the plugin's own context, captured at apply. A
+     * click reaches the host one way only — it runs the same slash command a
+     * person can type, through the client's command seam, so one pass has one
+     * caller shape and the browser never opens a turn of its own. It is declared
+     * HERE, beside the dock that reads it, and not inside `apply`: a copy local
+     * to `apply` was invisible to the items, so the read threw and every press
+     * answered "the command did not run in this chat." without sending anything.
+     */
+    var pluginCtx = null;
+
+    // ISSUE-1375 / ADR-0140: the per-model record. These controls write the
+    // plugin's config row, not policy.json, so they have their own 150 ms
+    // debounce and never ride the session save queue. The model list is the
+    // host's own answer carried by the route; the block keeps no second list.
+    function ModelSettingsBlock(props) {
+      var policy = props && props.policy ? props.policy : {};
+      var sessionId = props && typeof props.sessionId === 'string' ? props.sessionId : '';
+      var windowTokens = typeof props.windowTokens === 'number' ? props.windowTokens : null;
+      var recordState = React.useState(policy.modelSettings);
+      var record = recordState[0];
+      var setRecord = recordState[1];
+      var keysState = React.useState(policy.modelKeys || []);
+      var keys = keysState[0];
+      var setKeys = keysState[1];
+      var selectedState = React.useState(policy.modelKey || '');
+      var selected = selectedState[0];
+      var setSelected = selectedState[1];
+      var statusState = React.useState(policy.settingsStatus || '');
+      var status = statusState[0];
+      var setStatus = statusState[1];
+      var noteState = React.useState('');
+      var note = noteState[0];
+      var setNote = noteState[1];
+      var timer = React.useRef(0);
+      var newest = React.useRef(policy.modelSettings);
+      // A record the route did not carry reads as the shipped answer: the
+      // switch off and the override off, so no model has an entry.
+      var shape = function (value) {
+        return value && typeof value === 'object' && !Array.isArray(value) ? value
+          : { differentiateModels: false, subagentsInheritParent: false, models: {} };
+      };
+      React.useEffect(function () {
+        newest.current = policy.modelSettings;
+        setRecord(policy.modelSettings);
+        setKeys(policy.modelKeys || []);
+        setStatus(policy.settingsStatus || '');
+        if (!selected && policy.modelKey) setSelected(policy.modelKey);
+        if (!selected && policy.modelKeys && policy.modelKeys.length > 0) {
+          setSelected(policy.modelKeys[0]);
+        }
+      }, [policy]);
+      React.useEffect(function () {
+        return function () {
+          if (!timer.current) return;
+          try { clearTimeout(timer.current); } catch (ignored) { /* shut */ }
+          timer.current = 0;
+        };
+      }, []);
+      // One debounce for the whole record: a control change sends the record
+      // it builds, and the answer's own view replaces it (ADR-0140 decision 1).
+      var save = function (next) {
+        newest.current = next;
+        setRecord(next);
+        setNote('');
+        if (timer.current) {
+          try { clearTimeout(timer.current); } catch (ignored) { /* replaced */ }
+        }
+        timer.current = setTimeout(function () {
+          timer.current = 0;
+          var body = newest.current;
+          if (typeof fetch !== 'function' || !sessionId) return;
+          fetch(POLICY_ROUTE + encodeURIComponent(sessionId), {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ modelSettings: body })
+          }).then(function (response) {
+            return response.json().then(function (answer) {
+              return { ok: response.ok, answer: answer };
+            }, function () { return { ok: response.ok, answer: null }; });
+          }).then(function (result) {
+            if (!result.ok) {
+              var text = result.answer && typeof result.answer.error === 'string'
+                ? result.answer.error : 'the host refused the record';
+              setNote('Not saved: ' + text);
+              return;
+            }
+            if (result.answer && result.answer.modelSettings) {
+              newest.current = result.answer.modelSettings;
+              setRecord(result.answer.modelSettings);
+            }
+            if (result.answer && Array.isArray(result.answer.modelKeys)) {
+              setKeys(result.answer.modelKeys);
+            }
+            if (result.answer && typeof result.answer.settingsStatus === 'string') {
+              setStatus(result.answer.settingsStatus);
+            }
+            setNote('Saved');
+          }).catch(function (error) {
+            setNote('Not saved: ' + String(error && error.message ? error.message : error));
+          });
+        }, SAVE_DEBOUNCE_MS);
+      };
+      var base = shape(record);
+      var models = base.models && typeof base.models === 'object' && !Array.isArray(base.models)
+        ? base.models : {};
+      var entry = selected && models[selected] && typeof models[selected] === 'object'
+        ? models[selected] : {};
+      var withEntry = function (key, next) {
+        var copy = {};
+        for (var name in models) {
+          if (Object.prototype.hasOwnProperty.call(models, name)) copy[name] = models[name];
+        }
+        if (next === null) delete copy[key]; else copy[key] = next;
+        var whole = {};
+        for (var field in base) {
+          if (Object.prototype.hasOwnProperty.call(base, field)) whole[field] = base[field];
+        }
+        whole.models = copy;
+        return whole;
+      };
+      var rowStyle = { display: 'flex', alignItems: 'center', gap: '6px', margin: '6px 0 0' };
+      var check = function (key, label, checked, onChange) {
+        return h('label', { key: key, style: rowStyle, title: label },
+          h('input', {
+            type: 'checkbox',
+            checked: checked,
+            onChange: function (event) { onChange(event.target.checked); }
+          }), h('span', null, label));
+      };
+      var layerText = status || 'In force: the all-sessions defaults';
+      var children = [
+        h('div', { key: 'title', style: { fontWeight: 600, marginTop: '10px' } }, 'Model settings'),
+        check('differentiate', 'differentiate settings for different models',
+          base.differentiateModels === true, function (on) {
+            var whole = {};
+            for (var field in base) {
+              if (Object.prototype.hasOwnProperty.call(base, field)) whole[field] = base[field];
+            }
+            whole.differentiateModels = on;
+            save(whole);
+          })
+      ];
+      if (base.differentiateModels === true) {
+        if (keys.length === 0) {
+          // DESIGN section 5 item 2: one disabled row and the sentence, so the
+          // empty dropdown still says where the record is edited.
+          children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
+            h('select', { disabled: true, value: '', style: { font: 'inherit', fontSize: '11px' } },
+              h('option', { value: '' }, 'the host names no models'))));
+          children.push(h('div', { key: 'nomodels', style: { margin: '4px 0 0', opacity: 0.8 } },
+            'The host names no models; the record is edited in the file.'));
+        } else {
+          var options = [];
+          for (var at = 0; at < keys.length; at += 1) {
+            options.push(h('option', { key: keys[at], value: keys[at] }, keys[at]));
+          }
+          children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
+            h('select', {
+              value: selected,
+              onChange: function (event) { setSelected(event.target.value); },
+              style: { font: 'inherit', fontSize: '11px', maxWidth: '160px' }
+            }, options)));
+          children.push(check('auto', 'Auto cremate for this model', entry.enabled !== false,
+            function (on) {
+              var whole = {};
+              for (var field in entry) {
+                if (Object.prototype.hasOwnProperty.call(entry, field)) whole[field] = entry[field];
+              }
+              whole.enabled = on;
+              save(withEntry(selected, whole));
+            }));
+          children.push(h('div', { key: 'size-title', style: { margin: '6px 0 0' } },
+            'T1 trigger size for this model'));
+          var shownPercent = typeof entry.t1Percent === 'number' ? entry.t1Percent : 25;
+          children.push(h('label', { key: 'percent', style: rowStyle },
+            h('input', {
+              type: 'range',
+              min: String(SLIDER_MIN),
+              max: String(SLIDER_MAX),
+              step: '1',
+              value: String(shownPercent),
+              style: { width: '120px' },
+              onChange: function (event) {
+                var whole = {};
+                for (var field in entry) {
+                  if (Object.prototype.hasOwnProperty.call(entry, field)) whole[field] = entry[field];
+                }
+                whole.t1Percent = Number(event.target.value);
+                delete whole.t1Tokens;
+                save(withEntry(selected, whole));
+              }
+            }), h('span', null, tokensLabel(windowTokens, shownPercent, 'modelT1', null))));
+          children.push(h('label', { key: 'tokens', style: rowStyle },
+            h('span', null, 'or tokens'),
+            h('input', {
+              type: 'number',
+              min: '1',
+              step: '1',
+              value: typeof entry.t1Tokens === 'number' ? String(entry.t1Tokens) : '',
+              style: { width: '90px', font: 'inherit', fontSize: '11px' },
+              onChange: function (event) {
+                var raw = event.target.value;
+                var whole = {};
+                for (var field in entry) {
+                  if (Object.prototype.hasOwnProperty.call(entry, field)) whole[field] = entry[field];
+                }
+                if (raw === '') delete whole.t1Tokens;
+                else {
+                  var count = Number(raw);
+                  if (!isFinite(count) || Math.floor(count) !== count || count < 1) return;
+                  whole.t1Tokens = count;
+                  delete whole.t1Percent;
+                }
+                save(withEntry(selected, whole));
+              }
+            })));
+          if (typeof entry.t1Percent === 'number' && typeof entry.t1Tokens === 'number') {
+            children.push(h('div', { key: 'share-wins', style: { margin: '4px 0 0', opacity: 0.7 } },
+              'Both forms are present; the share is the one in force.'));
+          }
+        }
+      }
+      children.push(check('inherit', "subagents always inherit parent session's settings",
+        base.subagentsInheritParent === true, function (on) {
+          var whole = {};
+          for (var field in base) {
+            if (Object.prototype.hasOwnProperty.call(base, field)) whole[field] = base[field];
+          }
+          whole.subagentsInheritParent = on;
+          save(whole);
+        }));
+      children.push(h('div', {
+        key: 'layer',
+        role: 'status',
+        style: { margin: '6px 0 0', opacity: 0.8 }
+      }, layerText));
+      if (note) {
+        children.push(h('div', {
+          key: 'note',
+          role: 'status',
+          style: {
+            margin: '6px 0 0',
+            color: /^Not saved/.test(note) ? 'var(--dsw-alias-label-error, #b3261e)'
+              : 'var(--dsw-alias-label-secondary, GrayText)'
+          }
+        }, note));
+      }
+      return h('div', null, children);
+    }
+
     function CrematedCounter(props) {
       var sessionId = '';
       try {
@@ -572,6 +893,9 @@
       var setFocused = focusState[1];
       var buttonRef = React.useRef(null);
       var popoverRef = React.useRef(null);
+      // The next read of the session is the popover's open, the one moment
+      // that may ask the host's model list (ADR-0140 decision 8).
+      var openRead = React.useRef(false);
       var policyState = React.useState(null);
       var policy = policyState[0];
       var setPolicy = policyState[1];
@@ -745,6 +1069,11 @@
       React.useEffect(function () {
         var stopped = false;
         var controller = null;
+        // ISSUE-1375 / ADR-0140 decision 8: only the popover's open may ask the
+        // host's model list. The flag is captured and cleared here, so a reload
+        // after a save, a session switch or a close never names itself an open.
+        var openedNow = openRead.current === true;
+        openRead.current = false;
         function dropStale() {
           // Only a session identity change drops the confirmed view: a
           // same-session close keeps it, so a save that lands while the
@@ -794,7 +1123,7 @@
             var intent = seqOf(intentSeq, sessionId);
             var init = { headers: { accept: 'application/json' }, cache: 'no-store' };
             if (controller) init.signal = controller.signal;
-            fetch(POLICY_ROUTE + encodeURIComponent(sessionId), init)
+            fetch(POLICY_ROUTE + encodeURIComponent(sessionId) + (openedNow ? '&open=1' : ''), init)
               .then(function (response) {
                 return response && response.ok ? response.json() : null;
               })
@@ -1601,33 +1930,187 @@
       }
 
 
+      // ISSUE-1302: a page can outlive the host process it was loaded against,
+      // and then a press cannot reach anything however its road is held. So a
+      // page that knows its link is gone says that, instead of blaming the chat
+      // the way this item used to for every answer it did not like.
+      var MANUAL_LOST_LINK = 'this page lost its link to dsh.'
+        + ' Reload the page and press again.';
+
+      // ADR-0132: a press while a cremation is already running reports that at
+      // once. The running pass reports when it finishes, so the item is never
+      // silent and never reads as "the command did not run".
+      var MANUAL_BUSY_NOTE = 'a cremation is already running in this chat;'
+        + ' it reports when it finishes.';
+
+      // ISSUE-1383: no road answered and the host wrote no command row, so the
+      // failure is this page's, not the chat's.
+      var MANUAL_UNREACHED = 'this page could not reach dsh. Reload the page and press again.';
+
+      // Whether this page still holds a live link to a host. The client's
+      // connection service carries the generation of the link it is on, and an
+      // absent generation is what dsh's own session controller reads as "not
+      // connected". A page without that service says nothing either way, so the
+      // press proceeds.
+      function pageLinkAlive() {
+        try {
+          var connection = pluginCtx && typeof pluginCtx.get === 'function'
+            ? pluginCtx.get('connection') : null;
+          var generation = connection && connection.generation ? connection.generation : null;
+          if (!generation || typeof generation.getSnapshot !== 'function') return true;
+          return generation.getSnapshot() !== undefined;
+        } catch (error) {
+          return true;
+        }
+      }
+
+      // ADR-0122, ISSUE-1302: the command road is read now, not at page load.
+      // The session's own command seam belongs to the session generation this
+      // page holds at this moment, so a page that reconnected after a host
+      // restart still has one, and it is the seam the chat itself submits
+      // through. The command namespace stays as the fallback for a host without
+      // that service.
+      function manualRoads(id, line) {
+        var roads = [];
+        try {
+          var sessions = pluginCtx && typeof pluginCtx.get === 'function'
+            ? pluginCtx.get('sessions') : null;
+          var binding = sessions && typeof sessions.binding === 'function'
+            ? sessions.binding(id) : null;
+          var session = binding && binding.session ? binding.session : null;
+          if (session && typeof session.command === 'function') {
+            roads.push(function () { return session.command(line); });
+          }
+        } catch (error) { /* the namespace road below still stands */ }
+        try {
+          var remote = pluginCtx && pluginCtx.remote ? pluginCtx.remote : null;
+          var commands = remote ? remote.commands : null;
+          if (commands && typeof commands.execute === 'function') {
+            roads.push(function () { return commands.execute(id, line, []); });
+          }
+        } catch (error) { /* no namespace road */ }
+        return roads;
+      }
+
+      function manualCommandRoad(id, line) {
+        try {
+          var sessions = pluginCtx && typeof pluginCtx.get === 'function'
+            ? pluginCtx.get('sessions') : null;
+          var binding = sessions && typeof sessions.binding === 'function'
+            ? sessions.binding(id) : null;
+          var session = binding && binding.session ? binding.session : null;
+          if (session && typeof session.command === 'function') {
+            return function () { return session.command(line); };
+          }
+        } catch (error) { /* the namespace road below is the fallback */ }
+        try {
+          var remote = pluginCtx && pluginCtx.remote ? pluginCtx.remote : null;
+          var commands = remote ? remote.commands : null;
+          if (!commands || typeof commands.execute !== 'function') return null;
+          return function () { return commands.execute(id, line, []); };
+        } catch (error) {
+          return null;
+        }
+      }
+
       // ADR-0122: one click, one command. The command opens its own turn and
       // runs the pass there, so this item only starts it and says so: the
       // answer arrives as a turn of its own, and the pixel counter above
       // follows it.
       function runManualItem(line, label) {
         try {
-          if (manualWork && manualWork.busy) return;
+          // ADR-0132: a press is never silent. A click while this page's own
+          // command is still in flight says so instead of returning with no
+          // note at all.
+          if (manualWork && manualWork.busy) {
+            setManualWork({ busy: true, note: label + ': ' + MANUAL_BUSY_NOTE });
+            return;
+          }
           var id = typeof sessionId === 'string' ? sessionId : '';
-          var commands = pluginCtx && pluginCtx.remote ? pluginCtx.remote.commands : null;
-          if (id.length === 0 || !commands || typeof commands.execute !== 'function') {
+          // The sentence a page with no live link leaves, or null when the link
+          // is there (or unknown).
+          function lostLink() {
+            return pageLinkAlive() ? null : label + ': ' + MANUAL_LOST_LINK;
+          }
+          var dead = id.length === 0 ? null : lostLink();
+          if (dead !== null) {
+            setManualWork({ busy: false, note: dead });
+            return;
+          }
+          // ISSUE-1383: a page that outlived its host keeps the session seam of
+          // the generation before the restart handoff, and that seam rejects or
+          // throws without ever writing a command row. One press therefore
+          // holds every road it has: a road that fails without an answer is
+          // retried once through the next, and only when none answers does the
+          // item say the page could not reach dsh instead of blaming the chat.
+          var roads = id.length === 0 ? [] : manualRoads(id, line);
+          if (roads.length === 0) {
             setManualWork({ busy: false,
               note: label + ': this page cannot run a command here.' });
             return;
           }
           setManualWork({ busy: true, note: '' });
-          function started(result) {
-            var ok = !!(result && result.ok === true && result.value !== undefined);
-            setManualWork({ busy: false, note: label + (ok
-              ? ': started. Its answer is a turn of its own.'
-              : ': the command did not run in this chat.') });
+          // ADR-0122: admission only; the pass's own answer is a turn of its
+          // own. The session seam answers {ok, value: {matched}} and the
+          // namespace answers {ok, value: {commandId, result}}, or value
+          // undefined for a line the host cannot resolve.
+          function admitted(result) {
+            return !!(result && result.ok === true && result.value !== undefined
+              && result.value.matched !== false);
           }
-          function refused() {
-            setManualWork({ busy: false, note: label + ': the command did not run in this chat.' });
+          // ADR-0132: the command's own answer, when the road carries it. A
+          // refusal — a cremation already running, a standdown — is a plain
+          // sentence about this chat, never "started" and never "the command
+          // did not run". The session seam answers only `{matched}`, so that
+          // road keeps the started sentence.
+          function refusalCard(result) {
+            var value = result && result.value ? result.value : null;
+            var card = value && value.result ? value.result : null;
+            return card && card.kind === 'error' && typeof card.text === 'string'
+              && card.text.length > 0 ? card.text : null;
           }
-          var pending = commands.execute(id, line, []);
-          if (pending && typeof pending.then === 'function') pending.then(started, refused);
-          else started(pending);
+          // The sentence a page leaves when no road answered at all. It names
+          // the page, because the chat is not what failed: the host wrote no
+          // command row (ISSUE-1383).
+          var unreached = lostLink()
+            || label + ': ' + MANUAL_UNREACHED;
+          function settled(result) {
+            var refusal = refusalCard(result);
+            if (refusal !== null) {
+              setManualWork({ busy: false, note: label + ': ' + refusal });
+              return;
+            }
+            if (admitted(result)) {
+              setManualWork({ busy: false,
+                note: label + ': started. Its answer is a turn of its own.' });
+              return;
+            }
+            // The host answered and admitted nothing: that is a real answer
+            // about this chat, and no other road changes it.
+            setManualWork({ busy: false,
+              note: label + (lostLink() || ': the command did not run in this chat.') });
+          }
+          function refused() { next(); }
+          function next() {
+            var road = roads.shift();
+            if (road === undefined) {
+              setManualWork({ busy: false, note: unreached });
+              return;
+            }
+            var pending;
+            try {
+              pending = road();
+            } catch (error) {
+              next();
+              return;
+            }
+            if (pending && typeof pending.then === 'function') {
+              pending.then(settled, refused);
+            } else {
+              settled(pending);
+            }
+          }
+          next();
         } catch (error) {
           setManualWork({ busy: false, note: label + ': the command did not run in this chat.' });
         }
@@ -1823,6 +2306,7 @@
             event.preventDefault();
             event.stopPropagation();
           }
+          if (!open) openRead.current = true;
           setOpen(!open);
         } catch (error) {
           try { setOpen(false); } catch (ignored) {}
@@ -1886,6 +2370,10 @@
           var copies = TIER_COPY[language];
           var sliderRow = function (key, value) {
             var copy = copies[key];
+            // ISSUE-1375: a subagent with the override on runs the parent's
+            // tier-1 bar, so this control cannot change what fires and is inert;
+            // the status line names the parent's layer.
+            var inertT1 = key === 't1' && policy.settingsSource === 'parent';
             // The server's own count applies while the slider shows the
             // server's own percentage; only a drag re-derives from the drag
             // (ISSUE-1034). ADR-0112 removed the host cap and the stored-T1
@@ -1902,7 +2390,11 @@
             // ISSUE-1198: the row reads the owner's exact sentence with the
             // live percent and token count inside it.
             var shownTokens = tokens || null;
-            var valueText = value + '%' + (shownTokens ? ' (' + shownTokens + ')' : '');
+            // ADR-0139 decision 5: while the model's own window is not known the
+            // count is drawn on the default window and says so in one word.
+            var onDefaultWindow = policy.windowKnown === false && shownTokens !== null;
+            var valueText = value + '%' + (shownTokens
+              ? ' (' + shownTokens + (onDefaultWindow ? ' ' + copies.windowDefault : '') + ')' : '');
             var tierTitle = copy.prefix + ' ' + value + '%'
               + (currentText ? ' (' + currentText + ')' : '') + copy.suffix;
             // The T3 row also names the host compaction point as an advisory,
@@ -1947,11 +2439,14 @@
               step: '1',
               value: String(value),
               'aria-label': copy.prefix,
+              disabled: inertT1,
+              'aria-disabled': inertT1 ? 'true' : undefined,
               onChange: function (event) { onSlider(key, event); },
               style: {
                 width: '100%',
                 margin: '4px 0 0',
-                cursor: 'pointer',
+                cursor: inertT1 ? 'not-allowed' : 'pointer',
+                opacity: inertT1 ? '0.6' : '1',
                 accentColor: 'var(--dsw-alias-label-primary, currentColor)'
               }
             })), h('div', {
@@ -1978,8 +2473,35 @@
           // after a host compaction whose rebuild mark is already false. The
           // target is `rearmAt` verbatim; the client never adds the baseline
           // and the bar itself, and no target means no line.
+          // ISSUE-1382: a stood-down tier 1 fires nothing, so the next-fire
+          // line is not drawn. One row says the tier is stood down and names the
+          // point the fold runs at instead; it is the same point the fold row
+          // names, so the two rows cannot disagree.
+          var stoodDownReason = policy.stoodDown === true;
           var nextFire = null;
-          if (typeof policy.rearmAt === 'number' && isFinite(policy.rearmAt)) {
+          if (stoodDownReason) {
+            var autoOff = policy.autoTriggerOff === true;
+            var stoodText = autoOff ? copies.t1AutoOff
+              : typeof policy.foldAtTokens === 'number' && isFinite(policy.foldAtTokens)
+                ? copies.t1StoodDown + ' (' + groupedTokens(policy.foldAtTokens) + ')'
+                : copies.t1StoodDown;
+            nextFire = h('div', {
+              key: 't1-stood-down',
+              title: autoOff
+                ? 'Automatic cremate is off for this model, so no automatic pass and no fold run; the harness compacts on its own'
+                : 'The last T1 pass left the total above the post-pass line, so no automatic tier 1 runs. The fold runs at the harness\' native compaction point',
+              style: {
+                margin: '10px 0 0',
+                color: 'var(--dsw-alias-label-secondary, GrayText)',
+                fontVariantNumeric: 'tabular-nums'
+              }
+            }, stoodText);
+          }
+          // ADR-0139 decision 5: while the model's own window is not known the
+          // product stands aside for that step, so no next fire is drawn even
+          // when a number for it arrives.
+          if (!stoodDownReason && policy.windowKnown !== false
+            && typeof policy.rearmAt === 'number' && isFinite(policy.rearmAt)) {
             var hostCapped = policy.rearmCapped === true
               && typeof policy.hostPointTokens === 'number'
               && policy.rearmAt === policy.hostPointTokens;
@@ -2080,7 +2602,22 @@
               onChange: onToggleStopNear,
               style: { margin: '0', cursor: 'pointer' }
             })),
+            // ISSUE-1377: a stored bar above the context window is shown as it is
+            // and named as what it means. It is never clamped into the window, so
+            // the number a person saved is the number they read back.
             h('div', { key: 'sliders' }, sliderRows),
+            (typeof policy.t1BarTokens === 'number' && isFinite(policy.t1BarTokens)
+              && typeof policy.windowTokens === 'number' && isFinite(policy.windowTokens)
+              && policy.t1BarTokens > policy.windowTokens) ? h('div', {
+              key: 'bar-above-window',
+              role: 'note',
+              style: {
+                margin: '8px 0 0',
+                color: 'var(--dsw-alias-label-error, #b3261e)',
+                fontVariantNumeric: 'tabular-nums'
+              }
+            }, copies.barAboveWindow + ' (' + groupedTokens(policy.t1BarTokens) + ' > window '
+              + groupedTokens(policy.windowTokens) + ')') : null,
             nextFire,
             foldRow,
             saveError ? h('div', {
@@ -2149,7 +2686,7 @@
               role: 'status',
               style: {
                 margin: '8px 0 0',
-                color: /did not run|cannot run/.test(String(manualWork.note))
+                color: /did not run|cannot run|lost its link/.test(String(manualWork.note))
                   ? 'var(--dsw-alias-label-error, #b3261e)'
                   : 'var(--dsw-alias-label-secondary, GrayText)'
               }
@@ -2199,6 +2736,14 @@
               }
             }, 'Reset')));
         }
+        // ISSUE-1375 / ADR-0140: the per-model controls sit under the session
+        // settings, so one popover holds both records a boundary reads.
+        var modelBlock = policy
+          ? h(ModelSettingsBlock, {
+            key: 'model-settings', policy: policy, sessionId: sessionId,
+            windowTokens: policy.windowTokens
+          })
+          : null;
         var popover = h('div', {
           ref: popoverRef,
           role: 'dialog',
@@ -2221,7 +2766,7 @@
             fontSize: '12px',
             lineHeight: '1.4'
           }
-        }, row, settings);
+        }, row, settings, modelBlock);
         var shown = popover;
         try {
           if (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined') {
@@ -2718,6 +3263,42 @@
             copies[tiers[at][1]], tiers[at][2]));
         }
 
+        // ISSUE-1375 / ADR-0140: the record the popover writes, as the row
+        // holds it. Only plain words: a value the reader refused still shows
+        // here as the file has it, so the operator can fix it.
+        var modelLines = [];
+        var modelRecord = null;
+        try { modelRecord = value ? value.modelSettings : null; } catch (ignored) { modelRecord = null; }
+        if (modelRecord && typeof modelRecord === 'object' && !Array.isArray(modelRecord)) {
+          modelLines.push('differentiate settings for different models: '
+            + (modelRecord.differentiateModels === true ? 'on' : 'off'));
+          modelLines.push("subagents always inherit parent session's settings: "
+            + (modelRecord.subagentsInheritParent === true ? 'on' : 'off'));
+          var recordModels = modelRecord.models && typeof modelRecord.models === 'object'
+            ? modelRecord.models : {};
+          var named = 0;
+          for (var modelName in recordModels) {
+            if (!Object.prototype.hasOwnProperty.call(recordModels, modelName)) continue;
+            var modelEntry = recordModels[modelName];
+            if (!modelEntry || typeof modelEntry !== 'object') continue;
+            named += 1;
+            var size = typeof modelEntry.t1Percent === 'number' ? modelEntry.t1Percent + '%'
+              : typeof modelEntry.t1Tokens === 'number' ? modelEntry.t1Tokens + ' tokens'
+                : 'not set';
+            modelLines.push(modelName + ': automatic cremate '
+              + (modelEntry.enabled === false ? 'off' : 'on') + '; T1 ' + size);
+          }
+          if (named === 0) modelLines.push('no model has an entry');
+        } else {
+          modelLines.push('not set: the file holds no per-model record');
+        }
+        var modelRecordView = h('div', { key: 'model-settings', style: { margin: '14px 0 0' } },
+          h('div', { style: { fontWeight: 600 } }, 'Model settings'),
+          h('div', { style: { fontSize: '11px', opacity: 0.8 } },
+            "Edited in the composer dock's popover; this page shows the record as it stands."),
+          h('div', null, modelLines.map(function (line) {
+            return h('div', { key: line }, line);
+          })));
         var statusLine = work && work.note
           ? h('div', {
             role: 'status',
@@ -2862,6 +3443,10 @@
             style: { margin: '0', cursor: 'pointer' }
           })),
           h('div', { key: 'sliders' }, rows),
+          // ISSUE-1375 / ADR-0140: the per-model record is edited in the
+          // popover; the row's page shows it read-only, so one file and one
+          // popover cannot disagree about what stands there.
+          modelRecordView,
           // ISSUE-1260 / ADR-0114 decision 6: the page's own clear of the whole
           // record. One click, no dialog, and it is the same route write the
           // popover's item sends.
@@ -2894,14 +3479,8 @@
     }
 
     function apply(ctx) {
-    /**
-     * ADR-0122: the plugin's own context, captured at apply. A click reaches
-     * the host one way only — it runs the same slash command a person can
-     * type, through the client's command seam, so one pass has one caller
-     * shape and the browser never opens a turn of its own.
-     */
-    var pluginCtx = null;
       try {
+        // ISSUE-1302: one context variable, shared with the dock that reads it.
         pluginCtx = ctx;
         var hasSlots = !!(ctx && ctx.slots);
         try {

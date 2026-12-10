@@ -83,6 +83,33 @@ const ENDED = EVENTS[1];
 const FAILED = EVENTS[2];
 const APPLIED = EVENTS[3];
 
+/* The menu's own root, as a rule's selector: every rule below is scoped to it. */
+const MENU_BUTTON_RULE = '[data-cremator-menu=\'session-settings\']';
+/**
+ * The popover's button shape (ISSUE-1388). One rule names every button under the
+ * menu's own root, so each one shows a boundary, padding and the host's small
+ * corner radius, and a button added later gets the same shape with no second edit.
+ * The states need a stylesheet: an inline style cannot say hover, pressed or
+ * keyboard focus. Every colour, overlay and radius is a token of the host's theme,
+ * the same ones the app's own buttons use, so the shape holds in light and dark;
+ * the value after each comma is what a host without that token shows.
+ */
+const MENU_BUTTON_CSS = MENU_BUTTON_RULE + ' button{'
+  + 'box-sizing:border-box;padding:2px 8px;'
+  + 'border:1px solid var(--v2-border-border-strong,currentColor);'
+  + 'border-radius:var(--radius-sm,4px);'
+  + 'background-color:var(--v2-background-bg-button-neutral,transparent);'
+  + 'cursor:pointer;}'
+  + MENU_BUTTON_RULE + ' button:hover:not(:disabled){'
+  + 'background-image:linear-gradient(var(--v2-overlay-simple-overlay-hover,transparent),'
+  + 'var(--v2-overlay-simple-overlay-hover,transparent));}'
+  + MENU_BUTTON_RULE + ' button:active:not(:disabled){'
+  + 'background-image:linear-gradient(var(--v2-overlay-simple-overlay-pressed,transparent),'
+  + 'var(--v2-overlay-simple-overlay-pressed,transparent));}'
+  + MENU_BUTTON_RULE + ' button:focus-visible{'
+  + 'outline:2px solid var(--v2-border-border-focus,currentColor);outline-offset:1px;}'
+  + MENU_BUTTON_RULE + ' button:disabled{cursor:not-allowed;opacity:0.5;}';
+
 /**
  * The status arithmetic the pill shows, inlined on purpose. The desktop loads a
  * plugin's GUI bundle with a fixed set of shared modules and refuses a local
@@ -535,6 +562,14 @@ function menuOf(ctx, store, setStore, session) {
   root.setAttribute('data-cremator-menu', 'session-settings');
   root.style.cssText = 'display:flex;flex-direction:column;gap:10px;min-width:280px;'
     + 'padding:2px;font:inherit;color:inherit;';
+  /*
+   * ISSUE-1388: the button shape rides inside the root. A style element there
+   * reaches this popover only and leaves with it, and it is made here, in the
+   * window's callback, where a document exists.
+   */
+  const shape = doc.createElement('style');
+  shape.textContent = MENU_BUTTON_CSS;
+  root.appendChild(shape);
 
   const title = doc.createElement('div');
   title.textContent = 'Session settings';

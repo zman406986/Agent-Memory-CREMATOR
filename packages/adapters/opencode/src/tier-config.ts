@@ -101,6 +101,101 @@ export function resolveOpencodeTieredCompaction(value: unknown): TieredCompactio
 }
 
 /** `racoons-tier:t2:<endAnchorSha256>` — the deterministic T2 fold message id. */
+
+/**
+ * One model's entry in the host JSON's `crematorModelSettings` record
+ * (ISSUE-1375, ADR-0140). The same two size forms as the dsh record: the
+ * share is a whole percent, the count a positive safe integer, and the share
+ * wins when both stand.
+ */
+export interface OpencodeModelSettingsEntry {
+  readonly enabled?: boolean;
+  readonly t1Percent?: number;
+  readonly t1Tokens?: number;
+}
+
+/** The host JSON's per-model record, after its fields were checked. */
+export interface OpencodeModelSettings {
+  readonly differentiateModels: boolean;
+  readonly subagentsInheritParent: boolean;
+  readonly models: Readonly<Record<string, OpencodeModelSettingsEntry>>;
+}
+
+/**
+ * Resolve `crematorModelSettings` once, before any seam is bound (ISSUE-1375).
+ * The five field names are the dsh record's: `differentiateModels`,
+ * `subagentsInheritParent`, `models`, and per entry `enabled`, `t1Percent` or
+ * `t1Tokens`; keys are `provider/model`. A wrong name, type or band is refused
+ * by name at the mount, never clamped: a configured number nobody chose must
+ * not run. Absent or null is no record at all, so every existing mount reads
+ * the chain it read before.
+ */
+export function resolveOpencodeModelSettings(value: unknown): OpencodeModelSettings | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error('cremator: crematorModelSettings must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (key === 'differentiateModels' || key === 'subagentsInheritParent'
+      || key === 'models') continue;
+    throw new Error(`cremator: crematorModelSettings.${key} is not a setting`);
+  }
+  const differentiateModels = value['differentiateModels'] ?? false;
+  if (typeof differentiateModels !== 'boolean') {
+    throw new Error('cremator: crematorModelSettings.differentiateModels must be a boolean');
+  }
+  const subagentsInheritParent = value['subagentsInheritParent'] ?? false;
+  if (typeof subagentsInheritParent !== 'boolean') {
+    throw new Error('cremator: crematorModelSettings.subagentsInheritParent must be a boolean');
+  }
+  const modelsRaw = value['models'] ?? {};
+  if (!isRecord(modelsRaw)) {
+    throw new Error('cremator: crematorModelSettings.models must be an object');
+  }
+  const models: Record<string, OpencodeModelSettingsEntry> = {};
+  for (const key of Object.keys(modelsRaw)) {
+    const slash = key.indexOf('/');
+    if (slash <= 0 || slash === key.length - 1 || key.indexOf('/', slash + 1) !== -1) {
+      throw new Error(`cremator: crematorModelSettings.models.${key} is not a provider/model key`);
+    }
+    const raw = modelsRaw[key];
+    if (!isRecord(raw)) {
+      throw new Error(`cremator: crematorModelSettings.models.${key} must be an object`);
+    }
+    const entry: { enabled?: boolean; t1Percent?: number; t1Tokens?: number } = {};
+    for (const field of Object.keys(raw)) {
+      if (field === 'enabled' || field === 't1Percent' || field === 't1Tokens') continue;
+      throw new Error(`cremator: crematorModelSettings.models.${key}.${field} is not a setting`);
+    }
+    if (raw['enabled'] !== undefined) {
+      if (typeof raw['enabled'] !== 'boolean') {
+        throw new Error(`cremator: crematorModelSettings.models.${key}.enabled must be a boolean`);
+      }
+      entry.enabled = raw['enabled'];
+    }
+    if (raw['t1Percent'] !== undefined) {
+      const percent = raw['t1Percent'];
+      // ADR-0111: the same whole-percent band every percent seam accepts.
+      if (typeof percent !== 'number' || !Number.isSafeInteger(percent)
+        || percent < 10 || percent > 99) {
+        throw new Error(`cremator: crematorModelSettings.models.${key}.t1Percent must be`
+          + ' a whole percent in [10, 99]');
+      }
+      entry.t1Percent = percent;
+    }
+    if (raw['t1Tokens'] !== undefined) {
+      const count = raw['t1Tokens'];
+      if (!isCount(count) || count < 1) {
+        throw new Error(`cremator: crematorModelSettings.models.${key}.t1Tokens must be`
+          + ' a positive safe integer');
+      }
+      entry.t1Tokens = count;
+    }
+    models[key] = Object.freeze(entry);
+  }
+  return Object.freeze({ differentiateModels, subagentsInheritParent,
+    models: Object.freeze(models) });
+}
 export function tierFoldMessageId(endHash: string): string {
   return `${TIER_SYNTHETIC_ID_PREFIX}t2:${endHash}`;
 }

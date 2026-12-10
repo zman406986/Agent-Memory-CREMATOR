@@ -195,18 +195,21 @@ export const PRUNE_ASK_JSONL_20_SLOT =
 
 /**
  * `jsonl-20-nokeepall`'s forgetting-share line, verbatim (owner edit
- * 2026-11-06; ISSUE-221). It is a PAIR: the session's first table ask states the
- * 70 percent share, and every later ask states the 40 percent share. Nothing
- * enforces either number: the reader accepts forgetall and keeplines freely.
- * One fire picks one variant and states it in BOTH the pre-table prompt and the
- * post-table repeat, in these same bytes.
+ * 2026-12-09, ISSUE-1348; it replaced the 2026-11-06 line of ISSUE-221). It is
+ * a PAIR: the session's first table ask states the 70 percent share, and every
+ * later ask states the 40 percent share. Nothing enforces either number: the
+ * reader accepts forgetall and keeplines freely. One fire picks one variant and
+ * states it in BOTH the pre-table prompt and the post-table repeat, in these
+ * same bytes.
  */
 export const PRUNE_ASK_JSONL_20_NOKEEPALL_FIRST_TARGET =
-  "Forget aggressively: drop anything no longer needed for work ahead; they can be restored anyway. "
-  + "Across all rows together, keep at most 70 percent of the total lines.";
+  "Drop anything future you no longer needed for work ahead; they can be restored anyway, but don't "
+  + "wipe your memory empty, at least keep some reasoning lines that allows future you to know current "
+  + "progress and task ahead. Across all rows, keep at most 70 percent of total lines.";
 export const PRUNE_ASK_JSONL_20_NOKEEPALL_LATER_TARGET =
-  "Forget aggressively: drop anything no longer needed for work ahead; they can be restored anyway. "
-  + "Across all rows together, keep at most 40 percent of the total lines.";
+  "Drop anything future you no longer needed for work ahead; they can be restored anyway, but don't "
+  + "wipe your memory empty, at least keep some reasoning lines that allows future you to know current "
+  + "progress and task ahead. Across all rows, keep at most 40 percent of total lines.";
 
 /**
  * The core port of the line-per-row two-verdict prompt (ISSUE-221): one JSON
@@ -217,7 +220,8 @@ export const PRUNE_ASK_JSONL_20_NOKEEPALL_LATER_TARGET =
  * `readJsonl20NoKeepallAnswer` with the row's own L.
  */
 const PRUNE_ASK_JSONL_20_NOKEEPALL_PROMPT_LINES = (target: string): readonly string[] => [
-  "Memory management: decide which tool results below stay in your memory. Forgotten items are "
+  "Memory management: decide which tool arguments, results, and reasoning blocks below stay in your "
+    + "memory. Forgotten items are "
     + "purged from your memory, you will no longer remember it, but can be restored later with a "
     + "memory tool. Answer for every result in the table: "
     + "each row starts with the index you answer with, then the call that produced it, then quotes "

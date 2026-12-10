@@ -267,6 +267,16 @@ export function validateConfig(config: unknown): string[] {
   if (config["floorBytes"] !== undefined) {
     checkPositiveCount(problems, "floorBytes", config["floorBytes"]);
   }
+  // ADR-0130 (ISSUE-1332): the two unknown-window numbers are optional (absent
+  // is the shipped default), but a declared one must be a token count: a zero
+  // tier-1 bar fires tier 1 at the first reading, and a fractional or non-finite
+  // value is not a reading at all.
+  if (config["windowlessT1BarTokens"] !== undefined) {
+    checkPositiveCount(problems, "windowlessT1BarTokens", config["windowlessT1BarTokens"]);
+  }
+  if (config["windowlessEscalationTokens"] !== undefined) {
+    checkCount(problems, "windowlessEscalationTokens", config["windowlessEscalationTokens"], false);
+  }
   // The bulk ask's grammar is optional (absent is `nokeepall`, the shipped
   // default in `DEFAULT_CONFIG`); a declared value must be one this build can
   // render and read. `jsonl-20-nokeepall` names the table asset for the same

@@ -122,6 +122,40 @@ export interface StoredSessionDefaults {
 /** Nothing saved: every session follows the row config, as before ADR-0114. */
 export const EMPTY_SESSION_DEFAULTS: SessionDefaults = Object.freeze({});
 
+/**
+ * One model's entry in the row's `modelSettings` record (ISSUE-1375, ADR-0140):
+ * whether CREMATOR triggers automatically for that model, and the trigger size
+ * in the two forms the policy already takes — a whole percent of the window or
+ * an absolute count. Both size fields may stand; the share wins when they do.
+ */
+export interface ModelSettingsEntry {
+  readonly enabled?: boolean;
+  readonly t1Percent?: number;
+  readonly t1Tokens?: number;
+}
+
+/**
+ * The row's live `modelSettings` record. `differentiateModels` is the owner's
+ * switch "differentiate settings for different models"; off leaves every model
+ * on today's chain. `subagentsInheritParent` is "subagents always inherit the
+ * parent session's settings", off by default. Keys are `provider/model`.
+ */
+export interface ModelSettings {
+  readonly differentiateModels: boolean;
+  readonly subagentsInheritParent: boolean;
+  readonly models: Readonly<Record<string, ModelSettingsEntry>>;
+}
+
+/** The one config row key the per-model record lives under. */
+export const MODEL_SETTINGS_CONFIG_KEY = 'modelSettings';
+
+/** Nothing saved: every model follows the chain from `policy.json` down. */
+export const EMPTY_MODEL_SETTINGS: ModelSettings = Object.freeze({
+  differentiateModels: false,
+  subagentsInheritParent: false,
+  models: Object.freeze({}),
+});
+
 /** The effective numbers one session's boundary (and the route) act under. */
 export interface EffectiveSessionPolicy {
   readonly enabled: boolean;
@@ -220,7 +254,8 @@ export function sessionPolicyPath(root: string, sessionId: string): string {
  * PUT body is visible to the caller. The two retired tier-schedule settings are
  * the exception: they are accepted and ignored so an old policy still loads.
  */
-export function validateSessionPolicy(value: unknown): SessionPolicy {
+export function validateSessionPolicy(value: unknown,
+  windowTokens: number | null = null): SessionPolicy {
   if (!isRecord(value)) throw new SessionPolicyError('policy must be a JSON object');
   for (const key of Object.keys(value)) {
     if (RETIRED_POLICY_KEYS.has(key)) continue;
@@ -249,6 +284,14 @@ export function validateSessionPolicy(value: unknown): SessionPolicy {
   if ('pruneThresholdTokens' in value) {
     if (!isBar(value['pruneThresholdTokens'])) {
       throw new SessionPolicyError('pruneThresholdTokens must be a positive safe integer');
+    }
+    // ISSUE-1377 (owner rule: a wrong value is refused at save, never silently
+    // clamped): a bar above the context window can never fire, so the number is
+    // named and refused here instead of being stored and ignored later.
+    if (windowTokens !== null && value['pruneThresholdTokens'] > windowTokens) {
+      throw new SessionPolicyError(`the bar ${String(value['pruneThresholdTokens'])} is above `
+        + `this session's context window ${String(windowTokens)}; a bar above the window `
+        + 'can never fire');
     }
     policy.pruneThresholdTokens = value['pruneThresholdTokens'];
   }
@@ -351,6 +394,147 @@ export function readSessionDefaults(value: unknown,
     else defaults[ratio] = percent / 100;
   }
   return Object.freeze(defaults);
+}
+
+/** True for exactly one non-empty `provider/model` pair. */
+function isModelKey(value: string): boolean {
+  const slash = value.indexOf('/');
+  return slash > 0 && slash < value.length - 1 && value.indexOf('/', slash + 1) === -1;
+}
+
+/**
+ * Read the row's `modelSettings` record (ISSUE-1375, ADR-0140).
+ *
+ * The row declares the field volatile, so the value handed to `apply` is a live
+ * reference and `.get()` answers what the row holds now; a plain object is read
+ * as it is, so a stub host and a test need no schema. Every rule is the one
+ * ADR-0114 states for `sessionDefaults`: a value outside its band or of the
+ * wrong type has that field dropped and named once through `onDropped`, never
+ * clamped, while the rest of the record keeps answering. The record adds two
+ * shapes of its own: a model key must be one `provider/model` pair, and an entry
+ * must be a set of fields.
+ */
+export function readModelSettings(value: unknown,
+  onDropped?: (field: string) => void): ModelSettings {
+  let raw: unknown = value;
+  if (isLiveReference(raw)) {
+    try {
+      raw = raw.get();
+    } catch {
+      return EMPTY_MODEL_SETTINGS;
+    }
+  }
+  if (raw === undefined || raw === null) return EMPTY_MODEL_SETTINGS;
+  if (!isRecord(raw)) {
+    onDropped?.(MODEL_SETTINGS_CONFIG_KEY);
+    return EMPTY_MODEL_SETTINGS;
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'differentiateModels' && key !== 'subagentsInheritParent'
+      && key !== 'models') onDropped?.(key);
+  }
+  let differentiateModels = false;
+  if (record['differentiateModels'] !== undefined) {
+    if (typeof record['differentiateModels'] === 'boolean') {
+      differentiateModels = record['differentiateModels'];
+    } else onDropped?.('differentiateModels');
+  }
+  let subagentsInheritParent = false;
+  if (record['subagentsInheritParent'] !== undefined) {
+    if (typeof record['subagentsInheritParent'] === 'boolean') {
+      subagentsInheritParent = record['subagentsInheritParent'];
+    } else onDropped?.('subagentsInheritParent');
+  }
+  const models: Record<string, ModelSettingsEntry> = {};
+  const rawModels = record['models'];
+  if (rawModels !== undefined) {
+    if (!isRecord(rawModels)) {
+      onDropped?.('models');
+    } else {
+      const entries = rawModels as Record<string, unknown>;
+      for (const [key, candidate] of Object.entries(entries)) {
+        if (!isModelKey(key)) {
+          onDropped?.(`models.${key}`);
+          continue;
+        }
+        if (!isRecord(candidate)) {
+          onDropped?.(`models.${key}`);
+          continue;
+        }
+        const entry: { enabled?: boolean; t1Percent?: number; t1Tokens?: number } = {};
+        for (const field of Object.keys(candidate)) {
+          if (field !== 'enabled' && field !== 't1Percent' && field !== 't1Tokens') {
+            onDropped?.(`models.${key}.${field}`);
+          }
+        }
+        const enabled = candidate['enabled'];
+        if (enabled !== undefined) {
+          if (typeof enabled === 'boolean') entry.enabled = enabled;
+          else onDropped?.(`models.${key}.enabled`);
+        }
+        const percent = candidate['t1Percent'];
+        if (percent !== undefined) {
+          const whole = wholePercent(percent);
+          if (whole === null) onDropped?.(`models.${key}.t1Percent`);
+          else entry.t1Percent = whole;
+        }
+        const tokens = candidate['t1Tokens'];
+        if (tokens !== undefined) {
+          if (isBar(tokens)) entry.t1Tokens = tokens;
+          else onDropped?.(`models.${key}.t1Tokens`);
+        }
+        models[key] = Object.freeze(entry);
+      }
+    }
+  }
+  return Object.freeze({ differentiateModels, subagentsInheritParent,
+    models: Object.freeze(models) });
+}
+
+/**
+ * The entry the record has for one model, or null when the switch is off or the
+ * model is not in the record. The caller passes the model key `provider/id`.
+ */
+export function modelEntryOf(modelSettings: ModelSettings,
+  modelKey: string | null): ModelSettingsEntry | null {
+  if (!modelSettings.differentiateModels || modelKey === null) return null;
+  return modelSettings.models[modelKey] ?? null;
+}
+
+/** One side of the settings chain: a session's own saved values and its model. */
+export interface SettingsSource {
+  readonly policy: SessionPolicy;
+  readonly modelKey: string | null;
+}
+
+/**
+ * The one function a session resolves its trigger settings through at a boundary
+ * (ISSUE-1375, ADR-0140 decision 6). The source is parent-first exactly when the
+ * mount passes a parent (override on and the session is a subagent); the model
+ * entry is read only when the switch is on and the source names a model. The
+ * child's own window is the one every share resolves against.
+ */
+export function boundarySettingsOf(input: {
+  readonly session: SettingsSource;
+  readonly parent: SettingsSource | null;
+  readonly windowTokens: number | null;
+  readonly defaults: SessionDefaults;
+  readonly modelSettings: ModelSettings;
+}, onRefused?: (message: string) => void): TriggerPolicyOverrides {
+  const source = input.parent ?? input.session;
+  return triggerOverridesOf(source.policy, input.windowTokens, input.defaults,
+    modelEntryOf(input.modelSettings, source.modelKey), onRefused);
+}
+
+/** Which layer the status line names: the session's own, the model's, or the defaults. */
+export type SettingsLayer = 'session' | 'model' | 'defaults';
+
+/** The layer in force under the record, by the same precedence the latch reads. */
+export function settingsLayerOf(policy: SessionPolicy,
+  modelEntry: ModelSettingsEntry | null): SettingsLayer {
+  if (Object.keys(policy).length > 0) return 'session';
+  return modelEntry === null ? 'defaults' : 'model';
 }
 
 /**
@@ -627,7 +811,23 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
  */
 export function triggerOverridesOf(policy: SessionPolicy,
   windowTokens: number | null,
-  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS): TriggerPolicyOverrides {
+  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS,
+  modelEntry: ModelSettingsEntry | null = null,
+  /** Named once when the entry's size is refused; the field alone is dropped. */
+  onRefused?: (message: string) => void): TriggerPolicyOverrides {
+  // ADR-0140 decision 3: within one entry the share wins when both forms stand,
+  // exactly as a `policy.json` reads its own two spellings. A share with no
+  // window resolves no count, so the entry's own count is the fallback then.
+  let entryTokens: number | null = null;
+  if (modelEntry !== null) {
+    if (modelEntry.t1Percent !== undefined) {
+      entryTokens = windowTokens === null
+        ? modelEntry.t1Tokens ?? null
+        : tokensFor(windowTokens, modelEntry.t1Percent / 100);
+    } else if (modelEntry.t1Tokens !== undefined) {
+      entryTokens = modelEntry.t1Tokens;
+    }
+  }
   let t1Tokens: number | null;
   if (policy.t1TriggerRatio !== undefined) {
     t1Tokens = windowTokens === null
@@ -635,6 +835,21 @@ export function triggerOverridesOf(policy: SessionPolicy,
       : tokensFor(windowTokens, policy.t1TriggerRatio);
   } else if (policy.pruneThresholdTokens !== undefined) {
     t1Tokens = policy.pruneThresholdTokens;
+  } else if ((modelEntry !== null
+    && (modelEntry.t1Percent !== undefined || modelEntry.t1Tokens !== undefined))) {
+    // The entry names the size, so it sits between the session's file and the
+    // defaults even when no window resolves its share. ADR-0140 decision 5: a
+    // count above the window can never fire. The size alone is refused and
+    // named, never clamped; the entry's other fields stay in force, above all
+    // its off switch, and the size falls to the next layer.
+    if (entryTokens !== null && windowTokens !== null && entryTokens > windowTokens) {
+      onRefused?.(`the model's T1 bar ${String(entryTokens)} is above its context window `
+        + String(windowTokens));
+      t1Tokens = defaults.t1TriggerRatio !== undefined && windowTokens !== null
+        ? tokensFor(windowTokens, defaults.t1TriggerRatio) : null;
+    } else {
+      t1Tokens = entryTokens;
+    }
   } else if (defaults.t1TriggerRatio !== undefined) {
     t1Tokens = windowTokens === null
       ? null
@@ -643,7 +858,8 @@ export function triggerOverridesOf(policy: SessionPolicy,
     t1Tokens = null;
   }
   return {
-    enabled: policy.enabled ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled,
+    enabled: policy.enabled ?? modelEntry?.enabled
+      ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled,
     t1Tokens,
     t2PostPassRatio: policy.t2PostPassRatio ?? defaults.t2PostPassRatio ?? null,
     tierLineRatio: policy.tierLineRatio ?? defaults.tierLineRatio ?? null,

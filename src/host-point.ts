@@ -11,6 +11,8 @@
  * `defaultMaxTokens`, else 0. A null window or reserved value is "the inputs
  * are unavailable", never a guessed number.
  */
+import { t1FireTargetOf } from '@cremator/core';
+
 export const HOST_COMPACTION_THRESHOLD_RATIO = 0.8;
 
 /** The host's documented completion headroom, in tokens. */
@@ -54,7 +56,7 @@ export function hostPointOf(input: HostPointInput): number | null {
 }
 
 export interface T1Target {
-  /** The effective target: `min(baseline + threshold, stop)`. */
+  /** The effective target: `min(baseline + threshold, stop)`, drawn as an integer. */
   readonly rearmAt: number;
   /** True when the stop line, not the baseline plus bar, wins. */
   readonly capped: boolean;
@@ -75,20 +77,12 @@ export interface T1Target {
  */
 export function t1TargetOf(baselineTokens: number | null, thresholdTokens: number | null,
   windowTokens: number | null): T1Target | null {
-  if (thresholdTokens === null || !Number.isFinite(thresholdTokens) || thresholdTokens <= 0) {
-    return null;
-  }
   if (windowTokens === null || !Number.isSafeInteger(windowTokens) || windowTokens <= 0) {
     return null;
   }
-  // A null or malformed baseline is "no rebuild baseline": the cold build's
-  // target is the bar itself, capped by the same stop line.
-  const baseline = baselineTokens !== null && Number.isSafeInteger(baselineTokens)
-    && baselineTokens >= 0 ? baselineTokens : null;
-  const uncapped = (baseline ?? 0) + thresholdTokens;
-  const stop = Math.ceil(windowTokens * 0.7);
-  // ISSUE-1181 minor5: an odd window's half-window bar is fractional. Draw the
-  // next-fire line as the first integer at or above it, never as a null line.
-  const rearmAt = Math.ceil(Math.min(uncapped, stop));
-  return { rearmAt, capped: rearmAt < uncapped };
+  // The drawn line and the trigger's own growth point are one computation
+  // (`t1FireTargetOf`, packages/core), so the popover can never name a fire the
+  // trigger would not make. Only the window-unusable case is the dock's own.
+  const fire = t1FireTargetOf(baselineTokens, thresholdTokens, windowTokens);
+  return fire === null ? null : { rearmAt: fire.at, capped: fire.capped };
 }

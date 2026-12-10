@@ -10,7 +10,7 @@ The plugin never refuses a host by version: `cremator-opencode` targets OpenCode
 is tested against dsh `0.2.2-rc.1` and `0.2.3-alpha.3`, and behavior selects on probed capabilities
 with the dsh peer range left open (`>=0.0.0-0`).
 
-**Status: no test suite ships in this repository; live 2.4.0 verification pending.** Live 2.2.5
+**Status: offline functional tests; live 2.4.0 verification pending.** Live 2.2.5
 runs and earlier 36-record runs (`1c`, `1i`, `2a`, `3b`) are withdrawn and not citable. The
 package targets `@opencode/cli` 2.4.0 (type-only devDependencies `@opencode/plugin@2.4.0`,
 `@opencode/ai@2.4.0`, `@opencode/schema@2.4.0`). All tiered ladder defaults (`100,000` / `40%` /
@@ -89,7 +89,7 @@ compaction rows used only when opting into single-tier `crematorAskScope: "expan
 OpenCode loads the `./server` export (`dist/server.js`, `{ id: "cremator-opencode", setup(context) }`).
 The `./tui` and `./gui-experimental` exports add the `/cremate` menu entry and display-only status
 surface (composer pill on desktop, toasts in terminal). For a local checkout, build first
-and set `package` to `file:///<path to the folder where the adapter is unpacked>`.
+and set `package` to `file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode`.
 
 OpenCode 2.4.0 calls `setup` once per location in one server process. Locations sharing a storage
 root join one process-wide mount (one ledger and ask lane per session); later locations with
@@ -104,20 +104,20 @@ different options log `mount-shared` and the first mount's options win.
 | `crematorPruneThresholdTokens` | Positive integer or `null` | `null` (`100000` in tiered mode) | Token bar for automatic T1 prune crossings. |
 | `crematorDedupeClasses` | `{ supersededByReread?: boolean, callEcho?: boolean }` | All off | Optional dedupe passes; unknown class names are refused. |
 | `crematorAskTimeoutMs` | Non-negative integer (`0` = off, max `2147483647`) | `300000` | Per-ask deadline in ms; timeouts are terminal for their units. |
-| `crematorStorageRoot` | Absolute path | `~/.cremator/opencode` | Must be absolute; pass the full path, because `~` is not expanded. |
+| `crematorStorageRoot` | Absolute path | `~/.cremator/opencode` | Must be absolute (`C:/Users/<user>/.cremator/opencode`). |
 | `crematorJournalFile` | Absolute path | Off | Appends one JSON record per line; write errors never change an outcome. |
 | `excludeTools` | `string[]` | Unset | Deletes listed tools from `context.tools` before the request (e.g. `["subagent"]`). |
 
-Example with explicit storage root and test-harness tool exclusion (replace `~` with the path of
-your home folder):
+Example with explicit storage root and test-harness tool exclusion (use the home path your device
+shows on the `crematorStorageRoot` row above):
 
 ```json
 {
   "plugins": [
     {
-      "package": "file:///<path to the folder where the adapter is unpacked>",
+      "package": "file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode",
       "options": {
-        "crematorStorageRoot": "~/.cremator/opencode",
+        "crematorStorageRoot": "C:/Users/<user>/.cremator/opencode",
         "excludeTools": ["subagent"]
       }
     }
@@ -206,11 +206,11 @@ refused settings save is (`tiered-off: ...`, `save-failed: ...`, or the field th
 
 Each session owns `<crematorStorageRoot>/sessions/<sessionId>/ledger.sqlite` with sibling `blobs/`,
 `mount-state.json` (durable ask state, install facts, and tier checkpoints/counters), and
-`last-request.json` (last assembled request for `/cremate`). `':memory:'` is for throwaway runs only.
+`last-request.json` (last assembled request for `/cremate`). `':memory:'` is for tests only.
 
-The default root is `~/.cremator/opencode`. OpenCode's own data directory is never guessed or
-written. Relative roots and unsafe session ids are refused; if the ledger cannot open, requests pass
-untouched and journal `storage-unavailable`.
+The default root is `~/.cremator/opencode` (`C:\Users\<user>\.cremator\opencode` on Windows).
+OpenCode's own data directory is never guessed or written. Relative roots and unsafe session ids are
+refused; if the ledger cannot open, requests pass untouched and journal `storage-unavailable`.
 
 ## License
 

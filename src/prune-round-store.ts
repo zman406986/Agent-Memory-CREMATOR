@@ -827,6 +827,14 @@ export type TriggerReadingScale = 'host' | 'local';
  */
 export interface StoredTriggerState extends PruneWindowTriggerState {
   readonly scale?: TriggerReadingScale;
+  /**
+   * ISSUE-1377 (survey fault 5): the context window and the model the restored
+   * baseline was measured under. A resume on a smaller window or another model
+   * judges an out-of-scale baseline against the new lines without one, so the
+   * pair rides the same record and the first boundary revalidates it.
+   */
+  readonly windowTokens?: number;
+  readonly windowModel?: string;
 }
 
 /**
@@ -835,8 +843,19 @@ export interface StoredTriggerState extends PruneWindowTriggerState {
  * state.
  */
 export function withTriggerScale(state: PruneWindowTriggerState,
-  scale: TriggerReadingScale | null): StoredTriggerState {
-  return scale === null ? { ...state } : { ...state, scale };
+  scale: TriggerReadingScale | null,
+  stamp?: { readonly windowTokens: number | null; readonly model: string | null }):
+StoredTriggerState {
+  const base = scale === null ? { ...state } : { ...state, scale };
+  // ISSUE-1377 (survey fault 5): the window and model the baseline was measured
+  // under ride every trigger write, so no writer can publish a baseline without
+  // them and a resume can revalidate the pair.
+  if (stamp === undefined) return base;
+  return {
+    ...base,
+    ...(stamp.windowTokens === null ? {} : { windowTokens: stamp.windowTokens }),
+    ...(stamp.model === null ? {} : { windowModel: stamp.model }),
+  };
 }
 
 /**
@@ -880,7 +899,10 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     readonly pointBaselineConsumed?: unknown;
     readonly pointFireConsumed?: unknown;
     readonly lineArmBaseline?: unknown;
+    readonly baselineFromEstimate?: unknown;
     readonly scale?: unknown;
+    readonly windowTokens?: unknown;
+    readonly windowModel?: unknown;
   };
   const usage = state.lastFireUsage;
   const validUsage = usage === null
@@ -920,6 +942,12 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
   const lineArmBaseline = state.lineArmBaseline;
   const validLineArmBaseline = lineArmBaseline === undefined
     || typeof lineArmBaseline === 'boolean';
+  // ISSUE-1351: whether the baseline came from a local estimate. Absent means
+  // false, so a latch file written before the field keeps the ISSUE-1334 drop
+  // rule, which is what that file's baseline was measured under.
+  const baselineFromEstimate = state.baselineFromEstimate;
+  const validBaselineFromEstimate = baselineFromEstimate === undefined
+    || typeof baselineFromEstimate === 'boolean';
   // ISSUE-894: a present scale must be one of the two known values. An
   // unrecognized one is named and read as absent, which a reader with a
   // baseline treats as host tokens (the safe direction: it waits for a host
@@ -934,7 +962,7 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     || typeof state.baselinePending !== 'boolean'
     || !validBaselineReason || !validT1Count || !validT2Count || !validT1Failed45
     || !validT2Queued || !validRebuildBaseline || !validPointBaselineConsumed
-    || !validPointFireConsumed || !validLineArmBaseline) {
+    || !validPointFireConsumed || !validLineArmBaseline || !validBaselineFromEstimate) {
     nameReadRefusal(journal, sessionId, 'trigger',
       'the trigger record is structurally invalid; reading it as absent');
     return null;
@@ -952,7 +980,15 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     ...(pointBaselineConsumed === true ? { pointBaselineConsumed: true } : {}),
     ...(pointFireConsumed === true ? { pointFireConsumed: true } : {}),
     ...(lineArmBaseline === true ? { lineArmBaseline: true } : {}),
+    ...(baselineFromEstimate === true ? { baselineFromEstimate: true } : {}),
     ...(validScale && scale !== undefined ? { scale: scale as TriggerReadingScale } : {}),
+    // ISSUE-1377: a malformed stamp is read as absent, never repaired: a stamp
+    // nobody wrote cannot revalidate anything, and the baseline then keeps the
+    // rule it was written under.
+    ...(typeof state.windowTokens === 'number' && Number.isSafeInteger(state.windowTokens)
+      && state.windowTokens > 0 ? { windowTokens: state.windowTokens } : {}),
+    ...(typeof state.windowModel === 'string' && state.windowModel.length > 0
+      ? { windowModel: state.windowModel } : {}),
   };
 }
 

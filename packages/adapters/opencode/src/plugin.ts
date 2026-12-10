@@ -178,6 +178,10 @@ import {
   resolveOpencodeTieredCompaction, tierFoldMessageId, tierSummaryMessageId,
 } from './tier-config.js';
 import type { OpencodeTieredCompactionInput } from './tier-config.js';
+import { resolveOpencodeModelSettings } from './tier-config.js';
+import type {
+  OpencodeModelSettings, OpencodeModelSettingsEntry,
+} from './tier-config.js';
 import { foldOpencodeMessages, nextSummaryPart, planOpencodeTierCut } from './tier-cut-fold.js';
 import { estimateMessagesTokens, evaluateAndApplyTierBoundary } from './tier-ladder.js';
 import {
@@ -518,6 +522,9 @@ export type OpencodeJournalKind =
   // never reach the line, so the ladder stands down for this window; the line
   // names the mismatch once per window instead of leaving a silent ladder.
   | 'tier-bar-unreachable'
+  // ISSUE-1375 / ADR-0140: a per-model count above the window the boundary
+  // resolved was refused by name and dropped, never clamped.
+  | 'model-settings-refused'
   // ISSUE-735: at session open the host's `session.get` named a `parentID`.
   // One line per fork open: the parent it named, how many of the parent's
   // landed units the fork took over (moved, never re-prepared), and a named
@@ -701,7 +708,7 @@ export function fallbackByAddressGate(
  * O(passes) per call and O(passes²) over a segment, and it runs once per request
  * boundary plus once per ask apply — never per removal.
  *
- * Measured at the 105-task length
+ * Measured on `dev/bench/opencode-ledger-scale.mjs` at the 105-task length
  * (1,050 requests = 105 × 10, from the lane's measured 95 consecutive pairs
  * over 10 tasks), with one stored verdict re-applied per request: 1,049
  * applied rows, 5,245 ledger events, and a worst whole-ledger walk of 5,241
@@ -955,6 +962,12 @@ export function nextCrematedBlock(
 
 export interface OpencodeSessionEntry {
   readonly sessionId: string;
+  /**
+   * ISSUE-1375 / ADR-0140: the parent the host's `session.get` named at open,
+   * or null. The per-model record's override reads it: on, this session
+   * resolves the parent's settings against its own window.
+   */
+  readonly parentSessionId: string | null;
   readonly ledger: Ledger;
   readonly port: OpencodeMountPort;
   /**
@@ -2475,7 +2488,14 @@ export interface OpencodeMountOptions {
    * `askGrammar`, `askScope` and the prune bar once (an explicit value wins)
    * and disables the `session.compact` record lane.
    */
-  readonly tieredCompaction?: OpencodeTieredCompactionInput;
+ readonly tieredCompaction?: OpencodeTieredCompactionInput;
+  /**
+   * ISSUE-1375 / ADR-0140: the per-model record from the host JSON
+   * (crematorModelSettings), already checked by resolveOpencodeModelSettings
+   * at the config boundary. Absent means no model's entry applies and every
+   * session reads the chain it read before.
+   */
+  readonly modelSettings?: OpencodeModelSettings | null;
   /**
    * The context window the host declares for a model (ISSUE-432), read from
    * 2.4.0's `context.model` catalog by `createOpencodePlugin`. It is used only
@@ -3102,6 +3122,12 @@ export function mountOptionsFromHost(options: unknown): OpencodeMountOptions {
   const tieredRaw = options['crematorTieredCompaction'];
   const tieredCompaction = tieredRaw === undefined ? undefined
     : resolveOpencodeTieredCompaction(tieredRaw) ?? false;
+  /**
+   * ISSUE-1375 / ADR-0140: the model record is checked at the same config
+   * boundary, so a wrong name, type or band is refused at the mount rather
+   * than read as a value nobody chose.
+   */
+  const modelSettings = resolveOpencodeModelSettings(options['crematorModelSettings']);
   const names = Array.isArray(excluded)
     ? excluded.filter((name): name is string => typeof name === 'string' && name.length > 0)
     : undefined;
@@ -3119,6 +3145,7 @@ export function mountOptionsFromHost(options: unknown): OpencodeMountOptions {
     ...(dedupeClasses === null ? {} : { dedupeClasses }),
     ...(askTimeoutMs === undefined ? {} : { askTimeoutMs }),
     ...(tieredCompaction === undefined ? {} : { tieredCompaction }),
+    ...(modelSettings === null ? {} : { modelSettings }),
   };
 }
 
@@ -4085,6 +4112,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * ledger only, exactly as before.
      */
     let forkParentLedger: Ledger | null = null;
+    // ISSUE-1375: the same parent the fork reads, kept on the entry for the
+    // per-model record's override. A parent that is not open still names the
+    // settings to inherit; only the window stays the child's.
+    let forkParentId: string | null = null;
     let adoptedLanded: PendingWindowUnit[] = [];
     if (sessionGet !== undefined) {
       let parentId: string | null = null;
@@ -4095,6 +4126,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           const named = info['parentID'];
           if (typeof named === 'string' && named.length > 0 && named !== sessionId) {
             parentId = named;
+            forkParentId = named;
           }
         }
       } catch (error) {
@@ -4308,6 +4340,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     pruneTrigger.setHostPointTokens(hostPointForWindow(contextWindowTokens));
     const entry: OpencodeSessionEntry = {
       sessionId, ledger, port,
+      parentSessionId: forkParentId,
       appliedPlans: port.appliedPlanIndex?.()
         ?? new Map(seededAppliedPlans.map(plan => [plan.intentId, plan] as const)),
       engine, meter,
@@ -7063,9 +7096,15 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      */
     let foldOnlyReason: 'prefix-call' | 'invalid-window' | null = null;
     let foldOnlyCall: 'full' | 'prefix' | null = null;
+    /**
+     * ADR-0132: a press folds whatever the fold can fold, so the early answer
+     * below belongs to the automatic caller alone. The press's own row names
+     * that the tier-1 pass alone sufficed.
+     */
+    let tierOneSufficed = false;
     if (pass.ok && postPassReading < softLine) {
       const callKind = await classifyCompactionCall(entry, hostMessages);
-      if (callKind === 'full' && providerPairedMessages(messages)) {
+      if (!manualFold && callKind === 'full' && providerPairedMessages(messages)) {
         if (firstHookMessageId === null) {
           // ISSUE-1008 finding 6: a leading message without an id cannot name
           // the write-back answer; fail closed to the host's own compaction.
@@ -7091,8 +7130,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         };
         return 'answered';
       }
-      foldOnlyReason = callKind === 'prefix' ? 'prefix-call' : 'invalid-window';
-      foldOnlyCall = callKind;
+      if (manualFold) {
+        tierOneSufficed = true;
+      } else {
+        foldOnlyReason = callKind === 'prefix' ? 'prefix-call' : 'invalid-window';
+        foldOnlyCall = callKind;
+      }
     }
     const skip = (reason: string, extra: Record<string, unknown> = {}): false => {
       journal('t2-fold-skipped', {
@@ -7173,34 +7216,43 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * ADR-0112 decision 2 / ISSUE-1271: the ladder reads each share at its own
      * rung on this host too. `softLine` is the core's `t2SoftLine`, the line the
      * total after the tier-1 pass answers to; `t3SoftLine` is the core's tier-3
-     * line, the line the total after the tier-2 fold answers to. The fold is
-     * written only when the total it leaves is under both. A fold that reaches
-     * the tier-2 line but leaves a total over the tier-3 share is abandoned for
-     * tier 3 at once, exactly as dsh's `runHijackPoint` decides it
-     * (`src/tiered-compaction.ts:851-866`): the fold would only put its text
-     * inside the span the summary replaces.
+     * line, the line the total after the tier-2 fold answers to. On the
+     * automatic ladder the fold is written only when the total it leaves is
+     * under both; a fold that reaches the tier-2 line but leaves a total over
+     * the tier-3 share is abandoned for tier 3 at once, exactly as dsh's
+     * `runHijackPoint` decides it (`src/tiered-compaction.ts:851-866`): the
+     * fold would only put its text inside the span the summary replaces.
      */
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     const reachesT2 = postFoldTokens < softLine;
     const escalation: 't3-line' | null = reachesT2 && t3SoftLine !== null
       && postFoldTokens >= t3SoftLine ? 't3-line' : null;
-    const write = reachesT2 && escalation === null;
+    /*
+     * ADR-0132: the tier-2 line is the automatic caller's reason to fold. A
+     * press folds whatever the fold can fold, whatever the line and the tier-3
+     * share say; a written fold starts no tier 3, whose rung is read off the
+     * reading measured after the fold.
+     */
+    const write = manualFold || (reachesT2 && escalation === null);
     journal('tier-hijack', {
       sessionId, requestKind: 'compaction',
       decision: write ? 'write-t2' : 'run-t3',
       ...(escalation === null ? {} : { escalation }),
+      ...(manualFold && write && t3SoftLine !== null
+        && postFoldTokens >= t3SoftLine ? { nextDecision: 'measured-reading' } : {}),
       reading: postPassReading, prePassReading: reading,
       scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
       localEstimate: postPassLocalEstimate, window: windowTokens, softLine, t3SoftLine,
       shadowedTokenCount, replacementTokenCount, postFoldTokens,
       keepID, forcedT1: true,
-      ...(foldOnlyReason === null ? {} : {
-        t1Sufficient: true, call: foldOnlyCall, reason: foldOnlyReason,
+      ...(foldOnlyReason === null && !tierOneSufficed ? {} : {
+        t1Sufficient: true,
+        ...(foldOnlyReason === null ? {} : { call: foldOnlyCall, reason: foldOnlyReason }),
       }),
     });
     if (!write) {
-      // ADR-0099 decision 3 / ADR-0103 decision 4: no tier-2 row; tier 3 runs
-      // at once on the untouched surface.
+      // ADR-0099 decision 3 / ADR-0103 decision 4: on the automatic ladder no
+      // tier-2 row is written; tier 3 runs at once on the untouched surface.
       journal('t2-fold-skipped', {
         sessionId, requestKind: 'compaction', tier: 't2',
         // ISSUE-1271: a fold the tier-3 share escalates names the escalation,
@@ -7222,7 +7274,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
     }
     entry.compactionGeneration += 1;
-    entry.pruneTrigger.noteT2FoldCompleted(postFoldTokens);
+    entry.pruneTrigger.noteT2FoldCompleted();
     entry.tiers = {
       ...nextTiers, trigger: entry.pruneTrigger.snapshot(), liveRevision: null,
     };
@@ -8370,8 +8422,11 @@ type OpencodeAskOrigin = 'step' | 'idle' | 'command' | 'compaction';
  * same for all tiers"): the order also marks its arm unserved, so the hook's
  * next call serves it instead of refusing it, and at that call every step is
  * the automatic one — the forced tier-1 pass, the fold priced on the post-pass
- * reading, the write, the baseline reset, and tier 3 on a miss. The answer
- * says where the fold lands, so the item never looks inert.
+ * reading, the write, and the baseline reset. The answer says where the fold
+ * lands, so the item never looks inert. ADR-0132: the served fold is written
+ * whatever the tier-2 line and the tier-3 share say, and a written fold starts
+ * no tier 3; the reading measured after the fold decides it next. A press while
+ * a cremation is already running is refused `busy` at once, never silently.
  */
 async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
   const refusal = (reason: OpencodeCremateReason): OpencodeCremateResult => {
@@ -8381,6 +8436,10 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
     return { fired: false, reason, rows: 0 };
   };
   if (closing) return refusal('closing');
+  // ADR-0132: a press while a cremation is already running reports that at
+  // once, the way the tier-1 item does — never silence, and never "the command
+  // did not run".
+  if (cremateInFlight.has(sessionId)) return refusal('busy');
   const entry = sessionId === '' ? undefined : sessions.get(sessionId);
   if (entry === undefined) return refusal('no-session');
   if (tiered === null) return refusal('tiered-off');
@@ -9446,13 +9505,67 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
       foldArmed: trigger !== null && trigger.t2Queued === true,
     });
   };
+  /** Sessions whose refused model size was already named (ISSUE-1375). */
+  const applyPolicyRefused = new Set<string>();
   const applyPolicy = (entry: OpencodeSessionEntry): void => {
     if (tiered === null) return;
-    const overrides = overridesOf(
-      withDefaults(policies.read(policyTarget(entry.sessionId)), policyDefaults.read(selection)),
-      entry.windowTokens,
-      policyMount(),
-    );
+    const defaults = policyDefaults.read(selection);
+    let sourceRecord = policies.read(policyTarget(entry.sessionId));
+    let effective = withDefaults(sourceRecord, defaults);
+    let modelEntry: OpencodeModelSettingsEntry | null = null;
+    let modelKey: string | null = null;
+    /**
+     * ISSUE-1375 / ADR-0140: the model's entry sits between the session's own
+     * record and the all-sessions defaults. Off, or a model with no entry, is
+     * the chain that ran before, byte for byte. On with the override set, the
+     * parent's record answers when the open named a parent, and the window
+     * stays the child's own.
+     */
+    const settings = options.modelSettings ?? null;
+    if (settings !== null && settings.differentiateModels) {
+      const parent = settings.subagentsInheritParent && entry.parentSessionId !== null
+        ? sessions.get(entry.parentSessionId) ?? null : null;
+      const source = parent ?? entry;
+      const ref = source.observedModel;
+      modelKey = ref !== null && ref.provider !== null && ref.model !== null
+        ? `${ref.provider}/${ref.model}` : null;
+      modelEntry = modelKey === null ? null : settings.models[modelKey] ?? null;
+      if (parent !== null) {
+        sourceRecord = policies.read(policyTarget(parent.sessionId));
+        effective = withDefaults(sourceRecord, defaults);
+      }
+      if (modelEntry !== null) {
+        const sized = modelEntry.t1Percent !== undefined || modelEntry.t1Tokens !== undefined;
+        effective = {
+          ...effective,
+          autoPrune: sourceRecord.autoPrune ?? modelEntry.enabled ?? effective.autoPrune,
+          // A size the entry names wins over a default's; the entry itself is
+          // handed to overridesOf below, which reads its share or count.
+          t1Percent: sized && sourceRecord.t1Percent === null ? null : effective.t1Percent,
+        };
+      }
+    }
+    let overrides;
+    try {
+      overrides = overridesOf(effective, entry.windowTokens, policyMount(), modelEntry);
+    } catch (error) {
+      // ADR-0140 decision 5: a count above the model's window is refused by
+      // name and the field is dropped, never clamped. The rest of the entry
+      // still answers, and the row is written once per session, not once per
+      // policy apply (ISSUE-1375 review).
+      if (!applyPolicyRefused.has(entry.sessionId)) {
+        applyPolicyRefused.add(entry.sessionId);
+        journal('model-settings-refused', {
+          sessionId: entry.sessionId, model: modelKey,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const withoutTokens = modelEntry === null ? null : {
+        ...(modelEntry.enabled === undefined ? {} : { enabled: modelEntry.enabled }),
+        ...(modelEntry.t1Percent === undefined ? {} : { t1Percent: modelEntry.t1Percent }),
+      };
+      overrides = overridesOf(effective, entry.windowTokens, policyMount(), withoutTokens);
+    }
     entry.pruneTrigger.applySessionPolicy(overrides);
   };
   const policySetOf = (sessionId: string, draft: unknown): OpencodePolicyView => {

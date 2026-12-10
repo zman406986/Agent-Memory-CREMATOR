@@ -8,7 +8,9 @@ import type {
   ContentEstimate, RequestPrefix, SessionSnapshot, TierDecision, TieredCompactionConfig,
 } from '@cremator/core';
 import type { MountJournal } from './journal-kinds.js';
-import type { DshLlmService, DshMountSession, RacoonsSessionEntry } from './plugin.js';
+import type {
+  DshLlmService, DshMountSession, HostCompactionPoint, RacoonsSessionEntry,
+} from './plugin.js';
 import { addCrematedSums, withTriggerScale, writePruneRound } from './prune-round-store.js';
 import type { T1KeptUnit } from './prune-round-store.js';
 import type { ResolvedRacoonsStorage } from './storage.js';
@@ -18,7 +20,17 @@ import type { T3SummarySession } from './t3-summary.js';
 import { planTieredCut } from './tiered-cut.js';
 import { quoteTieredSpan, spliceTieredSpan } from './tiered-splice.js';
 import type { TieredSpliceByteFacts } from './tiered-splice.js';
+import { countFoldedChat } from './tiered-splice.js';
+import type { FoldedChatCount } from './tiered-splice.js';
 import { t1TargetOf } from './host-point.js';
+// Two counters share a name: the splice's (`./tiered-splice.js`, the fold card's
+// whole-chat figure, ISSUE-1310) and this one (every kept row at its kind's
+// density, the hijack's decision, ADR-0129 decision 5, ISSUE-1346). The second is
+// imported under its own name.
+import { countFoldedChat as countFoldedChatDensities, judgeFoldedChatCount } from './folded-chat-count.js';
+import type {
+  FoldedChatChars, FoldedChatCountRefusal, FoldedChatSession, FoldedChatVerdict,
+} from './folded-chat-count.js';
 
 export type TieredApplyResult =
   | {
@@ -26,6 +38,11 @@ export type TieredApplyResult =
       readonly shadowedTokenCount: number;
       readonly replacementTokenCount: number;
       readonly racoonsBytes: TieredSpliceByteFacts;
+      /**
+       * ADR-0129 decision 5: what the fold's row carries about the count of the
+       * folded chat; null when the caller named no line to count against.
+       */
+      readonly foldCount: FoldCountRow | null;
     }
   | { readonly applied: false };
 
@@ -39,6 +56,15 @@ export interface ApplyT2FoldInput {
   readonly estimateMessage?: (msg: unknown) => number;
   readonly flush?: (session: DshMountSession) => Promise<void>;
   readonly signal?: AbortSignal;
+  /**
+   * ADR-0129 decision 5: the tier-3 line the count of the folded chat is read
+   * against, whether that count may buy the summary in this hijack, and the
+   * mount's host probe for the cross-check the fold's row carries. Without a
+   * line the row carries no count.
+   */
+  readonly tierLine?: number | null;
+  readonly countDecidesTier3?: boolean;
+  readonly probeHostCount?: (fallbackReading: number) => Promise<HostCompactionPoint>;
 }
 
 export interface ApplyT3SummaryInput extends ApplyT2FoldInput {
@@ -165,12 +191,20 @@ export interface RunHijackPointInput {
    * automatic tier 2 entire (ISSUE-1301, the owner's 2026-12-08 ruling): the
    * forced tier-1 pass with its ask, the fold priced on the post-pass reading,
    * the same write, the same baseline reset, and tier 3 when the fold misses.
-   * Two things differ, and neither is about the reset: no queued tier 2 is
-   * required (the item folds whatever the tier state is), and the item's own
+   * Three things differ, and none is about the reset: no queued tier 2 is
+   * required (the item folds whatever the tier state is), the item's own
    * `cremate-command` row stands where the host point's `tier-hijack`
-   * prediction row would. `label` is the item's own words.
+   * prediction row would, and the tier-2 line does not decide the write
+   * (ADR-0132: a press folds whatever the fold can fold). `label` is the item's
+   * own words.
    */
   readonly manual?: { readonly label: string };
+  /**
+   * ADR-0129 decision 5: the mount's host compaction probe, asked once after
+   * the fold for its own count of the folded chat. It is a cross-check on the
+   * fold's row and decides nothing; absent, the row says it was not asked.
+   */
+  readonly probeHostCount?: (fallbackReading: number) => Promise<HostCompactionPoint>;
 }
 
 /**
@@ -181,8 +215,31 @@ export interface RunHijackPointInput {
 export interface ManualT2Report {
   /** Whether a queued tier 2 stood when the item was pressed, and was spent. */
   readonly queued: boolean;
-  /** The dry depth the fold leaves; null when no fold could be priced. */
+  /**
+   * The dry depth the fold leaves; null when no fold could be priced. A priced
+   * projection, not a measurement (ADR-0129 decision 5), floored at zero when
+   * the reading is under the fold's own price — so the item's card never
+   * prints it as the depth of the whole chat (ISSUE-1310).
+   */
   readonly postFoldTokens: number | null;
+  /**
+   * ISSUE-1310: the fold's own price — the early history it replaced, less the
+   * fold text, both on the meter that priced the quote. It is read off the
+   * quote alone: the reading less `postFoldTokens` mixes meters after a
+   * restart and counts the tier-1 pass's removal as the fold's. Zero when no
+  * fold could be priced; nothing was saved then.
+  */
+  readonly savedTokens: number;
+  /**
+   * ISSUE-1310 (owner ruling, 2026-12-09): the depth of the whole chat after
+   * the fold, counted when the fold is priced and never waited for — the fold
+   * text plus every row the cut keeps after it, on the meter that priced the
+   * fold. The item's card prints it at once. Zero when no fold could be
+   * priced; there is no fold to count behind.
+   */
+  readonly wholeChatTokens: number;
+  /** The counter that gave `wholeChatTokens` (`countFoldedChat`). */
+  readonly wholeChatTokensSource: FoldedChatCount['source'];
   /** The tier-2 share the fold must reach; null when the window is unknown. */
   readonly softLine: number | null;
   /** The tier-3 share the fold must stay under; null when there is none. */
@@ -191,8 +248,6 @@ export interface ManualT2Report {
   readonly written: boolean;
   /** The word for why nothing was written; empty when the fold was written. */
   readonly reason: string;
-  /** The depth the fold was priced on: the post-pass reading when one ran. */
-  readonly depth: number;
   /**
    * ADR-0122 / ISSUE-1301: what tier 3 did after a fold that missed, exactly as
    * the automatic ladder's miss runs it. `null` means no tier-3 attempt: the
@@ -238,6 +293,8 @@ export type T2FoldQuote =
       readonly shadowedNodes: number;
       readonly shadowedTokenCount: number;
       readonly replacementTokenCount: number;
+      /** ISSUE-1310: the whole chat behind the fold (`countFoldedChat`). */
+      readonly chatCount: FoldedChatCount;
     }
   | {
       readonly ok: false;
@@ -286,6 +343,12 @@ export function quoteT2Fold(input: {
     ...(signal === undefined ? {} : { signal }),
   });
   if (!quote.ok) return quote;
+  // ISSUE-1310 (owner ruling, 2026-12-09): the depth of the whole chat after
+  // the fold is counted here, while the fold is priced, and never waited for:
+  // the fold text plus every row the cut keeps after it, counted by the one
+  // function that priced the fold's own span.
+  const chatCount = countFoldedChat({ session, estimateMessage,
+    foldTokens: quote.replacementTokenCount, keptSeqs: cut.tailSeqs });
   return {
     ok: true,
     text,
@@ -295,6 +358,7 @@ export function quoteT2Fold(input: {
     shadowedNodes: cut.shadowedSeqs.length,
     shadowedTokenCount: quote.shadowedTokenCount,
     replacementTokenCount: quote.replacementTokenCount,
+    chatCount,
   };
 }
 
@@ -308,7 +372,8 @@ function storedTriggerOf(entry: RacoonsSessionEntry): ReturnType<typeof withTrig
   const state = entry.pruneTrigger.snapshot();
   const scale = state.lastFireUsage === null && !state.baselinePending
     ? null : entry.latchBaselineScale;
-  return withTriggerScale(state, scale);
+  return withTriggerScale(state, scale,
+    { windowTokens: entry.windowTokens, model: entry.windowModel });
 }
 
 /**
@@ -321,11 +386,95 @@ function keptNodeIdsOf(kept: ReadonlyMap<string, T1KeptUnit>): ReadonlySet<strin
 }
 
 /**
+ * What the fold's row carries about the count of the folded chat (ADR-0129
+ * decision 5): the count, what it priced, the line and the band it was read
+ * against, what it says about tier 3, and the host probe's cross-check.
+ */
+export interface FoldCountRow {
+  /** The count of the folded chat in tokens; null when none could be taken. */
+  readonly foldCount: number | null;
+  /** `kept-rows` is a direct count of the rows the fold kept; `none` when no count could be taken. */
+  readonly foldCountSource: 'kept-rows' | 'none';
+  readonly foldCountChars?: FoldedChatChars;
+  /** Why no count could be taken; present on `none` only. */
+  readonly foldCountReason?: FoldedChatCountRefusal;
+  readonly foldCountDetail?: string;
+  /** The tier-3 line the count was read against; null without a window. */
+  readonly foldCountLine: number | null;
+  /** The band around that line; null without a line or a count. */
+  readonly foldCountBand: number | null;
+  readonly foldCountVerdict: FoldedChatVerdict | 'unavailable' | 'no-line';
+  /**
+   * `runs-in-hijack` when this count bought the summary here. Everything else
+   * leaves the decision to the next boundary's billed reading.
+   */
+  readonly tier3Decision: 'runs-in-hijack' | 'next-billed-reading';
+  /** The host probe's own count after the fold: a cross-check that decides nothing. */
+  readonly hostCount: number | null;
+  readonly hostCountSource: 'host' | 'fallback' | 'not-found' | 'threw' | 'not-asked';
+  readonly hostCountReason?: string;
+}
+
+/**
+ * Count the folded chat once the splice has landed and read it against the
+ * tier-3 line (ADR-0129 decision 5). The host probe is asked for its own
+ * count for the row only: after a fold that count is the retired projection's
+ * arithmetic and decides nothing.
+ */
+async function foldCountRowOf(
+  session: FoldedChatSession,
+  tierLine: number | null,
+  countDecidesTier3: boolean,
+  probeHostCount: ((fallbackReading: number) => Promise<HostCompactionPoint>) | undefined,
+): Promise<FoldCountRow> {
+  const count = countFoldedChatDensities(session);
+  const foldCount = count.ok ? count.tokens : null;
+  let hostCount: number | null = null;
+  let hostCountSource: FoldCountRow['hostCountSource'] = 'not-asked';
+  let hostCountReason: string | undefined;
+  if (probeHostCount !== undefined) {
+    try {
+      const point = await probeHostCount(foldCount ?? 0);
+      if (point.found && point.source === 'host') {
+        hostCount = point.reading;
+        hostCountSource = 'host';
+      } else {
+        hostCountSource = point.found ? 'fallback' : 'not-found';
+        hostCountReason = point.reason;
+      }
+    } catch (error) {
+      hostCountSource = 'threw';
+      hostCountReason = error instanceof Error ? error.message : String(error);
+    }
+  }
+  const judged = count.ok && tierLine !== null ? judgeFoldedChatCount(count.tokens, tierLine) : null;
+  const foldCountVerdict: FoldCountRow['foldCountVerdict'] = !count.ok ? 'unavailable'
+    : judged === null ? 'no-line' : judged.verdict;
+  return {
+    foldCount,
+    foldCountSource: count.ok ? 'kept-rows' : 'none',
+    ...(count.ok ? { foldCountChars: count.chars } : { foldCountReason: count.reason }),
+    ...(!count.ok && count.detail !== undefined ? { foldCountDetail: count.detail } : {}),
+    foldCountLine: tierLine,
+    foldCountBand: judged?.band ?? null,
+    foldCountVerdict,
+    tier3Decision: countDecidesTier3 && foldCountVerdict === 'over'
+      ? 'runs-in-hijack' : 'next-billed-reading',
+    hostCount,
+    hostCountSource,
+    ...(hostCountReason === undefined ? {} : { hostCountReason }),
+  };
+}
+
+/**
  * Plan, fold, and atomically splice early session history for Tier-2 (T2).
  * Fails closed on insufficient turns or splice refusal.
  */
 export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyResult> {
-  const { session, entry, tiered, turn, step, journal, estimateMessage, flush, signal } = input;
+  const {
+    session, entry, tiered, turn, step, journal, estimateMessage, flush, signal,
+    tierLine, countDecidesTier3, probeHostCount,
+  } = input;
   const sessionId = entry.sessionId;
   const capturedSurface = [...(session.surface?.nodes ?? [])];
 
@@ -369,11 +518,17 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     return { applied: false };
   }
 
+  // ADR-0129 decision 5: the fold's row carries the count of the folded chat,
+  // taken on the surface the splice left before anything else touches it.
+  const foldCount = tierLine === undefined ? null
+    : await foldCountRowOf(session, tierLine, countDecidesTier3 === true, probeHostCount);
+
   journal('t2-folded', {
     sessionId,
     turn,
     step,
     tier: 't2',
+    ...(foldCount === null ? {} : foldCount),
     priceSeq: splice.priceSeq,
     replacementSeq: splice.replacementSeq,
     lastSeqBeforeBlock: splice.lastSeqBeforeBlock,
@@ -398,6 +553,7 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     shadowedTokenCount: splice.shadowedTokenCount,
     replacementTokenCount: splice.replacementTokenCount,
     racoonsBytes: splice.racoonsBytes,
+    foldCount,
   };
 }
 
@@ -539,6 +695,8 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     shadowedTokenCount: splice.shadowedTokenCount,
     replacementTokenCount: splice.replacementTokenCount,
     racoonsBytes: splice.racoonsBytes,
+    // A tier-3 summary is never the fold whose chat was counted.
+    foldCount: null,
   };
 }
 
@@ -693,21 +851,43 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
 }
 
 /**
- * Finish one written T2 or T3 splice at the hijack point: clear the stale host
- * reading, count the generation, refresh the local estimate, set the trigger's
- * post-splice baseline at the reading the fold used and its own scale, and
- * publish the trigger state. The same steps `runTieredBoundary` takes after a
- * splice. ADR-0100: `reading` is the post-tier-1 reading when a forced pass
- * ran, so the baseline is derived from the surface the fold left; `readingScale`
- * names that reading's source (ISSUE-1038).
+ * ADR-0129 decision 4: a written splice is finished from two callers — the host
+ * compaction point's chain and the boundary that runs the summary a fold still
+ * owes — so the fields they share are named once here.
  */
-async function finishHijackSplice(input: RunHijackPointInput,
+interface SpliceFinishInput {
+  readonly session: DshMountSession;
+  readonly entry: RacoonsSessionEntry;
+  readonly estimate: ContentEstimate;
+  readonly prefix: RequestPrefix | null;
+  readonly target: ResolvedRacoonsStorage | undefined;
+  readonly journal: MountJournal;
+  readonly syncPass: RunHijackPointInput['syncPass'];
+  readonly measureRequest: RunHijackPointInput['measureRequest'];
+}
+
+/**
+ * Finish one written T2 or T3 splice: clear the stale host reading, count the
+ * generation, refresh the local estimate, set the trigger's next baseline and
+ * publish the trigger state. The same steps `runTieredBoundary` takes after a
+ * splice.
+ *
+ * ADR-0129 decision 5 splits the two rungs here. A tier-2 fold sets NO baseline
+ * of its own: the host bills the request this pre-step leaves behind, so the
+ * fold's real result is the next boundary's reading and the latch defers its
+ * baseline to it (`post-t2`). A tier-3 summary keeps the baseline it always had
+ * (`reading` less the splice's priced saving, ADR-0099), and the over-share arm
+ * of ADR-0126 decision 3 reads that same number — a rung this change does not
+ * touch. ISSUE-1038: `readingScale` names the reading's source.
+ */
+async function finishHijackSplice(input: SpliceFinishInput,
   applied: Extract<TieredApplyResult, { readonly applied: true }>,
   tier: 't2' | 't3',
-  noteBaseline: (postSpliceTokens: number) => boolean,
   reading: number, readingScale: 'host' | 'local'): Promise<ContentEstimate> {
   const { session, entry, prefix, target, journal, syncPass, measureRequest } = input;
   entry.billedPromptTokens = null;
+
+  entry.lastAssistantOutputTokens = null;
   entry.compactionGeneration += 1;
   // ISSUE-1170: the landed replacement row is the only source of these sums. Its
   // own `racoonsBytes` facts are added raw to the session's carrier; a refused
@@ -730,15 +910,21 @@ async function finishHijackSplice(input: RunHijackPointInput,
     // reading the fold used, so a failed estimate refresh cannot lose the
     // completion.
   }
+  if (readingScale === 'host') entry.hostReadingSeen = true;
   const saved = applied.shadowedTokenCount - applied.replacementTokenCount;
   const postTokens = Math.max(0, Math.round(reading - saved));
-  // ISSUE-1038: the post-splice baseline is the reading the fold used, so its
-  // scale tag is that reading's own — never the scale the pre-splice baseline
-  // was saved with. Written in the same step as the baseline (ISSUE-894's
-  // pattern), so a restart's scale guard reads a matching number.
-  const stored = noteBaseline(postTokens);
-  if (readingScale === 'host') entry.hostReadingSeen = true;
-  if (stored) entry.latchBaselineScale = readingScale;
+  if (tier === 't2') {
+    // ADR-0129 decision 5: the fold's measured result is the next reading. The
+    // queue and the miss are spent and the baseline is deferred; no priced
+    // projection becomes a baseline.
+    entry.pruneTrigger.noteT2FoldCompleted();
+  } else {
+    // ISSUE-1038: the post-splice baseline is the reading the summary used, so
+    // its scale tag is that reading's own — never the scale the pre-splice
+    // baseline was saved with (ISSUE-894's pattern).
+    const stored = entry.pruneTrigger.noteTierSpliceCompleted(postTokens);
+    if (stored) entry.latchBaselineScale = readingScale;
+  }
   /*
    * ADR-0126 decision 3 (owner, 2026-12-08: "T3 over N% = native compaction next
    * trigger (and reset everything)"): a tier-3 result over N — the tier-3 share
@@ -780,46 +966,63 @@ export function foldReachesLine(postFoldTokens: number, softLine: number): boole
 }
 
 /**
- * ADR-0099: run the queued tier 2 at the host-compaction hijack point. The
- * dry fold decides: at or below the 40% soft line it is written, and a miss
- * abandons it without a row and runs tier 3 at once on the pre-fold surface —
- * the tier-1-pruned surface when a tier-1 pass ran, the unpruned one when it
- * failed. Tier 2 makes no model call either way; a T2 whose write is refused
- * is abandoned the same way, because the refused write left the surface it
- * priced untouched.
+ * ADR-0099: run the tier chain at the host-compaction hijack point. ADR-0129
+ * decision 4 states the chain: one forced tier-1 pass, then the tier-2 fold,
+ * which is written at the point, then tier 3 only when the reading measured
+ * after the fold is still over the line. The chain runs at the point whether or
+ * not a queued tier 2 stands: the point is a trigger and decides no tier.
  *
- * ADR-0099 decision 10 (owner's model, 2026-12-07) adds one escalation reason
- * beside the dry miss: a post-fold total at or above the tier line drawn from
- * the tier-3 share (the total after tier 2 is over the tier-3 share). It
- * abandons the fold exactly as a dry miss does.
+ * The dry write test of ADR-0099 decision 3 and decision 10's priced escalation
+ * are retired for the automatic chain (ADR-0129 decision 5): a fold the priced
+ * projection called a miss is written and measured instead, and the paid summary
+ * is bought only by a measured miss. Nothing else stops the write but a quote
+ * with no span to fold. The queue is spent either way and the fold records the
+ * tier-2 pass.
  *
- * The queue is consumed here whether the fold is written or abandoned. A
- * written T2 records the pass and sets its post-splice baseline; an abandoned
- * fold consumes every tier counter and the T3 result sets its own baseline.
+ * ADR-0129 decision 5: once the fold is written the folded chat is counted at
+ * once (`countFoldedChat`, every kept row at its kind's density). Over the
+ * tier-3 line by more than the band, tier 3 runs in this hijack. Under it by
+ * more than the band, none runs. Inside the band, and when no count can be
+ * taken, the next boundary's billed reading decides, as it confirms the count
+ * in every case.
  *
- * ADR-0100: before the dry fold the hijack runs the step's one tier-1 pass
- * (when the mount reports none ran earlier) and uses the post-pass reading it
- * leaves; a finished pass at or below the 40% line ends the hijack with no fold
- * and no summary, at the host point too (ADR-0099 decision 10). A failed pass leaves the
- * pre-pass reading in charge, so the fold runs on the unpruned surface exactly
- * as this record states.
+ * A manual press keeps its own rules (ADR-0122, ADR-0130, ADR-0132): it folds
+ * whatever the quote can fold, whatever the tier-2 line and the tier-3 share
+ * say, prices its fold on the post-pass reading, and starts no tier 3 of its
+ * own, whatever the count says; the reading billed after the fold decides
+ * that next for it.
+ *
+ * ADR-0100: before the fold the hijack runs the step's one tier-1 pass (when the
+ * mount reports none ran earlier) and uses the post-pass reading it leaves; a
+ * finished pass at or below the 40% line ends the hijack with no fold and no
+ * summary, at the host point too (ADR-0129 decision 6: that result released the
+ * hold). A failed pass leaves the pre-pass reading in charge, so the fold runs
+ * on the unpruned surface exactly as this record states.
+ *
+ * ADR-0132: that early end belongs to the automatic caller. A press folds
+ * whatever the fold can fold, whatever the tier-2 line says, and says so in
+ * plain words when there is nothing to fold.
  */
 export async function runHijackPoint(input: RunHijackPointInput): Promise<HijackOutcome> {
   const {
     session, entry, tiered, turn, step, reading: prePassReading, estimate, prefix, llm, target,
     journal, syncPass, measureRequest, estimateMessage, flush, signal, timeoutMs,
+    probeHostCount: probeHost,
   } = input;
   const { windowTokens, thresholdTokens, source, reason, gateReading } = input.hijack;
   const sessionId = entry.sessionId;
   const manual = input.manual;
 
   // ADR-0122: a manual press folds whatever the tier state is, so the queue is
-  // spent when it stands and the press proceeds without one. The host point's
-  // own pass still needs the queue: no queue, no hijack.
+  // spent when it stands and the press proceeds without one.
+  //
+  // ADR-0129 decision 4: the host point runs the chain whether or not a queued
+  // tier 2 stands. ADR-0099's queue requirement stood the chain down for want of
+  // an arm, and an arm that only a pass result may set would leave the point
+  // with nothing to do in exactly the rounds this record is about. The point is
+  // a trigger and decides no tier, so a round that armed nothing still reaches
+  // the forced pass, the fold and the measured tier-3 test.
   const queued = entry.pruneTrigger.consumeT2Queue();
-  if (!queued && manual === undefined) {
-    return { tier: null, spliced: false, estimate };
-  }
   // ADR-0099 R-A: spend the queue in the STORED trigger state before the
   // forced pass, the dry quote or any tier-3 ask. A restart after a crash in
   // any of those finds nothing queued and the host compacts at its next
@@ -840,8 +1043,10 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(manual === undefined ? {} : { item: manual.label, queued }) });
     if (manual !== undefined) {
       return { tier: 't2', spliced: false, estimate,
-        manual: { queued, postFoldTokens: null, softLine: null, t3SoftLine: null,
-          written: false, reason: 'no-soft-line', depth: prePassReading, tier3: null } };
+        manual: { queued, postFoldTokens: null, savedTokens: 0, wholeChatTokens: 0,
+          wholeChatTokensSource: 'chars-over-four',
+          softLine: null, t3SoftLine: null,
+          written: false, reason: 'no-soft-line', tier3: null } };
     }
     return { tier: null, spliced: false, estimate };
   }
@@ -887,21 +1092,19 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
   // ADR-0099 decision 10: the share decides the rung, so a pass that brings the
   // depth under the tier-2 share ends the ladder at the host point too; the host
   // then compacts on the surface the pass left, or declines under its own point.
-  if (t1Finished && reading < softLine) {
-    // ADR-0122 decision 2: a press has no host prediction to make, so its own
-    // row stands in the `tier-hijack` row's place and carries the same fields.
-    journal(manual === undefined ? 'tier-hijack' : 'cremate-command', {
+  const tierOneSufficed = t1Finished && reading < softLine;
+  /*
+   * ADR-0132: the line is the automatic caller's reason to stop. A press folds
+   * whatever the fold can fold, whatever the line says, so it falls through to
+   * the quote below and its own row names that the tier-1 pass alone sufficed.
+   */
+  if (tierOneSufficed && manual === undefined) {
+    journal('tier-hijack', {
       sessionId, turn, step, source, reading, threshold: thresholdTokens, window: windowTokens,
       softLine, decision: 't1-sufficient', forcedT1: forced !== null,
-      ...(manual === undefined ? {} : { item: manual.label, queued }),
       ...(gateReading === undefined ? {} : { gateReading }),
       ...(reason === undefined ? {} : { fallbackReason: reason }),
     });
-    if (manual !== undefined) {
-      return { tier: 't2', spliced: false, estimate, manual: {
-        queued, postFoldTokens: null, softLine, t3SoftLine, written: false,
-        reason: 't1-sufficient', depth: reading, tier3: null } };
-    }
     return { tier: null, spliced: false, estimate };
   }
 
@@ -920,20 +1123,27 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     : null;
   const foldReachesT2 = postFoldTokens !== null && foldReachesLine(postFoldTokens, softLine);
   /*
-   * ADR-0099 decision 10: the total the fold leaves decides the rung, and only
-   * the shares are read. A fold that reaches the tier-2 share is still abandoned
-   * for tier 3 when the total it leaves is over the tier-3 share — the fold would
-   * only put its text inside the span the summary replaces, and abandoning it
-   * leaves the tier-3 request on the prefix the surface already carries (the
-   * cache-hit claim of ADR-0099 R3). The host point decides nothing here: it is
-   * where this hijack runs, not a reason to escalate.
+   * ADR-0099 decision 10's priced escalation, kept as a row fact. It decides no
+   * write now: the automatic chain writes on the quote and reads its rung off
+   * the measured reading after the fold (ADR-0129 decisions 4 and 5), and a
+   * press writes on the quote whatever this says (ADR-0132). A press whose fold
+   * still lands over the tier-3 share starts no tier 3; its row says the
+   * measured reading decides that next.
    */
   const escalation: 't3-line' | null = postFoldTokens === null
     ? null
     : foldReachesLine(postFoldTokens, softLine)
       ? (t3SoftLine !== null && postFoldTokens >= t3SoftLine ? 't3-line' : null)
       : null;
-  const writeT2 = foldReachesT2 && escalation === null;
+  /*
+   * ADR-0132: a press folds whatever the fold can fold, so the tier-2 line is
+   * the automatic caller's reason to fold and no longer the press's. Both
+   * callers write whenever the quote is good — the one write test they share.
+   * The automatic ladder then reads its rung off the measured reading after the
+   * fold (ADR-0129 decision 5); a press reads it there too.
+   */
+  const automatic = manual === undefined;
+  const writeT2 = quote.ok;
 
   /**
    * ADR-0122: the item's own numbers, built once and carried out on every
@@ -942,11 +1152,15 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
   let report: ManualT2Report | null = manual === undefined ? null : {
     queued,
     postFoldTokens,
+    savedTokens: quote.ok
+      ? quote.shadowedTokenCount - quote.replacementTokenCount : 0,
+    wholeChatTokens: quote.ok
+      ? quote.chatCount.tokens : 0,
+    wholeChatTokensSource: quote.ok ? quote.chatCount.source : 'chars-over-four',
     softLine,
     t3SoftLine,
     written: writeT2,
-    reason: writeT2 ? '' : (quote.ok ? escalation ?? 'dry-miss-45' : quote.reason),
-    depth: reading,
+    reason: quote.ok ? '' : quote.reason,
     tier3: null,
   };
   journal(manual === undefined ? 'tier-hijack' : 'cremate-command', {
@@ -955,32 +1169,91 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     softLine,
     t3SoftLine,
     postFoldTokens,
+    // ISSUE-1310: the whole chat behind the fold, counted when it was priced.
+    ...(quote.ok ? { wholeChatTokens: quote.chatCount.tokens,
+      wholeChatTokensSource: quote.chatCount.source } : {}),
     // ISSUE-1189: the host's own pre-pass answer the gate decided on, when the
     // step's tier-1 pass changed the surface the quote above prices.
     ...(gateReading === undefined ? {} : { gateReading }),
     ...(manual === undefined ? {} : { item: manual.label, queued }),
     // ISSUE-1301: the press journals the automatic decision word, because it
-    // takes the automatic step: a fold the line refuses runs tier 3 here too.
+    // takes the automatic step: a fold that cannot be built or written is the
+    // only miss that runs tier 3 here.
     decision: writeT2 ? 'write-t2' : 'run-t3',
     ...(escalation === null ? {} : { escalation }),
+    // ADR-0132: a press's written fold that still lands over the tier-3 share
+    // starts no tier 3; the reading measured after the fold decides it next.
+    ...(!automatic && writeT2 && postFoldTokens !== null
+      && t3SoftLine !== null && postFoldTokens >= t3SoftLine
+      ? { nextDecision: 'measured-reading' } : {}),
     // ADR-0100: whether this hijack ran the forced tier-1 pass itself; the
     // `tier-hijack-t1` line beside it names the pass and its post reading.
     forcedT1: forced !== null,
+    // ADR-0132: a press whose tier-1 pass alone sufficed folds anyway, and its
+    // row names that the tier-2 line was crossed instead of hiding it.
+    ...(tierOneSufficed ? { t1Sufficient: true } : {}),
     ...(quote.ok ? {} : { reason: quote.reason }),
     ...(reason === undefined ? {} : { fallbackReason: reason }),
   });
+  /**
+   * The chain's tier-3 step: one paid summary, finished like any splice. The
+   * reading is the number the summary was bought on, with its scale, and the
+   * two reports are the manual press's answers when it is the caller.
+   */
+  const runTierThree = async (
+    t3Reading: number,
+    t3Scale: 'host' | 'local',
+    written: ManualT2Report | null,
+    refused: ManualT2Report | null,
+    refusedEstimate: ContentEstimate,
+  ): Promise<HijackOutcome> => {
+    entry.pruneTrigger.noteT3HijackAttempted();
+    const applied = await applyT3Summary({
+      session,
+      entry,
+      tiered,
+      turn,
+      step,
+      llm,
+      journal,
+      ...(estimateMessage === undefined ? {} : { estimateMessage }),
+      ...(flush === undefined ? {} : { flush }),
+      ...(signal === undefined ? {} : { signal }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+    if (applied.applied) {
+      const postEstimate = await finishHijackSplice(input, applied, 't3',
+        t3Reading, t3Scale);
+      return { tier: 't3', spliced: true, estimate: postEstimate,
+        ...(written === null ? {} : { manual: written }) };
+    }
+    if (target !== undefined) {
+      writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
+    }
+    return { tier: 't3', spliced: false, estimate: refusedEstimate,
+      ...(refused === null ? {} : { manual: refused }) };
+  };
+
   if (!writeT2) {
-    // The skip R3 names, or decision 10's escalation: no tier-2 row is written
-    // and tier 3 runs at once on the pre-fold surface — tier-1-pruned when a
-    // pass ran, unpruned when it failed.
+    // The quote refused the fold. A manual press then runs tier 3 at once on
+    // the pre-fold surface — the tier-1-pruned one when a pass ran, the
+    // unpruned one when it failed (ADR-0122). The automatic chain has no such
+    // rung: with no fold there is nothing to count that could buy the paid
+    // summary, so the ladder leaves the host's own compaction to it (ADR-0129
+    // decision 5).
     journal('t2-fold-skipped', {
       sessionId, turn, step, tier: 't2',
-      reason: quote.ok ? escalation ?? 'dry-miss-45' : quote.reason,
+      reason: quote.reason,
       postFoldTokens, softLine,
       ...(t3SoftLine === null ? {} : { t3SoftLine }),
-      ...(quote.ok ? { shadowedTokenCount: quote.shadowedTokenCount,
-        replacementTokenCount: quote.replacementTokenCount } : {}),
     });
+    if (automatic) {
+      if (target !== undefined) {
+        writePruneRound(target, entry.pruneRounds, journal, entry.sessionId,
+          storedTriggerOf(entry));
+      }
+      return { tier: 't2', spliced: false, estimate };
+    }
   } else {
     const applied = await applyT2Fold({
       session,
@@ -992,12 +1265,28 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(estimateMessage === undefined ? {} : { estimateMessage }),
       ...(flush === undefined ? {} : { flush }),
       ...(signal === undefined ? {} : { signal }),
+      tierLine: t3SoftLine,
+      countDecidesTier3: automatic,
+      ...(probeHost === undefined ? {} : { probeHostCount: probeHost }),
     });
     if (applied.applied) {
       // `applyT2Fold` ran the same plan and quote this function just ran, so
       // the two prices are the same numbers.
       const postEstimate = await finishHijackSplice(input, applied, 't2',
-        tokens => entry.pruneTrigger.noteT2FoldCompleted(tokens), reading, readingScale);
+        reading, readingScale);
+      const foldCount = applied.foldCount;
+      if (foldCount !== null && foldCount.tier3Decision === 'runs-in-hijack') {
+        // ADR-0129 decision 5: the count bought the summary. Its reading is
+        // the count itself, on the folded chat the summary now cuts.
+        journal('tier-hijack', {
+          sessionId, turn, step, tier: 't3', source: 'local',
+          reading: foldCount.foldCount, softLine, t3SoftLine,
+          foldCountBand: foldCount.foldCountBand,
+          decision: 'run-t3',
+          reason: 'fold-count-over-line',
+        });
+        return runTierThree(foldCount.foldCount ?? reading, 'local', null, null, postEstimate);
+      }
       return { tier: 't2', spliced: true, estimate: postEstimate,
         ...(report === null ? {} : { manual: report }) };
     }
@@ -1008,7 +1297,85 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     }
   }
 
+  // No fold stands under the summary: the quote refused it, the write was
+  // refused, or the press runs it on the tier-1-pruned surface (ADR-0122).
+  // The reading is the hijack's own, the number the summary is bought on.
+  return runTierThree(reading, readingScale,
+    report === null ? null : { ...report, tier3: 'written' as const },
+    report === null ? null : { ...report, tier3: 'refused' as const },
+    estimate);
+}
+
+/**
+ * ADR-0129 decision 4: the tier-3 summary a written fold owes. The fold runs at
+ * the host compaction point, and its count is taken there at once (decision 5):
+ * over the line by more than the band buys the summary in that hijack; under it
+ * by more than the band buys none; inside the band, and whenever no count could
+ * be taken, the next boundary's bill decides. The bill confirms the count in
+ * every case, so a count under the line that it contradicts leaves the summary
+ * owed, and this function runs it at that boundary: one paid call, bought by a
+ * reading the host billed, never by a priced projection.
+ *
+ * The owed fact is spent in the stored trigger state before the paid call
+ * (ADR-0099 R-A), so a crash between this boundary and the summary's rows cannot
+ * buy it twice. A summary that lands keeps the post-splice baseline ADR-0099
+ * gives it; a refused one leaves the ladder consumed, with the host's own
+ * compaction as the backstop.
+ */
+export interface RunTierThreeInput {
+  readonly session: DshMountSession;
+  readonly entry: RacoonsSessionEntry;
+  readonly tiered: TieredCompactionConfig;
+  readonly turn: number;
+  readonly step: number;
+  /** The measured reading after the fold: the number that bought this call. */
+  readonly reading: number;
+  readonly readingScale: 'host' | 'local';
+  readonly estimate: ContentEstimate;
+  readonly prefix: RequestPrefix | null;
+  readonly llm: DshLlmService | undefined;
+  readonly target: ResolvedRacoonsStorage | undefined;
+  readonly journal: MountJournal;
+  readonly syncPass: (entry: RacoonsSessionEntry, session: DshMountSession) => void;
+  readonly measureRequest: (
+    entry: RacoonsSessionEntry,
+    snapshot: SessionSnapshot,
+    prefix: RequestPrefix | null,
+  ) => ContentEstimate;
+  readonly estimateMessage?: (msg: unknown) => number;
+  readonly flush?: (session: DshMountSession) => Promise<void>;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Run the summary a fold still owes, if the latch names one. Answers the tier-3
+ * outcome; a latch with nothing owed writes nothing and answers `tier: null`.
+ */
+export async function runQueuedTierThree(input: RunTierThreeInput): Promise<HijackOutcome> {
+  const {
+    session, entry, tiered, turn, step, reading, readingScale, estimate, prefix, llm, target,
+    journal, syncPass, measureRequest, signal, timeoutMs,
+  } = input;
+  if (!entry.pruneTrigger.tierThreePending) {
+    return { tier: null, spliced: false, estimate };
+  }
+  const sessionId = entry.sessionId;
+  const softLine = entry.pruneTrigger.t2SoftLine;
+  // ADR-0099 R-A: the owed summary is spent in the stored trigger state before
+  // the paid call, so a restart after a crash here finds nothing owed and the
+  // host compacts at its next predicted point.
   entry.pruneTrigger.noteT3HijackAttempted();
+  if (target !== undefined) {
+    writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
+  }
+  journal('tier-hijack', {
+    sessionId, turn, step, tier: 't3', source: readingScale, reading,
+    softLine,
+    t3SoftLine: entry.pruneTrigger.t3SoftLine,
+    decision: 'run-t3',
+    reason: 'post-fold-line',
+  });
   const applied = await applyT3Summary({
     session,
     entry,
@@ -1017,27 +1384,17 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     step,
     llm,
     journal,
-    ...(estimateMessage === undefined ? {} : { estimateMessage }),
-    ...(flush === undefined ? {} : { flush }),
+    ...(input.estimateMessage === undefined ? {} : { estimateMessage: input.estimateMessage }),
+    ...(input.flush === undefined ? {} : { flush: input.flush }),
     ...(signal === undefined ? {} : { signal }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
   if (applied.applied) {
-    const postEstimate = await finishHijackSplice(input, applied, 't3',
-      tokens => entry.pruneTrigger.noteTierSpliceCompleted(tokens), reading, readingScale);
-    return { tier: 't3', spliced: true, estimate: postEstimate,
-      ...(report === null ? {} : { manual: { ...report, tier3: 'written' as const } }) };
+    const postEstimate = await finishHijackSplice(input, applied, 't3', reading, readingScale);
+    return { tier: 't3', spliced: true, estimate: postEstimate };
   }
-
   if (target !== undefined) {
-    writePruneRound(
-      target,
-      entry.pruneRounds,
-      journal,
-      entry.sessionId,
-      storedTriggerOf(entry),
-    );
+    writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
   }
-  return { tier: 't3', spliced: false, estimate,
-    ...(report === null ? {} : { manual: { ...report, tier3: 'refused' as const } }) };
+  return { tier: 't3', spliced: false, estimate };
 }

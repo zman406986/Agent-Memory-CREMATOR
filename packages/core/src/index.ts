@@ -242,11 +242,11 @@ export { LEVEL1_RULES, planLevel1Prune } from './prune/level1.js';
 // stop lines included, so a mount that journals one reads it from here.
 export {
   DEFAULT_TIERED_COMPACTION, PruneWindowTrigger, effectiveTierLineOf, postPassStopThresholdOf,
-  resolveContextWindowTokens, resolvePruneThresholdTokens, skipThresholdOf,
+  resolveContextWindowTokens, resolvePruneThresholdTokens, skipThresholdOf, t1FireTargetOf, t1StoodDownOf,
 } from './prune/window-trigger.js';
 export type {
-  BaselineReason, PruneWindowTriggerState, Tier, TierDecision, TieredCompactionConfig,
-  TriggerPolicyOverrides,
+  BaselineReason, PruneWindowTriggerState, T1FireTarget, Tier, TierDecision,
+  TieredCompactionConfig, TriggerPolicyOverrides,
 } from './prune/window-trigger.js';
 
 export type { CutInput, CutNode, CutResult } from './prune/early-compact-cut.js';
