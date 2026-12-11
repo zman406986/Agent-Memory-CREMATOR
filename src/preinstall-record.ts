@@ -38,6 +38,41 @@ import type { MountJournal } from './journal-kinds.js';
 /** The record's file name, beside `ledger.sqlite` and `mount-state.json`. */
 export const PREINSTALL_RECORD_FILE = 'preinstall.json';
 
+/**
+ * ISSUE-1401: the parent facts a fork's clear could not drop, by kind.
+ *
+ * `round` counts the parent's round ordinal and its latch; the two are one
+ * value pair the child's next round write replaces.
+ */
+export interface ForkClearRemainder {
+  readonly forgets: number;
+  readonly appends: number;
+  readonly keptUnits: number;
+  readonly typedPruneRequest: boolean;
+  readonly round: number;
+  readonly tableAskFired: boolean;
+}
+
+/**
+ * ISSUE-1401: whether the child's install identity stays withheld after a
+ * fork's clear only partly landed.
+ *
+ * ADR-0065 decision 2/3 withholds the identity while a parent fact still sits
+ * on the copy, and the reason is replay: the next mount must stay a fork so it
+ * never replays inherited work. Only a parent CONTENT fact can be replayed — an
+ * owed forget, an owed append, a kept unit, the parent's typed `/cremate`. The
+ * round ordinal, the latch and the first-ask flag are values the child's own
+ * next boundary write overwrites, and a target that refuses that one write for
+ * good would otherwise keep every later mount a fork with no exit. So the
+ * identity is withheld only for content; a header-only remainder is named by the
+ * `fork-clear-failed` rows and left to the next round write.
+ */
+export function forkClearWithholdsIdentity(left: ForkClearRemainder): boolean {
+  return left.forgets > 0 || left.appends > 0 || left.keptUnits > 0
+    || left.typedPruneRequest;
+}
+
+
 /** A per-process token so two writes never stage the same temp name. */
 let tempSeq = 0;
 

@@ -940,6 +940,11 @@ async function finishHijackSplice(input: SpliceFinishInput,
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     if (t3SoftLine !== null && postTokens >= t3SoftLine) {
       entry.t3RetainedPrefixAboveHostPoint = true;
+      // ISSUE-1401: the arm is a verdict about a surface measured against the
+      // tier-3 share of THIS window (t3SoftLine = floor(ratio x W) + 1). The
+      // stamp is what lets a later boundary tell whether the share the arm read
+      // is still the share a reading is judged by.
+      entry.t3ArmWindowTokens = entry.windowTokens;
       entry.pruneTrigger.noteT3ResultOverShare(postTokens);
     }
   }
@@ -955,6 +960,46 @@ async function finishHijackSplice(input: SpliceFinishInput,
   return postEstimate;
 }
 
+/**
+ * ISSUE-1401: whether the retained-prefix arm still describes the surface in
+ * front of the ladder.
+ *
+ * ADR-0126 decision 3 makes the host's compaction the next trigger after a
+ * tier-3 result over the share, and the arm stands until that compaction
+ * labels its start row. That rule is about one window: the share it compares
+ * against is a percentage of the window, and a window change re-derives the
+ * share, the tier line and the baseline. An arm the old window armed then
+ * names a condition nobody re-checks, and the hijack stays stood down for the
+ * rest of the session: the owner's case (a 500,000 window set to 200,000)
+ * leaves the arm standing against a share that no longer exists.
+ *
+ * So the arm applies only while the window it was measured under is still the
+ * current one. The host's compaction stays the ordinary exit; a window change,
+ * a model switch and a rebuild that removed bytes lower it outright.
+ */
+export function retainedPrefixArmApplies(
+  entry: Pick<RacoonsSessionEntry,
+    't3RetainedPrefixAboveHostPoint' | 't3ArmWindowTokens' | 'windowTokens'>,
+): boolean {
+  if (!entry.t3RetainedPrefixAboveHostPoint) return false;
+  // A stamp taken while the window was unknown cannot be compared; the arm
+  // keeps the pre-ISSUE-1401 behaviour (it stands until the host's compaction).
+  if (entry.t3ArmWindowTokens === null || entry.windowTokens === null) return true;
+  return entry.t3ArmWindowTokens === entry.windowTokens;
+}
+
+/**
+ * ISSUE-1401: lower the arm where the surface it names is no longer the one
+ * the ladder will judge: a window change, a model switch (a new scale for the
+ * same window) and a rebuild that removed bytes (the surface shrank under the
+ * share). The host's own compaction keeps its exit in the native handler.
+ */
+export function lowerRetainedPrefixArm(
+  entry: Pick<RacoonsSessionEntry, 't3RetainedPrefixAboveHostPoint' | 't3ArmWindowTokens'>,
+): void {
+  entry.t3RetainedPrefixAboveHostPoint = false;
+  entry.t3ArmWindowTokens = null;
+}
 /**
  * ADR-0099 decision 3: whether a dry fold reaches the 40% line. The latch's
  * soft line is the first reading strictly over 40% — `floor(0.4 × W) + 1` —

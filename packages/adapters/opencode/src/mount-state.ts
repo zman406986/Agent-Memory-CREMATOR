@@ -50,8 +50,8 @@ import fs from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
-  ApplyReceipt, NodeId, PruneWindowTriggerState, RecallId, Sha256, ToolCallId, UnitId,
-  WireAnswer,
+  ApplyReceipt, BaselineReason, NodeId, PruneWindowTriggerState, RecallId, Sha256,
+  ToolCallId, UnitId, WireAnswer,
 } from '@cremator/core';
 import type { StorageTarget } from './storage.js';
 import type { PendingWindowUnit, WindowUnitAddress } from './window-state.js';
@@ -845,6 +845,25 @@ function tierAnchorOf(value: unknown): DurableTierAnchor | null {
   return { id, sha256 };
 }
 
+/**
+ * ISSUE-1407 finding 1: every baseline reason core's `restore` accepts, named
+ * once. The record is keyed by `BaselineReason`, so a reason core adds breaks
+ * this build instead of a user's file — the validator and the restore cannot
+ * disagree about which cycle a stored baseline belongs to. A fold's own
+ * post-splice baseline (`post-t2`) is one of them: refusing it made the fold
+ * that closed a cycle read as absent on the next restart.
+ */
+const BASELINE_REASON_ACCEPTED: Readonly<Record<NonNullable<BaselineReason>, true>> = {
+  pass: true,
+  'post-t1': true,
+  'post-t2': true,
+  cold: true,
+};
+
+function isBaselineReason(value: unknown): value is NonNullable<BaselineReason> {
+  return typeof value === 'string' && Object.hasOwn(BASELINE_REASON_ACCEPTED, value);
+}
+
 /** One trigger snapshot, normalized to the shape `restore()` reads. */
 function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
   if (!isRecord(value)) return null;
@@ -855,7 +874,7 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
   if (typeof belowSinceFire !== 'boolean' || typeof baselinePending !== 'boolean') return null;
   const baselineReason = value['baselineReason'];
   if (baselineReason !== undefined && baselineReason !== null
-    && baselineReason !== 'pass' && baselineReason !== 'post-t1' && baselineReason !== 'cold') {
+    && !isBaselineReason(baselineReason)) {
     return null;
   }
   const t1Count = value['t1Count'];
@@ -890,6 +909,14 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
   const baselineFromEstimate = value['baselineFromEstimate'];
   if (baselineFromEstimate !== undefined
     && typeof baselineFromEstimate !== 'boolean') return null;
+  /**
+   * ISSUE-1407 finding 2: the tier-3 summary the ladder is waiting on. It was
+   * written by every snapshot and read by nothing, so a restart forgot the
+   * summary the fold had just asked for and asked it again. Absent means none
+   * pending, so a file written before the field restores as before.
+   */
+  const t3Pending = value['t3Pending'];
+  if (t3Pending !== undefined && typeof t3Pending !== 'boolean') return null;
   return {
     lastFireUsage,
     belowSinceFire,
@@ -907,6 +934,7 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
     ...(pointFireConsumed === true ? { pointFireConsumed: true } : {}),
     ...(lineArmBaseline === true ? { lineArmBaseline: true } : {}),
     ...(baselineFromEstimate === true ? { baselineFromEstimate: true } : {}),
+    ...(t3Pending === true ? { t3Pending: true } : {}),
   };
 }
 

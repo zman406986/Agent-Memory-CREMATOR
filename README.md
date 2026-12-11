@@ -1,24 +1,5 @@
 # CREMATOR · 记忆焚化工
 
-## Performance
-
-[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
-
-Across continuous 105-task coding sessions, the product as it stands finished all three runs without a host compaction, its fold taking the compaction's place, at a median of 39.8% less billed than control runs. The two earlier shapes delay compaction and save tokens, against turn-matched unmodified harness runs, proving the efficacy of the tool's components, which deliver even at incomplete shapes.
-
-| Rate card | Raw/Cas | Ratio | Product | Unmod. | Saving |
-| --- | --- | --- | --- | --- | --- |
-| DeepSeek (measured) | $0.15 / $0.003 | 2% | $2.40 | $3.93 | 38.9% |
-| GLM 5.3 | $1.40 / $0.26 | 18.6% | $111.52 | $175.92 | 36.6% |
-| GPT-6.1 Sol | $1.25 / $0.125 | 10% | $62.52 | $98.30 | 36.4% |
-| Claude Opus 5.5 | $15.00 / $1.50 | 10% | $713.41 | $1,129.90 | 36.9% |
-
-Product as it stands vs. unmodified runs taken immediately after: cost (USD), the three runs' tokens summed, on DeepSeek (measured) and three assumed rate cards. Raw/Cas are input prices as printed; output $0.60, $5.60, $10.00, $75.00/M.
-
-Median single runs, DeepSeek list: $0.793 against $1.317, 39.8% less.
-
-From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
-
 Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
 
 CREMATOR is a TypeScript library for coding agents. It removes tool output that is provably dead, or
@@ -33,6 +14,26 @@ than rewriting history into summaries.
 A coding agent's context fills with tool output that may no longer matter. Traditional compaction, which is basically asking the agent to summarize, is lossy and often causes needless re-reads of the same files, filling up agent context with junk again. Some existing tools attempt deterministic tool-result removal or truncation, but that cannot tell useful results from true garbage, and can incur the same lossy result.
 
 CREMATOR favors choice-driven forgetting over summarization, letting the agent decide what memory to burn away when no longer needed.
+
+## Performance
+
+Across continuous 105-task coding sessions, the product as it stands finished all three runs without a host compaction, its fold taking the compaction's place, at a median of 39.8% less billed than control runs. The two earlier shapes delay compaction and save tokens, against turn-matched unmodified harness runs, proving the efficacy of the tool's components, which deliver even at incomplete shapes.
+
+[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
+
+| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| *Product as it stands against unmodified runs (these pairs used dsh v0.2.3)* | | | | | | | |
+| Product as it stands | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
+| Unmodified harness | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
+| *Earlier shapes against earlier unmodified runs (these pairs used dsh v0.2.1)* | | | | | | | |
+| Tool results only | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
+| Tool results, arguments, and reasoning | 74 | 806 | 1 | 179.5 | $1.43 | 24.8% | 5.8% |
+| Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
+
+Median results across three 105-task continuous sessions per condition on dsh (400,000-token window). Total tokens and cost include main turns, removal queries, and host compactions or folds; savings are measured against each condition's unmodified run. † Fold in the compaction's place.
+
+From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
 
 ## How it works
 

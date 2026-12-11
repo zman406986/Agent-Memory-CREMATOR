@@ -86,9 +86,15 @@
       foldArmedNextT1: 'Fold due; runs at the next T1 point',
       // ISSUE-1382: tier 1 is stood down, so no next fire is drawn.
       t1StoodDown: 'Tier 1 is stood down; the fold runs at the compaction point',
+      // ISSUE-1394: no fold is queued at the compaction point, so the row may
+      // not promise one; the hold lifts only on a reading under the bar.
+      t1StoodDownNoFold: 'Tier 1 is stood down; no fire and no fold until the reading drops below the bar',
       // ISSUE-1375 / ADR-0140: the model's automatic chain is off, so no
       // automatic pass and no fold run; the line says just that.
-      t1AutoOff: 'Automatic cremate is off for this model',
+      // ISSUE-1393: the view cannot say which of the three switches left the
+      // chain off (the session's own, the model entry's, or no window with an
+      // explicit bar), so the row names the state and never the cause.
+      t1AutoOff: 'Automatic cremate is off',
       // ISSUE-1377: a saved bar above the context window is shown, not clamped.
       barAboveWindow: 'T1 bar is above the context window, so automatic tier 1 cannot fire',
       // ADR-0139 decision 5: the one word that marks a count drawn on the
@@ -103,7 +109,8 @@
       foldArmed: '折叠已排队；将在压缩点执行',
       foldArmedNextT1: '折叠已排队；将在下一个 T1 点执行',
       t1StoodDown: 'T1 已停用；折叠将在压缩点执行',
-      t1AutoOff: '该模型已关闭自动焚化',
+      t1StoodDownNoFold: 'T1 已停用；读数降到阈值以下之前不触发，也不折叠',
+      t1AutoOff: '自动焚化已关闭',
       barAboveWindow: 'T1 增量高于上下文窗口，自动 T1 不会触发',
       windowDefault: '默认'
     }
@@ -195,7 +202,9 @@
       // percent equals this server percent (ISSUE-1198 P2-A; ADR-0112).
       var serverPercent = {
         t1: typeof effective.t1TriggerRatio === 'number'
-          ? Math.max(10, Math.min(99, Math.round(effective.t1TriggerRatio * 100))) : null,
+          // ISSUE-1393: the same unclamped share the row's text names, so a bar
+          // above the window still borrows the route's exact count.
+          ? Math.max(10, Math.round(effective.t1TriggerRatio * 100)) : null,
         t2: typeof effective.t2PostPassRatio === 'number'
           ? Math.max(10, Math.min(99, Math.round(effective.t2PostPassRatio * 100))) : null,
         t3: typeof effective.tierLineRatio === 'number'
@@ -223,8 +232,14 @@
       var storedT3Percent = settingsSource === 'parent' ? null
         : percentOfStored(stored.tierLineRatio);
       var t1BarTokens = countOf(payload.t1BarTokens);
+      // ISSUE-1393: the row names the share the saved bar really is. A bar
+      // above the window is a share above 100% (140% for 420,000 on 300,000);
+      // clamping it to the track's 99 made the row read "99% (420k)" beside the
+      // note that the bar is above the window, and a drag from that 99 lowered
+      // the bar while the percent stayed put. The track still spans 10..99
+      // (ISSUE-1198); only the text is the truth.
       var t1BarPercent = t1BarTokens !== null && windowTokens !== null
-        ? clampPercent((t1BarTokens / windowTokens) * 100, SLIDER_MAX) : null;
+        ? Math.max(SLIDER_MIN, Math.round((t1BarTokens / windowTokens) * 100)) : null;
       // ADR-0139 decision 5: the mount writes `windowKnown: false` with the
       // default window (`defaultWindowTokens`) while the model's own window is
       // not known yet, which is the step after a mount or a model switch. The
@@ -2481,15 +2496,21 @@
           var nextFire = null;
           if (stoodDownReason) {
             var autoOff = policy.autoTriggerOff === true;
+            // ISSUE-1394: the row may name the compaction point only when a
+            // fold is queued there; with the option off and the verdict down
+            // there is no point to name, and the row says so instead.
+            var foldOn = policy.foldArmed === true && policy.foldAtCompaction === true;
             var stoodText = autoOff ? copies.t1AutoOff
-              : typeof policy.foldAtTokens === 'number' && isFinite(policy.foldAtTokens)
+              : foldOn && typeof policy.foldAtTokens === 'number' && isFinite(policy.foldAtTokens)
                 ? copies.t1StoodDown + ' (' + groupedTokens(policy.foldAtTokens) + ')'
-                : copies.t1StoodDown;
+                : foldOn ? copies.t1StoodDown : copies.t1StoodDownNoFold;
             nextFire = h('div', {
               key: 't1-stood-down',
               title: autoOff
-                ? 'Automatic cremate is off for this model, so no automatic pass and no fold run; the harness compacts on its own'
-                : 'The last T1 pass left the total above the post-pass line, so no automatic tier 1 runs. The fold runs at the harness\' native compaction point',
+                ? 'Automatic cremate is off, so no automatic pass and no fold run; the harness compacts on its own'
+                : foldOn
+                  ? 'The last T1 pass left the total above the post-pass line, so no automatic tier 1 runs. The fold runs at the harness\' native compaction point'
+                  : 'The last T1 pass left the total above the post-pass line, so no automatic tier 1 runs and the queued fold has no point to run at; a reading below the bar lifts the hold',
               style: {
                 margin: '10px 0 0',
                 color: 'var(--dsw-alias-label-secondary, GrayText)',
@@ -2502,27 +2523,28 @@
           // when a number for it arrives.
           if (!stoodDownReason && policy.windowKnown !== false
             && typeof policy.rearmAt === 'number' && isFinite(policy.rearmAt)) {
-            var hostCapped = policy.rearmCapped === true
-              && typeof policy.hostPointTokens === 'number'
-              && policy.rearmAt === policy.hostPointTokens;
-            var stopCapped = policy.rearmCapped === true && !hostCapped;
-            var reason = hostCapped ? ' — host point' : stopCapped ? ' — stop line' : '';
+            // ISSUE-1393: ADR-0126 removed the host compaction point from the
+            // target, so the only thing that caps it is the 70% stop line. The
+            // old "— host point" label named a cap the target no longer has.
+            var stopCapped = policy.rearmCapped === true;
+            var reason = stopCapped ? ' — stop line' : '';
             var fireTitle = 'Tier 1 target: ' + groupedTokens(policy.rearmAt) + ' tokens';
             if (typeof policy.baselineTokens === 'number') {
-              fireTitle += (policy.rebuildBaseline ? '; rebuilt baseline ' : '; baseline ')
+              // ISSUE-1393: the number is the stored baseline, which a pending
+              // pass is about to replace; the tooltip must not call it current.
+              fireTitle += (policy.rebuildBaseline ? '; rebuilt baseline ' : '; stored baseline ')
                 + groupedTokens(policy.baselineTokens) + ' tokens';
             }
-            if (hostCapped) fireTitle += '; capped at the harness\' native compaction point';
-            else if (stopCapped) fireTitle += '; capped at the 70% stop line';
-          nextFire = h('div', {
-            key: 'next-fire',
-            title: fireTitle,
-            style: {
-              margin: '10px 0 0',
-              color: 'var(--dsw-alias-label-secondary, GrayText)',
-              fontVariantNumeric: 'tabular-nums'
-            }
-          }, 'Next T1 fire: ' + groupedTokens(policy.rearmAt) + ' tokens' + reason);
+            if (stopCapped) fireTitle += '; capped at the 70% stop line';
+            nextFire = h('div', {
+              key: 'next-fire',
+              title: fireTitle,
+              style: {
+                margin: '10px 0 0',
+                color: 'var(--dsw-alias-label-secondary, GrayText)',
+                fontVariantNumeric: 'tabular-nums'
+              }
+            }, 'Next T1 fire: ' + groupedTokens(policy.rearmAt) + ' tokens' + reason);
           }
           // ADR-0129: one row that says the fold is due and the point it runs
           // at. The route names both: with the option on the fold runs at the

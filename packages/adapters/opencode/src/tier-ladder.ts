@@ -205,7 +205,20 @@ export async function evaluateAndApplyTierBoundary(
   const rebased = resolved.scale === 'wire'
     && (tiers.baselineScale ?? 'host') === 'local'
     && !snapshotBefore.baselinePending;
-  if (rebased) pruneTrigger.restore({ ...snapshotBefore, baselinePending: true });
+  /**
+   * ISSUE-1407 finding 7: the re-base pends a baseline, and `restore` is the
+   * wrong call for it — it is the rehydration API, so it re-derives the
+   * verdict from `t1Failed45` (`window-trigger.ts:1528`), clears
+   * `baselineFromCompaction` (`:1529`) and releases a stored hold whose
+   * carried baseline is under the line (`:1518-1523`). A re-base after a fold
+   * therefore dropped the queue the fold armed. `notePassCompleted` is the one
+   * public call that pends a baseline without naming a fold, a summary or a
+   * cold cycle, so the counters, the queue and the verdict the latch already
+   * carries survive it; its `t1FiresPending` zeroing is a no-op here, because
+   * every fire's pass resolves that counter before the next request
+   * (`plugin.ts:5815`, `:6029`, `:6773`, `:8714`).
+   */
+  if (rebased) pruneTrigger.notePassCompleted();
   const belowSinceFireBefore = pruneTrigger.snapshot().belowSinceFire;
   // ADR-0121: only a host-billed reading may lower the baseline. `wire` is the
   // host's own request total; `local` is this adapter's estimate.

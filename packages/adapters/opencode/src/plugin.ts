@@ -1100,8 +1100,22 @@ export interface OpencodeSessionEntry {
    * rewritten (a compaction end, ISSUE-928). The single-tier depth reading
    * ignores that row until a fresh one reconciles; the tiered ladder already
    * ignores it through `liveRevision`.
+   *
+   * ISSUE-1401: a row that states a positive count is a reading of the surface
+   * the host sent, whether or not a request estimate pairs with it. When such a
+   * row lands while this flag stands and no estimate can be paired, the flag is
+   * lowered and the row's own count is kept in `meterRowStaleInputTokens` — the
+   * alternative is a local estimate standing in for the host's row until the
+   * process ends.
    */
   meterRowStale: boolean;
+  /**
+   * ISSUE-1401: the host's own input count on the first post-rewrite row that
+   * carried no reconcilable estimate. Read only while `meterRowStale` is false
+   * (a new rewrite raises the flag, which makes this value inert); the first
+   * reconciled row clears it.
+   */
+  meterRowStaleInputTokens: number | null;
   /** Assistant message ids already fed to the meter: one message is one request. */
   readonly usageSeen: Set<string>;
   /**
@@ -4359,7 +4373,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       ownedLedger: options.openLedger === undefined,
       lastMessages: null, requestPath: requestSnapshotPath(target),
       savedRequestRevision: null, pendingEstimates: [], droppedEstimates: 0,
-      meterRowStale: false,
+      meterRowStale: false, meterRowStaleInputTokens: null,
       usageSeen: new Set<string>(),
       askedUnitIds: new Set<UnitId>(
         (seededAsk?.askedUnitIds ?? []) as readonly UnitId[]),
@@ -4545,6 +4559,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    * mount measured a request.
    */
   function feedStepEnded(sessionId: string, data: Readonly<Record<string, unknown>>): void {
+    /**
+     * ISSUE-1407 finding 4: a step that ended is a request the provider
+     * accepted, so the reasoning route it names is open again. The flag is set
+     * by one refusal (ISSUE-848) and was cleared nowhere, so a route that
+     * recovered kept refusing every reasoning unit for the rest of the session.
+     */
+    const entry = sessions.get(sessionId);
+    if (entry !== undefined) entry.reasoningRouteRefused = false;
     const row = stepEndedRow(data);
     if (row === null) return;
     feedStepRow(sessionId, data, row);
@@ -4626,6 +4648,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     }
     if (entry.usageSeen.has(row.messageId)) return;
     entry.usageSeen.add(row.messageId);
+    /**
+     * ISSUE-1401: a row that states a positive count is the host's own reading of
+     * the surface it sent, whether or not an estimate paired with it. The rewrite
+     * that raised `meterRowStale` is what left the queue unpaired, so the flag is
+     * lowered here with the count the row carried; otherwise a local estimate
+     * (about 1.8x under the host's count, per the note on this lane) stands in for
+     * the host's row until the process ends.
+     */
+    const keepUnpairedReading = (inputTokens: number): void => {
+      if (!entry.meterRowStale) return;
+      entry.meterRowStale = false;
+      entry.meterRowStaleInputTokens = inputTokens;
+    };
     // ISSUE-358: this row answers a request whose estimate the bound dropped.
     // Shifting here would pair it with a LATER request's estimate; the row is
     // unmeasured by name and the queue keeps its alignment for the next row.
@@ -4633,6 +4668,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       entry.droppedEstimates -= 1;
       journal('usage-missing', { sessionId, messageId: row.messageId,
         reason: 'estimate-dropped', requestKind });
+      // ISSUE-1401: the dropped estimate is the post-rewrite shape, so this is
+      // the row that lowers the flag in a real session.
+      if (row.kind === 'usage' && row.usage.inputTokens > 0) {
+        keepUnpairedReading(row.usage.inputTokens);
+      }
       return;
     }
     const measured = entry.pendingEstimates.shift();
@@ -4657,6 +4697,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       // against a later estimate would compare two unrelated requests.
       journal('usage-missing', { sessionId, messageId: row.messageId,
         reason: 'no-request-estimate', requestKind });
+      keepUnpairedReading(row.usage.inputTokens);
       return;
     }
     const usage: OpencodeUsageRow = row;
@@ -4675,6 +4716,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * leaves the flag set.
      */
     entry.meterRowStale = false;
+    entry.meterRowStaleInputTokens = null;
     /**
      * ADR-0095 (design §4.3): a reconciled main row is the one wire reading the
      * ladder may trust, and it measures the request whose estimate this row
@@ -4853,7 +4895,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * rewritten surface. It is dropped here until a fresh row reconciles, so
      * the first post-compaction reading falls back to the local estimate.
      */
-    const measured = entry.meterRowStale ? null : entry.meter.latest();
+    // ISSUE-1401: an unpaired post-rewrite row is a host reading too — only the
+    // rewrite's `meterRowStale` can hide it, and the repair at the row site
+    // lowers the flag with the count it carried. The local estimate stays the
+    // fallback for a session with no host row at all.
+    const unpaired = entry.meterRowStale ? null : entry.meterRowStaleInputTokens;
+    const measured = unpaired === null && !entry.meterRowStale ? entry.meter.latest() : null;
     let local = 0;
     let contentTokens: number | null = null;
     let prefixTokens: number | null = null;
@@ -4873,7 +4920,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         }
       }
     }
-    const reading = measured?.inputTokens ?? local;
+    const reading = unpaired ?? measured?.inputTokens ?? local;
     // The latch as it stands BEFORE this reading (ADR-0050, owner ruling
     // 2026-11-30): with the two stop lines it lets a journal show which
     // condition, if any, stood the pass down — the second one reads the
@@ -4882,14 +4929,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const crossed = entry.pruneTrigger.observe(reading);
     journal('prune-threshold', {
       sessionId: entry.sessionId, estimatedTokens: reading,
-      barReading: measured === null ? 'local-estimate' : 'host-meter',
+      barReading: measured === null && unpaired === null ? 'local-estimate' : 'host-meter',
       /**
        * The fallback is the WHOLE request before the first host usage row: the
        * request's own system + tool prefix plus every live transcript node
        * (ISSUE-300 item 10). `content` names the reading honestly when the
        * caller had no prefix to measure.
        */
-      estimate: measured === null
+      estimate: measured === null && unpaired === null
         ? (prefix === null ? 'content' : 'content+prefix') : 'host-meter',
       ...(contentTokens === null ? {} : { contentTokens, prefixTokens }),
       threshold: entry.pruneTrigger.threshold,
@@ -5015,6 +5062,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       && !(tiered !== null && contextWindowTokens === null && entry.windowTokens === null)) {
       return;
     }
+    /**
+     * ISSUE-1407 finding 4: the refusal names a provider route, and this is a
+     * different model. The new route is judged by its own steps, so the flag
+     * the model just left raised does not outlive it.
+     */
+    entry.reasoningRouteRefused = false;
     const derivedBar = pruneThresholdTokens === null;
     const stale = entry.windowTokens === null ? []
       : [...(derivedBar ? ['bar'] : []), 'window'];
@@ -6919,7 +6972,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     // T3 summary. The hook has no own reason; the proceeding `started` event
     // names it, and the host publishes that event before this hook.
     if (manualCompactions.has(entry.sessionId)) return 'unchanged';
-    if (tiered === null || !entry.pruneTrigger.tierTwoQueued) return 'unchanged';
+    // ISSUE-1407 finding 6: a person's order is served without the automatic
+    // queue, which the press no longer arms.
+    if (tiered === null
+      || !(entry.pruneTrigger.tierTwoQueued || entry.tiers.manualT2 === true)) {
+      return 'unchanged';
+    }
     const sessionId = entry.sessionId;
     // ADR-0103: the generation captured when this compaction hook is entered.
     // `session.compaction.started` was published BEFORE the hook ran, so this
@@ -7032,7 +7090,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       && !durableArmUnserved) {
       return fallback('no-step-ask');
     }
-    if (!entry.pruneTrigger.tierState.t2Queued) return 'unchanged';
+    // ISSUE-1407 finding 6: the same gate, and the same order beside it.
+    if (!entry.pruneTrigger.tierState.t2Queued && entry.tiers.manualT2 !== true) {
+      return 'unchanged';
+    }
     /**
      * ADR-0103 decision 1: the queue is spent durably before the pass asks.
      * The prelude above has already succeeded, so a prelude failure leaves the
@@ -7042,7 +7103,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      */
     // ADR-0122: a person's press rides this hook; read before the queue leaves.
     const manualFold = entry.tiers.manualT2 === true;
-    if (!entry.pruneTrigger.consumeT2Queue()) return 'unchanged';
+    // ISSUE-1407 finding 6: an order with no automatic queue has nothing to
+    // spend, so the spend is only a refusal when no person asked.
+    const queued = entry.pruneTrigger.consumeT2Queue();
+    if (!queued && !manualFold) return 'unchanged';
     entry.queueArmedThisStep = false;
     if (manualFold) {
       // ADR-0122: the order is spent with the queue it armed, and the row
@@ -8445,12 +8509,19 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
   if (tiered === null) return refusal('tiered-off');
   // ADR-0130: ordering the fold needs no window. The fold itself prices its own
   // target at the next compaction and names `no-window` if it still lacks one.
-  entry.pruneTrigger.restore({ ...entry.pruneTrigger.snapshot(), t2Queued: true });
   /**
    * ISSUE-1301 D3: the order marks its arm unserved as well, so the hook's next
    * call serves it. Without the marker the hook's eligibility gate
    * (`:6989-6992`) refused an arm this step did not make and no host
    * compaction start announced, so the order died there with `no-step-ask`.
+   *
+   * ISSUE-1407 finding 6: the order rides these two durable markers, never the
+   * trigger's queue. Arming the queue meant `restore` — the rehydration API —
+   * and its stored-hold normalizer (`window-trigger.ts:1518-1523`) clears
+   * `t2Queued` whenever the carried baseline sits under the tier-2 line, which
+   * is the ordinary state after a press (a 100,000 bar over a 400,000 window
+   * with the baseline at 120,000). The item journalled `ordered`, the hook then
+   * read `tierTwoQueued` false and refused, and no fold was ever written.
    */
   entry.tiers = { ...entry.tiers, manualT2: true, t2ArmUnserved: true,
     trigger: entry.pruneTrigger.snapshot() };
@@ -9501,8 +9572,14 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
       lastFireUsage: trigger === null ? null : trigger.lastFireUsage ?? null,
       // ADR-0129: the queued tier 2 is the fold the menu reports. The view
       // names the point from the option in force, so the line and the ladder
-      // cannot disagree.
-      foldArmed: trigger !== null && trigger.t2Queued === true,
+      // cannot disagree. ISSUE-1407 finding 6: a person's order is the same
+      // fold, and the hook serves it without the automatic queue.
+      foldArmed: trigger !== null
+        && (trigger.t2Queued === true || entry?.tiers.manualT2 === true),
+      // ISSUE-1407 finding 3 / ADR-0135: the stand-down is the trigger's own
+      // verdict, read through the one function that decides it, so the menu
+      // never draws a fire the trigger has stopped.
+      stoodDown: entry !== undefined && entry.pruneTrigger.t1StoodDown,
     });
   };
   /** Sessions whose refused model size was already named (ISSUE-1375). */

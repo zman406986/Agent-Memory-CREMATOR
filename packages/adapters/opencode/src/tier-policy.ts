@@ -126,6 +126,12 @@ export interface OpencodePolicyView {
   readonly foldArmed?: boolean;
   readonly foldAtTokens?: number | null;
   readonly foldAtCompactionPoint?: boolean;
+  /**
+   * ISSUE-1407 finding 3 / ADR-0135: tier 1 is stood down by the pass that
+   * armed the fold, so no next fire exists to draw. The menu says so instead of
+   * naming a number the trigger will not fire; absent while tier 1 still fires.
+   */
+  readonly stoodDown?: boolean;
   /** Slider maxima: all three are 99; the host point is advisory (ADR-0112). */
   readonly maxPercent: OpencodePolicyPercents;
   readonly storedAutoPrune?: boolean;
@@ -158,6 +164,12 @@ export interface OpencodePolicyInput {
    * it here so the menu and the trigger name the same fold.
    */
   readonly foldArmed?: boolean;
+  /**
+   * ISSUE-1407 finding 3 / ADR-0135: the stand-down verdict itself, as
+   * `t1StoodDownOf` reads it. The caller passes the trigger's own answer, so
+   * the menu and the trigger cannot name different states.
+   */
+  readonly stoodDown?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -530,7 +542,14 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
   const t2Tokens = t2LineOf(window, t2Ratio);
   const t3Tokens = tierLineOf(window, t3Ratio);
   const stopLine = stopLineOf(window);
-  const nextFireTokens = t1Tokens === null
+  /**
+   * ISSUE-1407 finding 3 / ADR-0135: a stood-down tier 1 fires nothing, so
+   * there is no next fire to name. The bar above the baseline is arithmetic
+   * the trigger no longer runs; drawing it was the ISSUE-1382 defect on this
+   * side of the mount.
+   */
+  const stoodDown = input.stoodDown === true;
+  const nextFireTokens = stoodDown || t1Tokens === null
     ? null
     : input.lastFireUsage === null
       ? t1Tokens
@@ -548,8 +567,15 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
    */
   const stopNear = applied.stopAutoTriggerNearCompaction ?? true;
   const foldArmed = input.foldArmed === true;
+  /**
+   * ISSUE-1407 finding 3: a stood-down tier 1 has no next point to run the fold
+   * at, so the fold waits for the compaction point whatever the option says.
+   * Naming the next T1 point here would name a fire the trigger has stopped.
+   */
+  const foldAtCompactionPoint = stopNear || stoodDown;
   const foldAt = !foldArmed ? null
-    : stopNear ? point : (nextFireTokens === null ? null : Math.floor(nextFireTokens));
+    : foldAtCompactionPoint ? point
+      : (nextFireTokens === null ? null : Math.floor(nextFireTokens));
   const effective: { t1?: number; t2?: number; t3?: number } = {
     ...(t1Tokens === null ? {} : { t1: Math.floor(t1Tokens) }),
     ...(t2Tokens === null ? {} : { t2: t2Tokens }),
@@ -581,9 +607,10 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
     ...(Object.keys(effectivePercent).length === 0 ? {} : { effectivePercent }),
     ...(Object.keys(stored).length === 0 ? {} : { stored }),
     ...(nextFireTokens === null ? {} : { nextFireTokens: Math.floor(nextFireTokens) }),
+    ...(stoodDown ? { stoodDown: true } : {}),
     ...(foldArmed ? {
       foldArmed: true,
-      foldAtCompactionPoint: stopNear,
+      foldAtCompactionPoint,
       ...(foldAt === null ? {} : { foldAtTokens: foldAt }),
     } : {}),
   };

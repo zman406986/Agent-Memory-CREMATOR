@@ -900,7 +900,7 @@ function menuOf(ctx, store, setStore, session) {
     resetButton.disabled = !on;
     saveDefaultsButton.disabled = !on;
     resetDefaultsButton.disabled = !on;
-    const fire = nextFireTextOf(next);
+    const fire = nextFireTextOf(next, language);
     nextFire.hidden = fire === null;
     nextFire.textContent = fire === null ? '' : fire;
     const fold = foldDueTextOf(next, language);

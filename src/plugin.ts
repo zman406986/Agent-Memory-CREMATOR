@@ -64,7 +64,7 @@ import type { JudgeRoute } from './route.js';
 import { captureMainRequest, createMainWireCapture, isRawEmptyContent } from './main-wire.js';
 import type { CapturedMainRequest, MainWireCapture } from './main-wire.js';
 import { registerCrematedRoute } from './cremated-route.js';
-import { registerPolicyRoute } from './policy-route.js';
+import { registerPolicyRoute, windowSourceOf } from './policy-route.js';
 import type { PolicyTriggerView } from './policy-route.js';
 import { hostPointOf, t1TargetOf } from './host-point.js';
 import { runRecordOnlyPrune, PRUNE_COMMAND } from './prune.js';
@@ -75,9 +75,10 @@ import { MANUAL_T2_LABEL, manualFoldSkipText } from './cremate-command.js';
 import type { CrematePassResult, CremateWait, DshCommand, DshCommandRegistry }
   from './cremate-command.js';
 import { PRUNE_ROUND_FILE, keptUnitsOfPass, readKeptUnits,
-  readPendingAppends, readPruneHeaderFacts, readPruneRound, readPruneTriggerState,
+  readPendingAppends, readPendingAppendsOrNull, readPruneHeaderFacts, readPruneRound,
+  readPruneTriggerState,
   readTableAskFired, readWithheldUnitIds,
-  writePendingAppends,
+  STORED_TRIGGER_FIELDS, writePendingAppends,
   writePruneRound, withTriggerScale, writeTableAskFired } from './prune-round-store.js';
 import type { DurableAppendRecord, StoredTriggerState, T1KeptUnit }
   from './prune-round-store.js';
@@ -85,9 +86,9 @@ import { MOUNT_STATE_FILE, readDurableReceipts, readInstall, readPendingForgets,
   readTypedPruneRequest, removeDurableReceipt, writeDurableReceipt, writeInstall,
   writePendingForgets, writeTypedPruneRequest } from './mount-state.js';
 import type { DurableForget, DurableInstall, DurableTypedRequest } from './mount-state.js';
-import { PREINSTALL_RECORD_FILE, markPreinstallReconciled, readPreinstallRecord,
-  writePreinstallRecord } from './preinstall-record.js';
-import type { DurablePreinstallRecord } from './preinstall-record.js';
+import { PREINSTALL_RECORD_FILE, forkClearWithholdsIdentity, markPreinstallReconciled,
+  readPreinstallRecord, writePreinstallRecord } from './preinstall-record.js';
+import type { DurablePreinstallRecord, ForkClearRemainder } from './preinstall-record.js';
 import { PruneWindowTrigger, resolveContextWindowTokens,
   resolvePruneThresholdTokens } from './prune-trigger.js';
 import { applyPrunePass } from './prune-apply.js';
@@ -122,7 +123,8 @@ import type { RebuildMessage, RebuildOrigin, RebuildRemovedUnit } from './rebuil
 import {
   type MountRecordFile, joinMountRecords, readMountRecords, releaseMountRecord,
 } from './mount-records.js';
-import { runHijackPoint, runQueuedTierThree, runTieredBoundary } from './tiered-compaction.js';
+import { lowerRetainedPrefixArm, retainedPrefixArmApplies, runHijackPoint,
+  runQueuedTierThree, runTieredBoundary } from './tiered-compaction.js';
 import type { ForcedT1Outcome, HijackPoint, TieredBoundaryOutcome } from './tiered-compaction.js';
 
 export { resolveStorage } from './storage.js';
@@ -904,8 +906,13 @@ export interface RacoonsSessionEntry {
    * round trip and a catalog change lands at the next model switch.
    */
   lastWindowAsk: string | null;
-  /** ADR-0139: the window in force is the default, not the model's own number. */
-  windowFromDefault: boolean;
+  /**
+   * ISSUE-1396: the host compaction point this entry's last boundary handed the
+   * latch, and which rule produced it. The dock draws this number; recomputing
+   * it from the documented defaults would name a point the fold never runs at.
+   */
+  hostPointTokens: number | null;
+  hostPointSource: 'host' | 'documented-defaults';
   /**
    * The local estimate of the request the last pre-step was about to send, and
    * the port revision that estimate describes (G8, ISSUE-045 D1). Held here
@@ -1120,6 +1127,14 @@ export interface RacoonsSessionEntry {
    */
   t3RetainedPrefixAboveHostPoint: boolean;
   /**
+   * ISSUE-1401: the window the arm above was measured under. The tier-3 share is
+   * a percentage of the window, so an arm the old window armed does not describe
+   * the surface the new one sets. `retainedPrefixArmApplies` reads this at every
+   * gate, and a window change, a model switch and a rebuild that removed bytes
+   * lower the arm outright; the host's own compaction keeps its exit.
+   */
+  t3ArmWindowTokens: number | null;
+  /**
    * Append applications the port committed but whose records the host may not
    * hold yet (ISSUE-342). The port's publish callback queues each committed
    * append here; a boundary flushes the queue to the surface and drops a request
@@ -1280,6 +1295,15 @@ export interface RacoonsMount {
    * next open applies the file as it always did.
    */
   applySessionPolicyNow(sessionId: string): void;
+  /**
+   * ISSUE-1395: adopt the config a joined apply named (ADR-0075). Only the
+   * context window is taken, because it is the one option whose change has a
+   * defined effect on a running session: every line the ladder draws is a share
+   * of it. A changed window re-arms every live entry (a cold boundary: the next
+   * reading is the baseline and fires nothing) and returns `changed: true`. The
+   * other options keep the value the mount was built with and need a restart.
+   */
+  adoptConfig(next: ResolvedRacoonsConfig): { changed: boolean; window: number | null };
   /**
    * Exact-route context windows resolved from the host's model-info seam,
    * keyed by `provider\0model` (ADR-0071), owned by the boundary so one model
@@ -1500,30 +1524,19 @@ function surfaceAdvanced(session: DshMountSession, stamp: SurfaceStamp): boolean
  * ISSUE-1061: the scale ISSUE-894 made part of the stored latch is part of the
  * fact too — a baseline a host row set and one a local reading set are different
  * numbers, so they never compare equal.
+ * ISSUE-1402: the comparison is every key of the stored type, so a field a
+ * later record adds cannot be forgotten here. ISSUE-980 (t2Queued) and
+ * ISSUE-1061 (scale) were each a key the hand-kept list had left out.
  */
 export function sameTriggerState(a: StoredTriggerState | null,
   b: StoredTriggerState | null): boolean {
   if (a === null || b === null) return a === b;
-  return a.lastFireUsage === b.lastFireUsage
-    && a.belowSinceFire === b.belowSinceFire
-    && a.baselinePending === b.baselinePending
-    && a.baselineReason === b.baselineReason
-    && a.t1Count === b.t1Count
-    && a.t2Count === b.t2Count
-    && a.t1Failed45 === b.t1Failed45
-    && a.t2Queued === b.t2Queued
-    // ISSUE-1180 C1: an only-mark change still changes what a lowered host
-    // point may arm, so a store must not dedupe it away.
-    && a.pointBaselineConsumed === b.pointBaselineConsumed
-    // ADR-0126: the retired cap-fire mark is not compared. The current trigger
-    // never writes it, so a stored file cannot carry a change either.
-    // ISSUE-1286: whether the baseline came from an arm decides whether the
-    // post-pass stop holds it, so a change to it must reach the store.
-    && a.lineArmBaseline === b.lineArmBaseline
-    // ISSUE-1351: whether a local estimate set the baseline decides whether the
-    // next billed reading replaces it, so a change to it must reach the store.
-    && a.baselineFromEstimate === b.baselineFromEstimate
-    && a.scale === b.scale;
+  // ISSUE-1180 C1 and ISSUE-1286: a mark-only change still changes what a host
+  // point may arm or whether the post-pass stop holds the baseline, so a store
+  // must not dedupe it away; comparing every stored key covers both.
+  // ISSUE-1390: the stand-down verdict, the compaction exemption and the owed
+  // summary are stored keys too, so the list carries them without a second one.
+  return STORED_TRIGGER_FIELDS.every(key => a[key] === b[key]);
 }
 
 function resolveTieredCompaction(
@@ -2709,7 +2722,11 @@ export function createRacoonsMount(options: {
    */
   readonly subagentParentOf?: (sessionId: string) => string | null;
 }): RacoonsMount {
-  const { config, storage } = options;
+  const { storage } = options;
+  // ISSUE-1395: the context window can change while the mount lives (a joined
+  // apply adopts a new config row), so the resolved config is reassigned for
+  // that one field. Every other field keeps the value this mount was built with.
+  let config: ResolvedRacoonsConfig = options.config;
   const clock: Clock = options.clock ?? { nowMs: () => Date.now() };
   const readDefaults = options.readDefaults ?? (() => EMPTY_SESSION_DEFAULTS);
   const readModelSettingsRecord = options.readModelSettings ?? (() => EMPTY_MODEL_SETTINGS);
@@ -3121,26 +3138,64 @@ export function createRacoonsMount(options: {
   /**
    * Install one resolved (or unresolved) window on the entry and the latch.
    * A route CHANGE re-arms the latch from the next reading and persists it
-   * (ADR-0072); the first resolution only enables the window.
+   * (ADR-0072); the first resolution only enables the window. ISSUE-1390: a
+   * resolved window that replaces another one re-arms it the same way, in the
+   * same branch and the same call, because both mean the numbers the latch
+   * holds were measured on a surface that no longer exists.
    */
   function applyResolvedWindow(entry: RacoonsSessionEntry, route: JudgeRoute,
-    window: number | null, source: 'config' | 'host-model-info' | 'default' | 'unresolved',
+    window: number | null, source: 'config' | 'host-model-info' | 'unresolved',
     defaultMaxTokens = 0, defaultKey: string | null = null): void {
     const from = { provider: entry.windowProvider, model: entry.windowModel,
       window: entry.windowTokens };
     const switched = from.provider !== null
       && (from.provider !== route.provider || from.model !== route.model);
+    /*
+     * ISSUE-1390 / ISSUE-921: a RESOLVED window replacing another one is a new
+     * surface for the same reason a model switch is. The baseline, the verdict
+     * measured against the post-pass line and every ratio-derived bar were
+     * measured under the old window, and setWindowTokens alone re-judges none of
+     * them, so a session that starts at 500k and drops to 200k kept a verdict
+     * nothing could clear.
+     *
+     * ISSUE-1395 / ISSUE-1401: a window going from null to a real value is a
+     * change too. The session had no window and now it has one, so every number
+     * the latch holds was measured on a surface this one replaces. Null on both
+     * sides is the only non-change.
+     *
+     * ISSUE-1395: a changed window re-arms the ladder even when the route stayed
+     * the same. Every line the latch draws (the bar's cap, the post-pass line,
+     * the 70% stop line, the host point) is a share of this window, so a number
+     * measured under the old window cannot judge a reading under the new one:
+     * the next reading is the cold baseline and fires nothing.
+     */
+    const windowChanged = from.window !== window;
     entry.hostDefaultMaxTokens = defaultMaxTokens;
     entry.hostDefaultKey = defaultKey;
     entry.windowTokens = window;
     entry.windowProvider = route.provider;
     entry.windowModel = route.model;
     if (from.window !== window) entry.pruneTrigger.setWindowTokens(window);
-    // ADR-0139: the view reads this to mark the number as the default, and the
-    // boundary reads it to look again for the model's own window.
-    entry.windowFromDefault = source === 'default';
-    if (!switched) return;
-    entry.pruneTrigger.noteColdBoundary();
+    // ISSUE-1404 / ADR-0139 decision 5: no default window is ever put in force,
+    // so a window in force is the model's own or the configured one. The view's
+    // default mark is the unknown-window state alone, and `source` only names
+    // which window this was, on the row below and in the mount's own rows.
+    // One re-arm for either reason: a route change and a window change can
+    // arrive on the same boundary, and it runs once with no reading between.
+    if (!switched && !windowChanged) return;
+    /*
+     * ISSUE-1401: a first resolution (from null) has no surface to be cold from.
+     * `noteColdBoundary` would clear a queue or verdict a windowless session
+     * legitimately holds (ADR-0130's fallback bar) and overwrite a restored
+     * latch's reason, so it runs only when a window was already in force. The
+     * arm still lowers below: it was measured against "no window".
+     */
+    if (from.window !== null) entry.pruneTrigger.noteColdBoundary();
+    // ISSUE-1401: a new model is a new token scale under the same window, so the
+    // arm's over-the-share verdict was measured in the scale of the model just
+    // left. Lower it instead of leaving the hijack stood down on a number no
+    // later boundary re-checks.
+    lowerRetainedPrefixArm(entry);
     // ISSUE-1095 / ISSUE-921: the parked billed row was produced by the model
     // just left. Kept, the switch boundary's reading consumes it as the new
     // model's depth, so the cold baseline is set from another model's surface.
@@ -3148,7 +3203,6 @@ export function createRacoonsMount(options: {
     // first reading is all local, and the first fresh row under the new model
     // re-learns the scale (ISSUE-921's rule on this adapter).
     entry.billedPromptTokens = null;
-
     entry.lastAssistantOutputTokens = null;
     entry.latchBaselineScale = null;
     const target = targets.get(entry.sessionId);
@@ -3156,9 +3210,17 @@ export function createRacoonsMount(options: {
       writePruneRound(target, entry.pruneRounds, journal, entry.sessionId,
         triggerStateOf(entry));
     }
-    journal('model-switch', { sessionId: entry.sessionId, from,
-      to: { provider: route.provider, model: route.model, window },
-      windowSource: source });
+    // ISSUE-1390: a window-only change is not a switch. The resolution path's
+    // own `window-resolved` row already names the number, so this row stays the
+    // model's record and is written only when the model actually changed.
+    if (switched) {
+      journal('model-switch', { sessionId: entry.sessionId, from,
+        to: { provider: route.provider, model: route.model, window },
+        windowSource: source });
+    } else {
+      journal('window-changed', { sessionId: entry.sessionId,
+        from: from.window, to: window, windowSource: source });
+    }
   }
   const sessions = new Map<string, RacoonsSessionEntry>();
   /**
@@ -4154,7 +4216,6 @@ const hijackLockJournaled = new Map<string, number>();
     let preInstallNodeIds: ReadonlySet<string> = new Set<string>();
     let installBoundary: RacoonsSessionEntry['installBoundary'] = 'none';
     let retryInstallIdentity: (() => void) | null = null;
-    let installWriteFailed = false;
     let forkClearPending = false;
     // ISSUE-475: a latch the mount-time snapshot did not hold but the live file
     // did is the child's (or a peer's); the clear writes it back and the mount
@@ -4214,7 +4275,7 @@ const hijackLockJournaled = new Map<string, number>();
       // owed state is therefore carried across calls: a fact the mount-time
       // clear already reconciled is never attempted again (ISSUE-475).
       let owedHeader: { round: boolean; tableAskFired: boolean } | null = null;
-      const clearForkFacts = (): boolean => {
+      const clearForkFacts = (): { ok: boolean; remainder: ForkClearRemainder } => {
         const facts = forkFacts ??= captureForkFacts();
         owedHeader ??= { round: facts.round > 0 || facts.trigger !== null
           || facts.headerRefused || facts.keptUnits.length > 0,
@@ -4368,9 +4429,20 @@ const hijackLockJournaled = new Map<string, number>();
           journal('fork-clear-failed', { sessionId, parentSessionId: forkFrom,
             file: PRUNE_ROUND_FILE, fact: 'tableAskFired', count: 1 });
         }
-        return forgetsLeft === 0 && appendsLeft === 0
-          && roundLeft === 0 && keptLeft === 0 && !tableAskLeft
-          && !typedLeft;
+        // ISSUE-1401: the facts are reported by kind. Which of them may withhold
+        // the child's install identity is `forkClearWithholdsIdentity`'s rule, not
+        // this function's: content is work the child must never replay, while the
+        // round ordinal, the latch and the first-ask flag are values the child's
+        // own next boundary write overwrites.
+        const remainder: ForkClearRemainder = {
+          forgets: forgetsLeft, appends: appendsLeft, keptUnits: keptLeft,
+          typedPruneRequest: typedLeft, round: roundLeft, tableAskFired: tableAskLeft,
+        };
+        return {
+          ok: forgetsLeft === 0 && appendsLeft === 0 && keptLeft === 0
+            && !typedLeft && roundLeft === 0 && !tableAskLeft,
+          remainder,
+        };
       };
       const surfaceToolIds = host === undefined ? []
         : surfaceTranscript(host, { sessionId }).items
@@ -4397,16 +4469,20 @@ const hijackLockJournaled = new Map<string, number>();
         installBoundary = 'fork';
         identity = { generation: 1, installedAtMs: clock.nowMs(),
           preInstallNodeIds: restoredIds, sessionId };
-        forkClearPending = !clearForkFacts();
+        const clear = clearForkFacts();
+        forkClearPending = !clear.ok;
         forkClearLanded = !forkClearPending;
-        // ISSUE-1058: while the clear is owed, every append record the copy still
-        // holds is the parent's, so the recovery's append leg must wait for the
-        // retry to land the clear before it replays anything.
-        forkClearOwed = forkClearPending;
+        // ISSUE-1058: while a CONTENT fact is owed, every append record the copy
+        // still holds is the parent's, so the recovery's append leg must wait for
+        // the retry to land the clear before it replays anything.
+        // ISSUE-1401: a header-only remainder no longer withholds the identity, so
+        // the mount stops re-entering as a fork on a target that cannot take the
+        // header write.
+        forkClearOwed = forkClearWithholdsIdentity(clear.remainder);
         // The marker is independent of the withheld identity, so the next mount
         // knows both the inherited set and that the clear is still owed.
         writePreinstallRecord(durable, { sessionId, ids: restoredIds,
-          pendingClear: forkClearPending }, journal, sessionId);
+          pendingClear: forkClearOwed }, journal, sessionId);
       } else if (priorInstall === null) {
         // ISSUE-460: the failed-write retry lives only in the entry closure, so
         // a death before the boundary lands leaves no install identity. A ledger
@@ -4478,18 +4554,21 @@ const hijackLockJournaled = new Map<string, number>();
           ...(forkFrom === null ? {} : { parentSessionId: forkFrom }) });
       };
       const attemptedBoundary = installBoundary;
-      if (forked && forkClearPending) {
+      if (forked && forkClearOwed) {
         // ISSUE-456: the child must not record its own install identity while a
-        // parent fact the fork could not clear still sits on the copy. Keeping
-        // the parent's identity on disk makes the next mount a fork again,
-        // which never replays inherited work, and the boundary retries the
-        // clear until both facts are gone (ADR-0065 Decision 2/3).
-        installWriteFailed = true;
+        // parent CONTENT fact the fork could not clear still sits on the copy.
+        // Keeping the parent's identity on disk makes the next mount a fork
+        // again, which never replays inherited work, and the boundary retries the
+        // clear until the content facts are gone (ADR-0065 Decision 2/3;
+        // ISSUE-1401 keeps the header-only remainder out of this gate).
         journal('install-persist-error', { sessionId, state: attemptedBoundary,
           generation: identity.generation, retry: 'next-boundary',
           reason: 'fork-clear-pending' });
         retryInstallIdentity = () => {
-          if (!clearForkFacts()) {
+          // ISSUE-1401: a header-only remainder is retried by the next write of
+          // the round store, not by withholding the identity forever; only a
+          // content fact keeps the retry here.
+          if (forkClearWithholdsIdentity(clearForkFacts().remainder)) {
             journal('install-persist-error', { sessionId, state: attemptedBoundary,
               generation: identity.generation, retry: 'next-boundary',
               reason: 'fork-clear-pending' });
@@ -4521,8 +4600,9 @@ const hijackLockJournaled = new Map<string, number>();
         // A first mount classified `inherited` or `fresh` keeps the set it just
         // computed — those ids were proved never observed, so the retried
         // identity records them as the inherited set. The set gates no
-        // eligibility either way.
-        installWriteFailed = true;
+        // eligibility either way. ISSUE-1401: the verdict this branch records is
+        // the `install-persist-error` row below and the retry it arms; a bookkeeping
+        // boolean nothing read was deleted rather than left to look like a gate.
         if (!forked && priorInstall !== null) {
           installGeneration = priorInstall.generation + 1;
           preInstallNodeIds = new Set(priorInstall.preInstallNodeIds);
@@ -4561,7 +4641,8 @@ const hijackLockJournaled = new Map<string, number>();
       windowModel: null,
       windowUnresolved: new Set<string>(),
     lastWindowAsk: null,
-    windowFromDefault: false,
+      hostPointTokens: null,
+      hostPointSource: 'documented-defaults',
       requestEstimate: null, usageSeen: new Set<string>(), pendingForgets, floorBytes,
       floorProvider: (config.floorBytes === undefined || config.floorBytes === null)
         ? (openingRoute?.provider ?? null) : null,
@@ -4601,6 +4682,7 @@ const hijackLockJournaled = new Map<string, number>();
       get forkClearOwed() { return forkClearOwed; },
       compactionGeneration: 0, pruneWindows: 0,
       compactionRearmDeferred: false, t3RetainedPrefixAboveHostPoint: false,
+      t3ArmWindowTokens: null,
       pendingAppends,
       appendsReplayed: false,
       ...(durable === null ? {} : { persistPendingAppends: (settledRecordIds) => {
@@ -4994,8 +5076,11 @@ const hijackLockJournaled = new Map<string, number>();
       // one-shot and the label is start-only: one `compaction/start` row at most
       // may carry `t3-retained-prefix-above-point`, so the end phase, a second
       // start and every ordinary native row observe it cleared.
-      const retainedPrefix = entry?.t3RetainedPrefixAboveHostPoint === true;
-      if (entry !== undefined) entry.t3RetainedPrefixAboveHostPoint = false;
+      const retainedPrefix = entry !== undefined && retainedPrefixArmApplies(entry);
+      // ISSUE-1401: the host's compaction is the arm's ordinary exit; an arm the
+      // current window no longer matches is cleared here too, so no later row
+      // carries a label for a surface this one never measured.
+      if (entry !== undefined) lowerRetainedPrefixArm(entry);
       let generation: number | null = null;
       let rearmed = false;
       let deferred = false;
@@ -6153,7 +6238,16 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       entry.appendsReplayed = false;
       return;
     }
-    const records = readPendingAppends(target, journal, entry.sessionId);
+    // ISSUE-1401: a read that could not be completed is not "nothing owed".
+    // `readPendingAppends` fails open to an empty list when the document refuses
+    // or a record is malformed, and trusting that answer here would make the
+    // latch above final: the applied-but-unpublished append would wait for a
+    // restart. The latch is released instead, so the next boundary reads again.
+    const records = readPendingAppendsOrNull(target, journal, entry.sessionId);
+    if (records === null) {
+      entry.appendsReplayed = false;
+      return;
+    }
     if (records.length > 0 && entry.pendingAppends.length === 0) {
       entry.pendingAppends.push(replayAppendRequest(records));
     }
@@ -6271,6 +6365,19 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
   }
 
   /**
+   * ISSUE-1396: record the point this boundary hands the latch, so the dock draws
+   * the number the fold will run at. The probe's own resolved point and the
+   * documented-defaults fallback are different numbers whenever the host
+   * configures another ratio or headroom, and only this one is the truth.
+   */
+  function noteHostPoint(entry: RacoonsSessionEntry, tokens: number | null,
+    source: 'host' | 'documented-defaults'): void {
+    entry.hostPointTokens = tokens;
+    entry.hostPointSource = source;
+    entry.pruneTrigger.setHostPointTokens(tokens);
+  }
+
+  /**
    * ADR-0104 decision 5: the effective target the dock draws while a rebuild
    * mark stands. Recomputed on every read from the live window, so a route
    * change needs no restart; the stored threshold is still the static bar.
@@ -6283,7 +6390,13 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // never draws a fire that cannot happen.
     const automaticTriggerOff = !entry.pruneTrigger.autoEnabled;
     const thresholdTokens = entry.pruneTrigger.threshold;
-    const hostPointTokens = hostPointFor(entry);
+    // ISSUE-1396: the point this boundary handed the latch, never a second
+    // computation from the documented defaults: the probe's own resolved point
+    // is the one the fold runs at. The fallback covers a view read before any
+    // boundary ran, when no point has been handed over yet.
+    const hostPointTokens = entry.hostPointTokens ?? hostPointFor(entry);
+    const hostPointSource: 'host' | 'documented-defaults' = entry.hostPointTokens === null
+      ? 'documented-defaults' : entry.hostPointSource;
     // ADR-0126: the target is the baseline plus the bar, bounded by the stop
     // line; the point is reported beside it and decides no fire.
     const target = t1TargetOf(state.lastFireUsage, thresholdTokens, entry.windowTokens);
@@ -6295,8 +6408,17 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
      * fold runs there. The mount reports the latch's own answers, so the row and
      * the trigger cannot name different points.
      */
-    const foldArmed = state.t2Queued === true && !automaticTriggerOff;
     const foldAtCompactionPoint = entry.pruneTrigger.stopAutoTriggerNearCompaction;
+    // ISSUE-1394: the verdict is the latch's own hold, the getter the trigger
+    // reads before a fire. The compaction option above moves the fold's point;
+    // it is not a term of the verdict, so the display may not add it.
+    const held = entry.pruneTrigger.t1Held;
+    // ISSUE-1394: with the option off a stood-down tier 1 has no fold point at
+    // all - the next T1 point is the one the verdict refuses - so the fold row
+    // may not be drawn. With the option on the fold still runs at the host point
+    // (ADR-0099), and the stand-down row says so.
+    const foldArmed = state.t2Queued === true && !automaticTriggerOff
+      && (foldAtCompactionPoint || !held);
     const foldAtTokens = !foldArmed ? null
       : foldAtCompactionPoint ? hostPointTokens : (target === null ? null : target.rearmAt);
     /**
@@ -6307,24 +6429,22 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
      */
     // ISSUE-1382: the latch's own decision, never a second rule here, so the
     // dock and the trigger agree after a summary as well as after a pass.
-    const stoodDown = automaticTriggerOff
-      || (entry.pruneTrigger.t1StoodDown && foldAtCompactionPoint);
+    const stoodDown = automaticTriggerOff || held;
     /**
-     * ADR-0139 decision 5 (owner ruling 2026-12-10): whether the model's own
-     * window is known. The lookup is never waited for, so the step after a mount
-     * or a model switch has none: the popover then shows the default window and
-     * marks it as the default, and no next fire is drawn. A number in force that
-     * is the default (`windowFromDefault`) is not the model's own.
+     * ADR-0139 decisions 3-5 (owner ruling 2026-12-10): whether a window is
+     * known. The lookup is never waited for, so the step after a mount or a
+     * model switch has none: the popover then shows the default window and
+     * marks it as the default, and no next fire is drawn. A window is known
+     * when one is in force — the model's own answer or the configured one
+     * (ISSUE-1404: no default window is ever put in force).
      */
-    const windowKnown = entry.windowTokens !== null && entry.windowFromDefault !== true;
+    const windowKnown = entry.windowTokens !== null;
     return {
       rebuildBaseline: state.rebuildBaseline === true,
       baselineTokens: state.lastFireUsage,
       thresholdTokens,
       hostPointTokens,
-      // The latch's point comes from the documented-defaults formula; the host
-      // probe's own point is a one-shot at the hijack and is not persisted.
-      hostPointSource: 'documented-defaults',
+      hostPointSource,
       rearmAt: target === null ? null : target.rearmAt,
       rearmCapped: target !== null && target.capped,
       // ISSUE-1382: absent while tier 1 fires, so an older view reads the same.
@@ -6385,7 +6505,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // route change (window or reserved budget) recomputes it on the next
     // boundary, so the clamp needs no restart. Null is "no point resolved",
     // which leaves the pre-ADR-0106 bar and line unchanged.
-    entry.pruneTrigger.setHostPointTokens(hostPointFor(entry));
+    // ISSUE-1396: the same number goes to the dock; the probe's own point below
+    // replaces it when the probe answers at host scale.
+    noteHostPoint(entry, hostPointFor(entry), 'documented-defaults');
     // ISSUE-886: the session's policy gets its say before the ladder sees this
     // boundary. `enabled: false` stops automatic T1/T2/T3 here; the manual
     // `/cremate` and forget paths below do not read this flag.
@@ -6584,7 +6706,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       // completion reserve, which is not the mount's resolved budget.
       const stepHostPointTokens = probePoint !== null && probePoint.source === 'host'
         ? probePoint.thresholdTokens : hostPointFor(entry);
-      entry.pruneTrigger.setHostPointTokens(stepHostPointTokens);
+      noteHostPoint(entry, stepHostPointTokens,
+      probePoint !== null && probePoint.source === 'host' ? 'host' : 'documented-defaults');
       // ISSUE-894: the scale guard, before the ladder sees this boundary.
       const forcedBaseline = forceBaselineForFirstHostReading(entry);
       const awaitingHost = latchWaitForHostReading(entry);
@@ -6611,8 +6734,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         suppliedProbe === null
           ? billed !== null ? 'host-billed-prompt' : 'local-estimate'
           : suppliedProbe.source === 'host' ? 'host-probe' : 'local-estimate';
-      const windowSource = config.contextWindowTokens !== null ? 'config'
-        : entry.windowTokens === null ? null : 'host-model-info';
+      const windowSource = windowSourceOf(config.contextWindowTokens, entry.windowTokens);
       passRunning.add(session.id);
       try {
         try {
@@ -6745,9 +6867,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           barReading: entry.billedPromptTokens === null ? 'local-estimate' : 'host-billed-prompt',
           threshold: entry.pruneTrigger.threshold,
           window: entry.windowTokens,
-          windowSource: config.contextWindowTokens !== null ? 'config'
-            : entry.windowTokens === null ? null
-              : entry.windowFromDefault ? 'default' : 'host-model-info',
+          windowSource: windowSourceOf(config.contextWindowTokens, entry.windowTokens),
           skipAt: entry.pruneTrigger.skipThreshold,
           postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
           latch, crossed, ...(firstHostReading ? { firstHostReading: true } : {}) });
@@ -6762,9 +6882,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           barReading: 'local-estimate',
           threshold: entry.pruneTrigger.threshold,
           window: entry.windowTokens,
-          windowSource: config.contextWindowTokens !== null ? 'config'
-            : entry.windowTokens === null ? null
-              : entry.windowFromDefault ? 'default' : 'host-model-info',
+          windowSource: windowSourceOf(config.contextWindowTokens, entry.windowTokens),
           skipAt: entry.pruneTrigger.skipThreshold,
           postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
           latch: entry.pruneTrigger.snapshot(), crossed: false,
@@ -6870,7 +6988,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       && entry.pruneTrigger.tierThreePending
       && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey
       && cremateMessageId === undefined && !manualRequested
-      && entry.t3RetainedPrefixAboveHostPoint !== true) {
+      && !retainedPrefixArmApplies(entry)) {
       const measured = entry.pruneTrigger.snapshot().lastFireUsage;
       if (measured !== null) {
         passRunning.add(session.id);
@@ -6944,12 +7062,13 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       : passRunning.has(session.id) ? 'pass-running'
       : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
       : cremateMessageId !== undefined ? 'cremate-command-step'
-      : entry.t3RetainedPrefixAboveHostPoint === true ? 't3-retained-prefix-above-host-point'
+      : retainedPrefixArmApplies(entry) ? 't3-retained-prefix-above-host-point'
       : manualRequested ? 'manual-request' : null;
     // ISSUE-1372: the window state rides on every refusal row, known or not.
-    const windowSource = config.contextWindowTokens !== null ? 'config'
-      : entry.windowTokens === null ? 'unknown'
-        : entry.windowFromDefault ? 'default' : 'host-model-info';
+    // ISSUE-1404: one place names it, so a configured window is never drawn as a
+    // default and the host's answer is never claimed for a config number.
+    const windowSource = windowSourceOf(config.contextWindowTokens, entry.windowTokens)
+      ?? 'unknown';
     if (hijackGateOff !== null && duePoint !== null) {
       journal('tier-hijack-off', { sessionId: entry.sessionId, turn: ordinals.turn,
         step: ordinals.step, stepKey, reason: hijackGateOff, reading: duePoint.reading,
@@ -7578,7 +7697,37 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     return work;
   }
 
+  /**
+   * ISSUE-1395: a joined apply (ADR-0075) names the config it was built with.
+   * The window is the one option whose change has a defined effect on a running
+   * session: every line the ladder draws is a share of it. The mount adopts it
+   * here and re-arms each live entry the way a model switch does (a cold
+   * boundary: the next reading is the baseline and fires nothing). Every other
+   * option still needs a restart, and the `mount-shared` line says so.
+   */
+  function adoptConfig(next: ResolvedRacoonsConfig): { changed: boolean; window: number | null } {
+    const from = config.contextWindowTokens;
+    const to = next.contextWindowTokens;
+    if (from === to) return { changed: false, window: to };
+    config = { ...config, contextWindowTokens: to };
+    if (to === null) return { changed: true, window: null };
+    for (const entry of sessions.values()) {
+      entry.windowTokens = to;
+      entry.pruneTrigger.setWindowTokens(to);
+      entry.pruneTrigger.noteColdBoundary();
+      const target = targets.get(entry.sessionId);
+      if (target !== undefined) {
+        writePruneRound(target, entry.pruneRounds, journal, entry.sessionId,
+          triggerStateOf(entry));
+      }
+      journal('window-changed', { sessionId: entry.sessionId, from, to,
+        windowSource: 'config', reason: 'joined-config' });
+    }
+    return { changed: true, window: to };
+  }
+
   return { sessions, storageRoot: storage.root ?? null, counters, observedSessionIds, sessionFor,
+    adoptConfig,
     syncTranscript, observe, requestPrune,
     readSessionPolicy, writeSessionPolicy, readDefaults, readModelSettings: readModelSettingsRecord,
     modelWindows, storedWindowOf, storedCompletionDefaultOf,
@@ -7592,7 +7741,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       if (takeStoredWindow(entry) && entry.host !== null) {
         entry.hostReservedCompletionTokens = hostReservedCompletionTokensOf(entry.host, entry);
         entry.hostReservedKnown = hostReservedCompletionTokensKnownOf(entry.host, entry);
-        entry.pruneTrigger.setHostPointTokens(hostPointFor(entry));
+        // ISSUE-1396: recompute the point for the window just taken, unless a
+        // host probe has already named a lower one for this same window.
+        if (entry.hostPointSource !== 'host') {
+          noteHostPoint(entry, hostPointFor(entry), 'documented-defaults');
+        }
       }
       applyBoundaryPolicy(entry);
     },
@@ -9164,6 +9317,14 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         joined.shares += 1;
         mount = joined.mount;
         wiringConfig = joined.config;
+        // ISSUE-1395: the window is the one option whose change has a defined
+        // effect on a running session, so a joined apply hands it to the mount
+        // and the mount re-arms. Every other option still needs a restart; the
+        // `mount-shared` line names that they were not adopted.
+        const adopted = mount.adoptConfig(config);
+        if (adopted.changed) {
+          wiringConfig = { ...joined.config, contextWindowTokens: adopted.window };
+        }
       } else {
         mount = createRacoonsMount({ config, storage, clock: { nowMs },
           readDefaults,
@@ -10141,6 +10302,14 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
 
             sessionEntry.lastAssistantOutputTokens = null;
             markBaselinePendingAfterDrop(sessionEntry);
+            // ISSUE-1401: this rebuild removed bytes, so the surface the tier-3
+            // arm measured is smaller than the one the arm described. The arm
+            // names a retained prefix over the share; the ladder's own next
+            // reading re-tests that, rather than a verdict nothing re-checks.
+            // A rebuild that removes nothing leaves the arm standing: the host's
+            // compaction is still the next trigger, and a second summary for the
+            // same cycle is exactly what ADR-0126 decision 3 forbids.
+            lowerRetainedPrefixArm(sessionEntry);
           }
           notePlannedCopies(sessionEntry, commitResult.outcome.landed, commitResult.outcome.plan.copies);
           releaseAppliedVerdicts(sessionEntry, repairStorage,

@@ -70,7 +70,10 @@ function sliderOf(view, tier, draft = false) {
     text: tokens === null ? "—" : `${formatTokens(tokens)} tokens`
   };
 }
-function nextFireTextOf(view) {
+function nextFireTextOf(view, language = "en") {
+  if (view.stoodDown === true) {
+    return language === "zh" ? "下一个 T1 触发：无；T1 已停火，折叠等压缩点执行" : "Next T1 fire: none; tier 1 is stood down and the fold waits for the compaction point";
+  }
   const tokens = view.nextFireTokens;
   if (typeof tokens !== "number" || !Number.isFinite(tokens)) return null;
   return `Next T1 fire: ${formatTokens(Math.floor(tokens))} tokens`;
@@ -858,7 +861,7 @@ function menuOf(ctx, store, setStore, session) {
     resetButton.disabled = !on;
     saveDefaultsButton.disabled = !on;
     resetDefaultsButton.disabled = !on;
-    const fire = nextFireTextOf(next);
+    const fire = nextFireTextOf(next, language);
     nextFire.hidden = fire === null;
     nextFire.textContent = fire === null ? "" : fire;
     const fold = foldDueTextOf(next, language);

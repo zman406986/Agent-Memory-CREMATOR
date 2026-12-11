@@ -462,6 +462,14 @@ export async function askWindowRecord(input: WindowAskInput): Promise<WindowAskO
     askable.push(unit);
   }
   const modelChanged = input.model !== null && input.state.askedModel !== input.model;
+  /**
+   * ISSUE-1407 finding 5: the stand-down names the model the record was asked
+   * under (design §6 case 2, ISSUE-724), so a switch is what lifts it — the
+   * new model needs a new record, and the old record's model is no longer the
+   * session's. The re-arm therefore comes before the test: read first, the one
+   * event that makes the record's model right again could never lift it.
+   */
+  if (modelChanged) input.state.stoodDown = false;
   // A stood-down session asks no more (design §6 case 2, ISSUE-724): the
   // stale-unit closing above still runs, but no trigger lifts the standdown.
   if (input.state.stoodDown || (input.newlyBanked.length === 0 && !modelChanged)) {

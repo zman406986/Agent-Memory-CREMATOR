@@ -527,14 +527,72 @@ export function boundarySettingsOf(input: {
     modelEntryOf(input.modelSettings, source.modelKey), onRefused);
 }
 
-/** Which layer the status line names: the session's own, the model's, or the defaults. */
-export type SettingsLayer = 'session' | 'model' | 'defaults';
+/**
+ * Which layer the status line names: the session's own, the model's, the
+ * defaults, or — when more than one layer supplies a value — `mixed`
+ * (ISSUE-1403).
+ */
+export type SettingsLayer = 'session' | 'model' | 'defaults' | 'mixed';
+
+/** The words the status line uses for the five values it can name a layer for. */
+const SETTINGS_VALUE_WORDS = Object.freeze({
+  enabled: 'the automatic trigger switch',
+  t1: 'the T1 size',
+  t2: 'the tier 2 share',
+  t3: 'the tier 3 line',
+  stop: 'the stop near compaction switch',
+});
+
+/**
+ * ISSUE-1403: the layer each value resolves from, in the order the popover shows
+ * them, by the same precedence the latch reads (`triggerOverridesOf`). Presence
+ * of one key is not "this layer decides": a file holding only the stop switch
+ * still takes its T1 size from the model's entry or the defaults.
+ */
+export interface SettingsLayers {
+  readonly layer: SettingsLayer;
+  readonly session: readonly string[];
+  readonly model: readonly string[];
+  readonly defaults: readonly string[];
+}
+
+/**
+ * `entrySizeRefused` is ADR-0140 decision 5: a size above the window is not put in
+ * force, so the layer that supplies the size is the one after the entry.
+ */
+export function settingsLayersOf(policy: SessionPolicy,
+  modelEntry: ModelSettingsEntry | null, entrySizeRefused = false): SettingsLayers {
+  const session: string[] = [];
+  const model: string[] = [];
+  const defaults: string[] = [];
+  const namesT1 = policy.t1TriggerRatio !== undefined
+    || policy.pruneThresholdTokens !== undefined;
+  const entryNamesT1 = modelEntry !== null
+    && (modelEntry.t1Percent !== undefined || modelEntry.t1Tokens !== undefined);
+  // The switch and the size can come from the model's entry; the other three
+  // fall straight from the session's file to the all-sessions defaults.
+  if (policy.enabled !== undefined) session.push(SETTINGS_VALUE_WORDS.enabled);
+  else if (modelEntry?.enabled !== undefined) model.push(SETTINGS_VALUE_WORDS.enabled);
+  else defaults.push(SETTINGS_VALUE_WORDS.enabled);
+  if (namesT1) session.push(SETTINGS_VALUE_WORDS.t1);
+  else if (entryNamesT1 && !entrySizeRefused) model.push(SETTINGS_VALUE_WORDS.t1);
+  else defaults.push(SETTINGS_VALUE_WORDS.t1);
+  if (policy.t2PostPassRatio !== undefined) session.push(SETTINGS_VALUE_WORDS.t2);
+  else defaults.push(SETTINGS_VALUE_WORDS.t2);
+  if (policy.tierLineRatio !== undefined) session.push(SETTINGS_VALUE_WORDS.t3);
+  else defaults.push(SETTINGS_VALUE_WORDS.t3);
+  if (policy.stopAutoTriggerNearCompaction !== undefined) session.push(SETTINGS_VALUE_WORDS.stop);
+  else defaults.push(SETTINGS_VALUE_WORDS.stop);
+  const supplied = [session, model, defaults].filter(list => list.length > 0).length;
+  const layer: SettingsLayer = supplied !== 1
+    ? 'mixed' : session.length > 0 ? 'session' : model.length > 0 ? 'model' : 'defaults';
+  return { layer, session, model, defaults };
+}
 
 /** The layer in force under the record, by the same precedence the latch reads. */
 export function settingsLayerOf(policy: SessionPolicy,
   modelEntry: ModelSettingsEntry | null): SettingsLayer {
-  if (Object.keys(policy).length > 0) return 'session';
-  return modelEntry === null ? 'defaults' : 'model';
+  return settingsLayersOf(policy, modelEntry).layer;
 }
 
 /**

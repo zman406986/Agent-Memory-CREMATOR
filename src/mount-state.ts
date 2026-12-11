@@ -274,7 +274,12 @@ interface MountDoc {
   /** The format this document was written under (`MOUNT_STATE_VERSION`). */
   readonly version?: number;
   readonly install?: DurableInstall;
-  readonly forgets?: readonly DurableForget[];
+  /**
+   * Stored rows are `unknown` because a document another build wrote may hold a
+   * row this build cannot parse; `readForgetsOf` validates them one at a time
+   * (ISSUE-1391), so one bad row no longer hides the queue beside it.
+   */
+  readonly forgets?: readonly unknown[];
   /**
    * The stored rows are `unknown` because a document another build wrote may
    * hold a row this build cannot parse; `readReceiptsOf` validates them one at a
@@ -358,6 +363,21 @@ function rejectionOf(journal: MountJournal | undefined, sessionId: string | unde
   return (reason: string): void => {
     journal?.('mount-state-error', { sessionId, fact, refused: true, reason });
   };
+}
+
+/**
+ * Name the rows one read skipped, in one line: the count and the positions
+ * (ISSUE-1391). One line per read, not one per row, so a document that keeps a
+ * row this build cannot read does not flood the journal at every boundary.
+ */
+function nameSkippedRows(malformed: readonly MalformedRow[], fact: string,
+  reject: RejectionSink): void {
+  const count = malformed.length;
+  if (count === 0) return;
+  const positions = malformed.map(row => String(row.position + 1)).join(', ');
+  reject(`the ${fact} record holds ${String(count)} structurally invalid`
+    + ` row${count === 1 ? '' : 's'} at position${count === 1 ? '' : 's'} ${positions};`
+    + ` skipping ${count === 1 ? 'it' : 'them'}`);
 }
 
 /** Publish one complete document atomically; false when it could not be written. */
@@ -456,35 +476,61 @@ export function writeInstall(target: ResolvedRacoonsStorage, install: DurableIns
   });
 }
 
-function readForgetsOf(doc: MountDoc): DurableForget[] {
-  const forgets = doc.forgets;
-  if (!Array.isArray(forgets)) return [];
-  const out: DurableForget[] = [];
-  for (const value of forgets) {
-    if (typeof value !== 'object' || value === null) return [];
-    const record = value as { readonly eventId?: unknown; readonly unitId?: unknown;
-      readonly source?: unknown; readonly label?: unknown; readonly ranges?: unknown };
-    if (typeof record.eventId !== 'string' || typeof record.unitId !== 'string'
-      || typeof record.source !== 'string'
-      || (record.label !== null && typeof record.label !== 'string')
-      || !Array.isArray(record.ranges)) return [];
-    const ranges: { startLine: number; endLineInclusive: number }[] = [];
-    for (const range of record.ranges) {
-      if (typeof range !== 'object' || range === null) return [];
-      const item = range as { readonly startLine?: unknown; readonly endLineInclusive?: unknown };
-      if (!isCount(item.startLine) || !isCount(item.endLineInclusive)) return [];
-      ranges.push({ startLine: item.startLine, endLineInclusive: item.endLineInclusive });
-    }
-    out.push({ eventId: record.eventId, unitId: record.unitId, source: record.source,
-      label: record.label as string | null, ranges });
+/** One stored forget row, or null when this build cannot read it. */
+function parseForgetRow(value: unknown): DurableForget | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as { readonly eventId?: unknown; readonly unitId?: unknown;
+    readonly source?: unknown; readonly label?: unknown; readonly ranges?: unknown };
+  if (typeof record.eventId !== 'string' || typeof record.unitId !== 'string'
+    || typeof record.source !== 'string'
+    || (record.label !== null && typeof record.label !== 'string')
+    || !Array.isArray(record.ranges)) return null;
+  const ranges: { startLine: number; endLineInclusive: number }[] = [];
+  for (const range of record.ranges) {
+    if (typeof range !== 'object' || range === null) return null;
+    const item = range as { readonly startLine?: unknown; readonly endLineInclusive?: unknown };
+    if (!isCount(item.startLine) || !isCount(item.endLineInclusive)) return null;
+    ranges.push({ startLine: item.startLine, endLineInclusive: item.endLineInclusive });
   }
-  return out;
+  return { eventId: record.eventId, unitId: record.unitId, source: record.source,
+    label: record.label as string | null, ranges };
+}
+
+/** The forgets fact as read, and the rows this build cannot act on. */
+interface ForgetsRead {
+  readonly rows: DurableForget[];
+  /** Rows skipped one at a time, by position (ISSUE-1391). */
+  readonly malformed: readonly MalformedRow[];
+  /** Why the queue as a whole is unusable; only a non-array value is. */
+  readonly rejected?: string;
+}
+
+/**
+ * The forgets rows one document carries. A malformed row is skipped and named
+ * by position (ISSUE-1391): the valid siblings still answer, so one unreadable
+ * neighbour neither empties the owed queue nor makes the next write publish
+ * that emptiness.
+ */
+function readForgetsOf(doc: MountDoc): ForgetsRead {
+  const forgets = doc.forgets;
+  if (forgets === undefined) return { rows: [], malformed: [] };
+  if (!Array.isArray(forgets)) {
+    return { rows: [], malformed: [], rejected: 'the forgets record is not an array' };
+  }
+  const rows: DurableForget[] = [];
+  const malformed: MalformedRow[] = [];
+  for (const [position, value] of forgets.entries()) {
+    const row = parseForgetRow(value);
+    if (row === null) malformed.push({ position, detail: 'a structurally invalid row' });
+    else rows.push(row);
+  }
+  return { rows, malformed };
 }
 
 /**
  * The accepted-but-unapplied forgets this session's state carries. A malformed
- * record is named instead of reading as an empty queue (ISSUE-499): dropping
- * it loses owed work, and a silent drop reads exactly like "nothing owed".
+ * row is named with its count and skipped (ISSUE-1391), so dropping it never
+ * reads as "nothing owed": the rest of the queue still answers.
  */
 export function readPendingForgets(target: ResolvedRacoonsStorage, journal?: MountJournal,
   sessionId?: string): DurableForget[] {
@@ -493,16 +539,10 @@ export function readPendingForgets(target: ResolvedRacoonsStorage, journal?: Mou
   const read = readDoc(dir);
   const reject = rejectionOf(journal, sessionId, 'forgets');
   if (read.reason !== undefined) { reject(read.reason); return []; }
-  const forgets = read.doc.forgets;
-  if (forgets !== undefined && !Array.isArray(forgets)) {
-    reject('the forgets record is not an array; reading it as absent');
-    return [];
-  }
-  const records = readForgetsOf(read.doc);
-  if (records.length === 0 && (forgets?.length ?? 0) > 0) {
-    reject('the forgets record is structurally invalid; reading it as absent');
-  }
-  return records;
+  const forgets = readForgetsOf(read.doc);
+  if (forgets.rejected !== undefined) { reject(`${forgets.rejected}; reading it as absent`); }
+  nameSkippedRows(forgets.malformed, 'forgets', reject);
+  return forgets.rows;
 }
 
 /**
@@ -523,7 +563,7 @@ export function writePendingForgets(target: ResolvedRacoonsStorage,
     if (read.reason !== undefined) return refuseWrite(dir, read.reason, journal, sessionId, fields);
     const settled = new Set(settledIds);
     const mine = new Map(forgets.map(row => [row.eventId, row] as const));
-    const merged = readForgetsOf(read.doc)
+    const merged = readForgetsOf(read.doc).rows
       .filter(row => !settled.has(row.eventId))
       .map(row => mine.get(row.eventId) ?? row);
     const written = new Set(merged.map(row => row.eventId));

@@ -105,7 +105,8 @@ export interface PruneHeaderFacts {
    * Unit ids an earlier pass already judged and withheld (ADR-0079). They are a
    * two-state fact, not a cap: an id is the content's identity, so a changed
    * body mints a new id and is asked again. Empty when nothing was withheld or
-   * the record was unreadable.
+   * the record was unreadable. A row this build cannot read is skipped, not
+   * fatal to its siblings (ISSUE-1391).
    */
   readonly withheldUnitIds: readonly string[];
   readonly refused: boolean;
@@ -131,8 +132,8 @@ export function readPruneHeaderFacts(target: ResolvedRacoonsStorage,
 /**
  * The withheld unit ids this session's file carries (ADR-0079), or `[]` when
  * none is readable. An id is the content's identity, not a bound: the list never
- * caps how many units may be judged. A malformed value is named and read as
- * absent, the same rule the round and latch reads follow.
+ * caps how many units may be judged. An entry this build cannot read is named by
+ * position and skipped (ISSUE-1391); the ids beside it still answer.
  */
 export function readWithheldUnitIds(target: ResolvedRacoonsStorage,
   journal?: MountJournal, sessionId?: string): readonly string[] {
@@ -171,8 +172,8 @@ function dedupeKept(rows: readonly T1KeptUnit[]): T1KeptUnit[] {
 
 /**
  * The units a pass kept whole (ADR-0101), in transcript order, or `[]` when
- * nothing is readable. A malformed value is named and read as absent, the same
- * rule the round and latch reads follow.
+ * nothing is readable. A row this build cannot read is named by position and
+ * skipped (ISSUE-1391); the keeps beside it still answer.
  */
 export function readKeptUnits(target: ResolvedRacoonsStorage,
   journal?: MountJournal, sessionId?: string): readonly T1KeptUnit[] {
@@ -186,7 +187,24 @@ export function readKeptUnits(target: ResolvedRacoonsStorage,
   return keptOf(read.doc, journal, sessionId);
 }
 
-/** The kept rows a document names; a present bad value is refused, never trusted. */
+/** One stored kept row, or null when this build cannot read it. */
+function keptRowOf(entry: unknown): T1KeptUnit | null {
+  if (typeof entry !== 'object' || entry === null) return null;
+  const row = entry as {
+    readonly unitId?: unknown; readonly nodeId?: unknown; readonly kind?: unknown;
+  };
+  if (typeof row.unitId !== 'string' || row.unitId.length === 0
+    || typeof row.nodeId !== 'string' || row.nodeId.length === 0
+    || typeof row.kind !== 'string' || !T1_KEPT_KINDS.has(row.kind)) return null;
+  return { unitId: row.unitId, nodeId: row.nodeId, kind: row.kind as T1KeptUnit['kind'] };
+}
+
+/**
+ * The kept rows a document names. A row this build cannot read is skipped and
+ * named with its count (ISSUE-1391): the keeps beside it still answer, so one
+ * bad neighbour neither empties the fold's keep record nor makes the next
+ * write publish that emptiness.
+ */
 function keptOf(doc: Record<string, unknown>, journal: MountJournal | undefined,
   sessionId: string | undefined): readonly T1KeptUnit[] {
   const value = doc['keptUnits'];
@@ -197,25 +215,13 @@ function keptOf(doc: Record<string, unknown>, journal: MountJournal | undefined,
     return [];
   }
   const rows: T1KeptUnit[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'object' || entry === null) {
-      nameReadRefusal(journal, sessionId, 'keptUnits',
-        'the keptUnits record holds a structurally invalid row; reading it as absent');
-      return [];
-    }
-    const row = entry as {
-      readonly unitId?: unknown; readonly nodeId?: unknown; readonly kind?: unknown;
-    };
-    if (typeof row.unitId !== 'string' || row.unitId.length === 0
-      || typeof row.nodeId !== 'string' || row.nodeId.length === 0
-      || typeof row.kind !== 'string' || !T1_KEPT_KINDS.has(row.kind)) {
-      nameReadRefusal(journal, sessionId, 'keptUnits',
-        'the keptUnits record holds a structurally invalid row; reading it as absent');
-      return [];
-    }
-    rows.push({ unitId: row.unitId, nodeId: row.nodeId,
-      kind: row.kind as T1KeptUnit['kind'] });
+  const skipped: number[] = [];
+  for (const [position, entry] of value.entries()) {
+    const row = keptRowOf(entry);
+    if (row === null) skipped.push(position);
+    else rows.push(row);
   }
+  nameSkippedListRows(skipped, 'keptUnits', journal, sessionId);
   return dedupeKept(rows);
 }
 
@@ -256,18 +262,28 @@ export function keptUnitsOfPass(outcome: RecordOnlyPruneOutcome | null): readonl
   return dedupeKept(rows);
 }
 
-/** The ids a document names; a present bad value is refused, never trusted. */
+/**
+ * The ids a document names, minus any entry this build cannot read: a bad entry
+ * is skipped and named with its count (ISSUE-1391), so one unreadable neighbour
+ * no longer re-asks every unit a pass already judged.
+ */
 function withheldOf(doc: Record<string, unknown>, journal: MountJournal | undefined,
   sessionId: string | undefined): readonly string[] {
   const value = doc['withheldUnitIds'];
   if (value === undefined) return [];
-  if (!Array.isArray(value)
-    || !value.every(entry => typeof entry === 'string' && entry.length > 0)) {
+  if (!Array.isArray(value)) {
     nameReadRefusal(journal, sessionId, 'withheldUnitIds',
-      'the withheldUnitIds record is structurally invalid; reading it as absent');
+      'the withheldUnitIds record is not a list; reading it as absent');
     return [];
   }
-  return value;
+  const rows: string[] = [];
+  const skipped: number[] = [];
+  for (const [position, entry] of value.entries()) {
+    if (typeof entry === 'string' && entry.length > 0) rows.push(entry);
+    else skipped.push(position);
+  }
+  nameSkippedListRows(skipped, 'withheldUnitIds', journal, sessionId);
+  return rows;
 }
 
 /** The round a document names; a present bad value is refused, never trusted. */
@@ -328,6 +344,22 @@ function readDoc(dir: string): RoundDocRead {
 function nameReadRefusal(journal: MountJournal | undefined, sessionId: string | undefined,
   fact: string, reason: string): void {
   journal?.('prune-round-error', { sessionId, fact, refused: true, reason });
+}
+
+/**
+ * Name the rows one list read skipped, in one line: the count and the positions
+ * (ISSUE-1391). One line per read, not one per row, so a file that keeps a row
+ * this build cannot read does not flood the journal at every boundary.
+ */
+function nameSkippedListRows(skipped: readonly number[], fact: string,
+  journal: MountJournal | undefined, sessionId: string | undefined): void {
+  const count = skipped.length;
+  if (count === 0) return;
+  const positions = skipped.map(position => String(position + 1)).join(', ');
+  nameReadRefusal(journal, sessionId, fact,
+    `the ${fact} record holds ${String(count)} structurally invalid`
+    + ` row${count === 1 ? '' : 's'} at position${count === 1 ? '' : 's'} ${positions};`
+    + ` skipping ${count === 1 ? 'it' : 'them'}`);
 }
 
 /**
@@ -445,9 +477,11 @@ export function writePruneRound(target: ResolvedRacoonsStorage, round: number,
     const prior = read.doc;
     const appends = prior['appends'];
     const released = new Set(releasedUnitIds);
-    const priorWithheld = Array.isArray(prior['withheldUnitIds'])
-      && prior['withheldUnitIds'].every(entry => typeof entry === 'string' && entry.length > 0)
-      ? prior['withheldUnitIds'] as string[] : undefined;
+    // ISSUE-1391: the prior list is read through the same per-entry reader the
+    // public read uses, so one unreadable entry costs that entry and not the
+    // ids beside it — the merge below would otherwise publish their loss.
+    const priorWithheld: readonly string[] | undefined = prior['withheldUnitIds'] === undefined
+      ? undefined : withheldOf(prior, undefined, undefined);
     const withheld = withheldUnitIds === undefined
       ? priorWithheld
       : (() => {
@@ -460,8 +494,8 @@ export function writePruneRound(target: ResolvedRacoonsStorage, round: number,
     // ADR-0101/ISSUE-1128: an undefined argument preserves the rows this writer
     // does not own; an explicit list merges by unit id, so a row another mount
     // added survives, and `releasedUnitIds` drops only the rows this pass
-    // released. A malformed prior value reads as absent, the same fail-open
-    // rule the other facts follow.
+    // released. A malformed prior row is skipped by the reader (ISSUE-1391), so
+    // the rows beside it still merge and only it leaves the file.
     const kept = keptUnits === undefined
       ? keptOf({ keptUnits: prior['keptUnits'] }, undefined, undefined)
       : dedupeKept([
@@ -838,6 +872,26 @@ export interface StoredTriggerState extends PruneWindowTriggerState {
 }
 
 /**
+ * ISSUE-1402: every key a stored latch carries, so the one comparison of two
+ * stored states cannot forget a field a later record adds (ISSUE-980 lost
+ * `t2Queued`, ISSUE-1061 `scale`). The `satisfies` clause below fails when this
+ * list names a key the type does not have; the alias after it fails when the
+ * type gains a key this list does not name.
+ */
+export const STORED_TRIGGER_FIELDS = [
+  'lastFireUsage', 'belowSinceFire', 'baselinePending', 'baselineReason',
+  't1Count', 't2Count', 't1Failed45', 't2Queued', 't3Pending', 'rebuildBaseline',
+  'pointBaselineConsumed', 'pointFireConsumed', 'lineArmBaseline',
+  'baselineFromEstimate', 'baselineOverPassLine', 'baselineFromCompaction',
+  'scale', 'windowTokens', 'windowModel',
+] as const satisfies readonly (keyof StoredTriggerState)[];
+
+/** A field added to `StoredTriggerState` and not to `STORED_TRIGGER_FIELDS`. */
+type AssertNever<T extends never> = T;
+export type StoredTriggerFieldsAreTotal =
+  AssertNever<Exclude<keyof StoredTriggerState, (typeof STORED_TRIGGER_FIELDS)[number]>>;
+
+/**
  * The latch snapshot a writer publishes, tagged with its baseline's scale. A
  * null scale writes no key: there is no baseline to judge, so no scale to
  * state.
@@ -895,11 +949,14 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     readonly t2Count?: unknown;
     readonly t1Failed45?: unknown;
     readonly t2Queued?: unknown;
+    readonly t3Pending?: unknown;
     readonly rebuildBaseline?: unknown;
     readonly pointBaselineConsumed?: unknown;
     readonly pointFireConsumed?: unknown;
     readonly lineArmBaseline?: unknown;
     readonly baselineFromEstimate?: unknown;
+    readonly baselineOverPassLine?: unknown;
+    readonly baselineFromCompaction?: unknown;
     readonly scale?: unknown;
     readonly windowTokens?: unknown;
     readonly windowModel?: unknown;
@@ -908,8 +965,13 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
   const validUsage = usage === null
     || (typeof usage === 'number' && Number.isSafeInteger(usage) && usage >= 0);
   const baselineReason = state.baselineReason;
+  // ISSUE-1390: the writer marks the baseline a completed fold leaves as
+  // 'post-t2', and this reader refused that value as invalid, which refused the
+  // WHOLE record: a restart after any fold lost the latch, its counters, its
+  // queue and its window stamp. `restore` has always accepted the value.
   const validBaselineReason = baselineReason === undefined || baselineReason === null
-    || baselineReason === 'pass' || baselineReason === 'post-t1' || baselineReason === 'cold';
+    || baselineReason === 'pass' || baselineReason === 'post-t1'
+    || baselineReason === 'post-t2' || baselineReason === 'cold';
   const t1Count = state.t1Count;
   const validT1Count = t1Count === undefined
     || (typeof t1Count === 'number' && Number.isSafeInteger(t1Count) && t1Count >= 0);
@@ -923,6 +985,12 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
   // derive the queue from `t1Failed45` (the same T2-line miss that armed it).
   const t2Queued = state.t2Queued;
   const validT2Queued = t2Queued === undefined || typeof t2Queued === 'boolean';
+  // ISSUE-1390: the fold's owed summary is written on every completed fold and
+  // is one of the two terms that hold tier 1 while the fold is queued, so a
+  // restart that dropped it released a hold the latch had set. Absent means
+  // false, so a file written before the field restores as before.
+  const t3Pending = state.t3Pending;
+  const validT3Pending = t3Pending === undefined || typeof t3Pending === 'boolean';
   // ADR-0104: the rebuild mark is optional; absent means false.
   const rebuildBaseline = state.rebuildBaseline;
   const validRebuildBaseline = rebuildBaseline === undefined
@@ -948,6 +1016,15 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
   const baselineFromEstimate = state.baselineFromEstimate;
   const validBaselineFromEstimate = baselineFromEstimate === undefined
     || typeof baselineFromEstimate === 'boolean';
+  // ISSUE-1390: the tier-1 stand-down verdict and the compaction exemption ride
+  // the baseline, so a restart keeps what the running latch answered. Absent
+  // means false (a file written before the fields).
+  const baselineOverPassLine = state.baselineOverPassLine;
+  const validBaselineOverPassLine = baselineOverPassLine === undefined
+    || typeof baselineOverPassLine === 'boolean';
+  const baselineFromCompaction = state.baselineFromCompaction;
+  const validBaselineFromCompaction = baselineFromCompaction === undefined
+    || typeof baselineFromCompaction === 'boolean';
   // ISSUE-894: a present scale must be one of the two known values. An
   // unrecognized one is named and read as absent, which a reader with a
   // baseline treats as host tokens (the safe direction: it waits for a host
@@ -961,8 +1038,9 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
   if (!validUsage || typeof state.belowSinceFire !== 'boolean'
     || typeof state.baselinePending !== 'boolean'
     || !validBaselineReason || !validT1Count || !validT2Count || !validT1Failed45
-    || !validT2Queued || !validRebuildBaseline || !validPointBaselineConsumed
-    || !validPointFireConsumed || !validLineArmBaseline || !validBaselineFromEstimate) {
+    || !validT2Queued || !validT3Pending || !validRebuildBaseline || !validPointBaselineConsumed
+    || !validPointFireConsumed || !validLineArmBaseline || !validBaselineFromEstimate
+    || !validBaselineOverPassLine || !validBaselineFromCompaction) {
     nameReadRefusal(journal, sessionId, 'trigger',
       'the trigger record is structurally invalid; reading it as absent');
     return null;
@@ -976,11 +1054,14 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     ...(t2Count === undefined ? {} : { t2Count }),
     ...(t1Failed45 === undefined ? {} : { t1Failed45 }),
     ...(t2Queued === undefined ? {} : { t2Queued }),
+    ...(t3Pending === true ? { t3Pending: true } : {}),
     ...(rebuildBaseline === true ? { rebuildBaseline: true } : {}),
     ...(pointBaselineConsumed === true ? { pointBaselineConsumed: true } : {}),
     ...(pointFireConsumed === true ? { pointFireConsumed: true } : {}),
     ...(lineArmBaseline === true ? { lineArmBaseline: true } : {}),
     ...(baselineFromEstimate === true ? { baselineFromEstimate: true } : {}),
+    ...(baselineOverPassLine === true ? { baselineOverPassLine: true } : {}),
+    ...(baselineFromCompaction === true ? { baselineFromCompaction: true } : {}),
     ...(validScale && scale !== undefined ? { scale: scale as TriggerReadingScale } : {}),
     // ISSUE-1377: a malformed stamp is read as absent, never repaired: a stamp
     // nobody wrote cannot revalidate anything, and the baseline then keeps the
@@ -1019,30 +1100,42 @@ export interface DurableAppendRecord {
  */
 export function readPendingAppends(target: ResolvedRacoonsStorage,
   journal?: MountJournal, sessionId?: string): DurableAppendRecord[] {
+  return readPendingAppendsOrNull(target, journal, sessionId) ?? [];
+}
+
+/**
+ * ISSUE-1401: the same read, keeping the difference between "nothing is owed"
+ * and "the document could not be read". A refusal or a malformed record is the
+ * second answer. A caller that latches its one replay on the first empty list
+ * would make a fail-open read final, and the records it never published would
+ * wait for a restart; that caller reads this one and retries on null instead.
+ */
+export function readPendingAppendsOrNull(target: ResolvedRacoonsStorage,
+  journal?: MountJournal, sessionId?: string): DurableAppendRecord[] | null {
   const dir = sessionDirOf(target);
   if (dir === null) return [];
   try {
     const read = readDoc(dir);
     if (read.reason !== undefined) {
       nameReadRefusal(journal, sessionId, 'appends', read.reason);
-      return [];
+      return null;
     }
     return appendsOf(read.doc, journal, sessionId);
   } catch {
-    return [];
+    return null;
   }
 }
 
-/** The append records one document carries; a malformed record reads as absent. */
+/** The append records one document carries; a malformed record reads as null. */
 function appendsOf(doc: Record<string, unknown>, journal: MountJournal | undefined,
-  sessionId: string | undefined): DurableAppendRecord[] {
+  sessionId: string | undefined): DurableAppendRecord[] | null {
   const appends = doc['appends'];
   if (!Array.isArray(appends)) return [];
   const records: DurableAppendRecord[] = [];
   for (const [index, value] of appends.entries()) {
-    const malformed = (detail: string): DurableAppendRecord[] => {
+    const malformed = (detail: string): null => {
       journal?.('pending-append-corrupt', { sessionId, position: index, detail });
-      return [];
+      return null;
     };
     if (typeof value !== 'object' || value === null) return malformed('record is not an object');
     const record = value as { readonly recordId?: unknown; readonly bytesBase64?: unknown };
@@ -1084,7 +1177,9 @@ export function writePendingAppends(target: ResolvedRacoonsStorage,
     const prior = read.doc;
     const settled = new Set(settledRecordIds);
     const mine = new Map(records.map(row => [row.recordId, row] as const));
-    const merged = appendsOf(prior, journal, sessionId)
+    // ISSUE-1401: a document whose records do not decode contributes nothing to
+    // the merge, exactly as the fail-open list did before (drop the copy).
+    const merged = (appendsOf(prior, journal, sessionId) ?? [])
       .filter(row => !settled.has(row.recordId))
       .map(row => mine.get(row.recordId) ?? row);
     const written = new Set(merged.map(row => row.recordId));

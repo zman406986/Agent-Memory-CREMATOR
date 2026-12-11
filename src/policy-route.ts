@@ -32,13 +32,13 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   EffectiveSessionPolicy, ModelSettings, SessionDefaults, SessionPolicy, SessionPolicyConfigView,
-  SettingsLayer, StoredSessionDefaults,
+  SettingsLayer, SettingsLayers, StoredSessionDefaults,
 } from './session-policy.js';
 import {
   EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, SESSION_POLICY_DEFAULTS, SessionPolicyError,
   SessionPolicyUnavailable, effectiveSessionPolicy, isEmptySessionPolicy,
   mergeSessionPolicy, modelEntryOf, readModelSettings, sessionDefaultsFromEffective,
-  settingsLayerOf, storedDefaultsOf, triggerOverridesOf, validateSessionPolicy,
+  settingsLayersOf, storedDefaultsOf, triggerOverridesOf, validateSessionPolicy,
 } from './session-policy.js';
 import { RacoonsStorageError, openLedger, resolveSessionStorage,
   withSessionLedgerLock } from './storage.js';
@@ -47,6 +47,17 @@ import { RacoonsStorageError, openLedger, resolveSessionStorage,
 import { t1TargetOf } from './host-point.js';
 
 export const POLICY_ROUTE_PATH = '/cremator/policy';
+
+/**
+ * ISSUE-1404: the word a journal row's `windowSource` carries for the window in
+ * force. One place derives it for every row, so a row cannot claim the host's
+ * answer for a number the config gave, or the reverse.
+ */
+export function windowSourceOf(configuredWindow: number | null,
+  inForceWindow: number | null): 'config' | 'host-model-info' | null {
+  if (configuredWindow !== null) return 'config';
+  return inForceWindow === null ? null : 'host-model-info';
+}
 
 /**
  * ADR-0104/0106: the live tier-1 target the dock draws its next-fire line from.
@@ -364,7 +375,6 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     ? (parentId === null ? policy : {}) : host.readPolicy(parentId);
   const sourceModelKey = modelKeyOf(sourceSession);
   const sourceEntry = modelEntryOf(record, sourceModelKey);
-  const layer = settingsLayerOf(sourcePolicy, sourceEntry);
   // ADR-0140 decision 5: the entry's size is refused only when it is the layer
   // that would fire and it is above the window; the other fields stay in force.
   const sizeRefused = sourceEntry !== null && sourceEntry.t1Percent === undefined
@@ -372,6 +382,9 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     && sourceEntry.t1Tokens > windowTokens
     && sourcePolicy.t1TriggerRatio === undefined
     && sourcePolicy.pruneThresholdTokens === undefined;
+  // ISSUE-1403: the layer split is read after the refusal, so a refused size is
+  // named under the layer that supplies it instead of the entry that asked.
+  const layers = settingsLayersOf(sourcePolicy, sourceEntry, sizeRefused);
   /**
    * ISSUE-1375 review: the popover's T1 slider and its count show the value in
    * force for the selected model — the model's entry when it has one and the
@@ -432,8 +445,8 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     modelKeys: await modelKeysOf(host, listModels),
     modelKey,
     settingsSource: source,
-    settingsLayer: layer,
-    settingsStatus: settingsStatusOf(source, layer, sizeRefused),
+    settingsLayer: layers.layer,
+    settingsStatus: settingsStatusOf(source, layers, sizeRefused),
   };
 }
 
@@ -462,20 +475,48 @@ async function modelKeysOf(host: PolicyRouteHost,
   return host.readModelKeys?.() ?? [];
 }
 
-/** The plain words the popover's one status line shows (ISSUE-1375). */
-export function settingsStatusOf(source: 'session' | 'parent',
-  layer: SettingsLayer, refused: boolean): string {
-  let text;
+/** The words one layer gets on the status line (ISSUE-1375). */
+function layerWordsOf(source: 'session' | 'parent',
+  layer: 'session' | 'model' | 'defaults'): string {
   if (layer === 'session') {
-    text = source === 'parent' ? "In force: the parent session's own saved settings"
-      : "In force: this session's own saved settings";
-  } else if (layer === 'model') {
-    text = source === 'parent' ? "In force: the parent session's model entry"
-      : "In force: this model's entry";
-  } else {
-    text = 'In force: the all-sessions defaults';
+    return source === 'parent' ? "the parent session's own saved settings"
+      : "this session's own saved settings";
   }
-  return refused ? `${text}, its T1 size refused: above the window` : text;
+  if (layer === 'model') {
+    return source === 'parent' ? "the parent session's model entry" : "this model's entry";
+  }
+  return 'the all-sessions defaults';
+}
+
+/** `a`, `a and b`, or `a, b and c`: the plain list the status line reads. */
+function listWords(values: readonly string[]): string {
+  if (values.length <= 1) return values.join('');
+  return `${values.slice(0, -1).join(', ')} and ${values[values.length - 1] ?? ''}`;
+}
+
+/**
+ * The plain words the popover's one status line shows (ISSUE-1375). One layer
+ * keeps its sentence; ISSUE-1403: a `mixed` record names what each layer
+ * supplies, so the owner edits the layer that holds the value they mean.
+ */
+export function settingsStatusOf(source: 'session' | 'parent',
+  layers: SettingsLayers, refused: boolean): string {
+  let text: string;
+  if (layers.layer !== 'mixed') {
+    text = `In force: ${layerWordsOf(source, layers.layer)}`;
+  } else {
+    const parts: string[] = [];
+    for (const [layer, values] of [
+      ['session', layers.session], ['model', layers.model], ['defaults', layers.defaults],
+    ] as const) {
+      if (values.length === 0) continue;
+      parts.push(`${layerWordsOf(source, layer)} for ${listWords(values)}`);
+    }
+    text = `In force: ${parts.join('; ')}`;
+  }
+  // ADR-0140 decision 5: a refused size moves the size to the next layer, so the
+  // line says which size was refused and why, beside the layer that supplied it.
+  return refused ? `${text}, the model entry's T1 size refused: above the window` : text;
 }
 
 /**

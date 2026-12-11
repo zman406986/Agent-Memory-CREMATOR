@@ -7,7 +7,10 @@
 //   effectivePercent — the share the ladder resolves for that window;
 //   storedPercent  — what this session's own record says, when it has one;
 //   maxPercent     — accepted for shape compatibility; every slider is 10..99;
-//   nextFireTokens — when T1 fires next, absent while no window is known.
+//   nextFireTokens — when T1 fires next, absent while no window is known or
+//                    while tier 1 is stood down (ISSUE-1407);
+//   stoodDown      — the trigger's stand-down verdict, drawn in place of the
+//                    next-fire number (ADR-0135).
 
 import {
   formatTokens, t2LineOf, tierLineOf, tokensOfPercent, TIER_PERCENT_MAX, TIER_PERCENT_MIN,
@@ -104,8 +107,22 @@ export function sliderOf(
   };
 }
 
-/** `Next T1 fire: 40,000 tokens`; null while the window is unknown. */
-export function nextFireTextOf(view: OpencodePolicyView): string | null {
+/**
+ * `Next T1 fire: 40,000 tokens`; null while the window is unknown.
+ *
+ * ISSUE-1407 finding 3 / ADR-0135: a stood-down tier 1 fires nothing, so the
+ * row names the state and the point the fold waits for instead of a number.
+ * The number is still drawn while tier 1 stands.
+ */
+export function nextFireTextOf(
+  view: OpencodePolicyView,
+  language: MenuLanguage = 'en',
+): string | null {
+  if (view.stoodDown === true) {
+    return language === 'zh'
+      ? '下一个 T1 触发：无；T1 已停火，折叠等压缩点执行'
+      : 'Next T1 fire: none; tier 1 is stood down and the fold waits for the compaction point';
+  }
   const tokens = view.nextFireTokens;
   if (typeof tokens !== 'number' || !Number.isFinite(tokens)) return null;
   return `Next T1 fire: ${formatTokens(Math.floor(tokens))} tokens`;

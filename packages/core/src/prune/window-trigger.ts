@@ -121,9 +121,18 @@ export function t1FireTargetOf(baselineTokens: number | null, thresholdTokens: n
     && baselineTokens >= 0 ? baselineTokens : null;
   const uncapped = (baseline ?? 0) + thresholdTokens;
   const stop = skipThresholdOf(windowTokens);
+  /*
+   * ISSUE-1390 face six: the cap used to put the target ON the stop line, and
+   * `observeTier` stands down at or over that same line, so the capped target was
+   * a dead zone — no reading could ever fire it. A target that exists must be
+   * reachable, so the cap is the last reading strictly under the line: the drawn
+   * number, the row's `rearmAt` and the reading the ladder fires at stay one
+   * fact, and ADR-0050's "no automatic pass at or above 70%" still holds.
+   */
+  const bounded = stop === null ? uncapped : Math.min(uncapped, stop - 1);
   // ISSUE-1181 minor5: an odd window's half-window bar is fractional. Draw the
   // point as the first integer at or above it, never as a null line.
-  const at = Math.ceil(stop === null ? uncapped : Math.min(uncapped, stop));
+  const at = Math.max(1, Math.ceil(bounded));
   return { at, capped: stop !== null && at < uncapped };
 }
 
@@ -305,6 +314,24 @@ export interface PruneWindowTriggerState {
    * keeps the fact. Absent means false (a latch file written before the field).
    */
   readonly baselineFromEstimate?: boolean;
+  /**
+   * ISSUE-1390 / ADR-0135: the tier-1 stand-down verdict the baseline in force
+   * carries — a tier-1 pass left the depth at or over the post-pass line. It is
+   * the same fact as `t1Failed45` (only a tier-1 pass result raises either), so
+   * a baseline of any other kind, an ordinary pass's included, leaves it alone.
+   * Part of the stored snapshot: a restored latch answers what the running one
+   * answered. Absent means "the verdict rides `t1Failed45`" (a file written
+   * before the field); a false verdict is not written.
+   */
+  readonly baselineOverPassLine?: boolean;
+  /**
+   * ISSUE-1390 / ADR-0135: the baseline in force came from a compaction — a cold
+   * boundary, a fold or a summary — not from a pass. Such a baseline is a fresh
+   * cycle and is never judged, so no stand-down applies to it. Part of the
+   * stored snapshot, so a restart keeps the exemption the running latch had;
+   * absent means false.
+   */
+  readonly baselineFromCompaction?: boolean;
 }
 
 /**
@@ -353,7 +380,7 @@ export class PruneWindowTrigger {
    * compact on its own. It is derived, never persisted; a window or model change
    * must set it again.
    */
-  private hostPointTokens: number | null = null;
+  private hostPoint: number | null = null;
   private readonly thresholdTokens: number | null;
   private readonly tiered: TieredCompactionConfig | null;
   /**
@@ -418,14 +445,16 @@ export class PruneWindowTrigger {
    * after the harness's own compaction, or a fold at the host point), not from a
    * pass. The tiered post-pass stop is a verdict on a pass's own result, so it
    * does not apply to such a baseline: the reading reset, and tier 1 re-arms one
-   * bar above it. Not persisted: a resume starts with the old rule.
+   * bar above it. ISSUE-1390: persisted with the snapshot, because a restart
+   * that dropped it judged a resumed baseline the running latch had exempted.
    */
   private baselineFromCompaction = false;
   /**
    * ISSUE-1382: whether the baseline in force was measured at or over the
    * post-pass line in force when it was written. The verdict rides the baseline,
    * so no later share or line change re-imposes or erases it. A restore, a cold
-   * boundary and a fold result clear it: none of them is a pass's own result.
+   * boundary, a fold result and a new surface clear it: none of them is a
+   * tier-1 pass's own result. ISSUE-1390: persisted with the snapshot.
    */
   private baselineOverPassLine = false;
 
@@ -435,6 +464,16 @@ export class PruneWindowTrigger {
    */
   get t1StoodDown(): boolean {
     return t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction);
+  }
+  /**
+   * ADR-0135: the stand-down as the trigger applies it, in one place. The hold
+   * needs a baseline to hold (a cold latch has none) and an excursion has not
+   * lifted it. The dock reads this same getter, so a display path cannot add a
+   * term the trigger does not read (ISSUE-1394: the compaction option was such
+   * a term, and the popover drew a fire the trigger refused).
+   */
+  get t1Held(): boolean {
+    return this.lastFireUsage !== null && !this.belowSinceFire && this.t1StoodDown;
   }
   /**
    * ADR-0129 decision 4: the fold was written at the host compaction point and
@@ -583,7 +622,16 @@ export class PruneWindowTrigger {
      * at-line arm, which that decision retires: a reading over the line in a
      * round with no tier-1 pass leaves the ladder exactly as it was.
      */
-    this.hostPointTokens = tokens;
+    this.hostPoint = tokens;
+  }
+
+  /**
+   * ADR-0106 decision 2: the point last handed over, for the dock's own copy of
+   * it (ISSUE-1396). The mount resolves the point, so the view must read the
+   * resolved number rather than recompute one from the documented defaults.
+   */
+  get hostPointTokens(): number | null {
+    return this.hostPoint;
   }
 
   /**
@@ -659,6 +707,15 @@ export class PruneWindowTrigger {
     this.t1FiresPending = 0;
     this.baselineReason = 'cold';
     this.rebuildBaseline = false;
+    /*
+     * ISSUE-1390: a new surface re-arms the stand-down with everything else. The
+     * verdict judged a reading taken on a surface that no longer exists, so no
+     * baseline of this one carries it (ADR-0135: a compaction's baseline is a
+     * fresh cycle, never judged). The mount calls this for a model switch and for
+     * a resolved-window change alike.
+     */
+    this.baselineOverPassLine = false;
+    this.baselineFromCompaction = true;
   }
 
   /** True when a configured bar (explicit or window-derived) arms the latch. */
@@ -787,13 +844,21 @@ export class PruneWindowTrigger {
    * once a reading went under the bar since that pass, the next crossing fires
    * without a full bar, as it always did for a baseline above the stop line.
    * No window means no stop.
+   *
+   * ISSUE-1390 face four: the second condition used to be recomputed from the
+   * LIVE window at every reading (`lastFireUsage >= postPassStopThreshold`), so a
+   * window change re-judged a baseline the pass had left under another one. A
+   * window that dropped put a cold baseline over the new 55% line and silenced
+   * tier 1 for the rest of the session, and the only release — an excursion under
+   * the bar — moved down with the same window. It is the verdict a pass's own
+   * result left, stored on the baseline it judged, the same one fact the tiered
+   * path reads (ADR-0135).
    */
   private stoodDown(estimatedTokens: number): boolean {
     const skipAt = this.skipThreshold;
     if (skipAt !== null && estimatedTokens >= skipAt) return true;
-    const postPassStopAt = this.postPassStopThreshold;
-    return postPassStopAt !== null && this.lastFireUsage !== null
-      && !this.belowSinceFire && this.lastFireUsage >= postPassStopAt;
+    return this.lastFireUsage !== null && !this.belowSinceFire
+      && t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction);
   }
 
   /**
@@ -847,6 +912,17 @@ export class PruneWindowTrigger {
         this.belowSinceFire = this.rebuildBaseline || coldBaseline
           ? false
           : reading < configuredBar;
+        /*
+         * ISSUE-1390 face four: the single-tier post-pass stop is decided HERE,
+         * once, at the pass's own result, and kept on the baseline it judges —
+         * the same fact and the same rule the tiered path stores. A pass result
+         * over 55% of the window then in force is the last of its cycle; a cold
+         * boundary's baseline is never judged, whatever the window does later.
+         */
+        const postPass = this.baselineReason === 'pass' || this.baselineReason === 'post-t1';
+        const verdictAt = this.postPassStopThreshold;
+        this.baselineOverPassLine = postPass && verdictAt !== null && reading >= verdictAt;
+        this.baselineFromCompaction = coldBaseline;
         this.baselineReason = null;
         if (coldBaseline) this.rebuildBaseline = true;
         return { fired: false, tier: null, reason: 'baseline' };
@@ -862,16 +938,29 @@ export class PruneWindowTrigger {
       }
       if (this.stoodDown(reading)) return { fired: false, tier: null, reason: 'stood-down' };
       const delta = this.rearmDelta;
-      const grew = this.lastFireUsage !== null && delta !== null
-        && reading >= this.lastFireUsage + delta;
+      /*
+       * ISSUE-1390 face six: the growth test reads the same capped point the
+       * dock draws (`t1FireTargetOf`), not the bare baseline plus bar. With the
+       * target capped at the stop line and this test demanding the uncapped
+       * growth, the two disagreed and no reading could satisfy both, so the
+       * drawn number was unreachable. ADR-0121/ADR-0126: one target, one
+       * decision.
+       */
+      const fire = t1FireTargetOf(this.lastFireUsage, delta, this.windowTokens);
       // ADR-0121: growth is the only fire route; the excursion mark no longer
       // skips this test, it lowered the baseline above instead.
-      if (this.lastFireUsage !== null && !grew) {
+      if (this.lastFireUsage !== null && (fire === null || reading < fire.at)) {
         return { fired: false, tier: null, reason: 'no-growth' };
       }
       this.belowSinceFire = false;
       this.noteBaselineAt(reading, billed);
       this.rebuildBaseline = false;
+      // ISSUE-1390 face four: a fire sets a new baseline, so no earlier pass
+      // result's verdict rides it; the crossing over 55% is the fact that does,
+      // decided here once instead of re-derived from a window that may move.
+      const stopAt = this.postPassStopThreshold;
+      this.baselineOverPassLine = stopAt !== null && reading >= stopAt;
+      this.baselineFromCompaction = false;
       return { fired: true, tier: 't1', reason: 't1' };
     }
 
@@ -930,14 +1019,6 @@ export class PruneWindowTrigger {
       } else {
         this.lowerBaselineTo(reading, billed);
       }
-      // ISSUE-1382: the post-pass verdict is decided HERE, once, against the
-      // post-pass line in force at this reading, and kept on the baseline it
-      // judges. A later bar, share or line change moves the growth point and the
-      // stop line; it does not re-judge a baseline that was already measured
-      // (lowering it under the measured baseline would put the ladder down for
-      // the rest of the session, promising a fire no reading can reach).
-      this.baselineOverPassLine = softLine === null
-        ? false : reading >= softLine;
       /*
       * ISSUE-1175 / ADR-0104 decisions 2-3: a reading the cold boundary
        * consumed as its baseline is not an excursion, even below the bar. The
@@ -989,6 +1070,17 @@ export class PruneWindowTrigger {
         this.t1Failed45 = false;
         this.t3Pending = false;
       }
+      /*
+       * ISSUE-1390 / ADR-0135: the tier-1 stand-down is the verdict on a tier-1
+       * pass's own result, so it is the SAME fact as the arm above and is set
+       * where that arm is set, nowhere else. A baseline an ordinary pass left
+       * (`notePassCompleted`, the at-rest prune of most turns) is a reading, not a
+       * verdict on tier 1's result: stamping it here once silenced the ladder for
+       * the life of the session. The verdict is still decided once, at the
+       * baseline it judged; a later bar, share or window change moves the growth
+       * point, never this fact.
+       */
+      this.baselineOverPassLine = this.t1Failed45;
       this.baselineReason = null;
       return { fired: false, tier: null, reason: 'baseline' };
     }
@@ -1098,9 +1190,7 @@ export class PruneWindowTrigger {
      * fire that could not happen (live session of 2026-12-10: baseline 112,507
      * against a 100,001 line, target 172,507, stood down from 17:18:43 on).
      */
-    if (!this.belowSinceFire
-      && t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction)
-      && this.lastFireUsage !== null) {
+    if (this.t1Held) {
       return { fired: false, tier: null, reason: 'stood-down' };
     }
     /*
@@ -1216,6 +1306,9 @@ export class PruneWindowTrigger {
     this.baselineFromCompaction = true;
     // ISSUE-1382: the summary spent the hold, so the dock reads armed.
     this.t1Failed45 = false;
+    // ISSUE-1390: the verdict rides the baseline, and this one is not a
+    // tier-1 pass's result either.
+    this.baselineOverPassLine = false;
     return true;
   }
 
@@ -1358,6 +1451,11 @@ export class PruneWindowTrigger {
     this.t1FiresPending = 0;
     this.baselineReason = null;
     this.rebuildBaseline = false;
+    // ISSUE-1390: no tier-1 pass result stands behind this ladder any more, and
+    // the surface the old verdict was measured on is gone, so neither mark
+    // survives the reset.
+    this.baselineOverPassLine = false;
+    this.baselineFromCompaction = false;
   }
 
   /**
@@ -1387,6 +1485,10 @@ export class PruneWindowTrigger {
       ...(this.rebuildBaseline ? { rebuildBaseline: true } : {}),
       ...(this.t3Pending ? { t3Pending: true } : {}),
       ...(this.baselineFromEstimate ? { baselineFromEstimate: true } : {}),
+      // ISSUE-1390: the two marks the running latch answered with, so a restart
+      // does not judge a baseline this process had exempted.
+      ...(this.baselineOverPassLine ? { baselineOverPassLine: true } : {}),
+      ...(this.baselineFromCompaction ? { baselineFromCompaction: true } : {}),
     };
   }
 
@@ -1412,6 +1514,8 @@ export class PruneWindowTrigger {
       lineArmBaseline,
       t3Pending,
       baselineFromEstimate,
+      baselineOverPassLine,
+      baselineFromCompaction,
     } = state;
     if (lastFireUsage !== null
       && (typeof lastFireUsage !== 'number' || !Number.isSafeInteger(lastFireUsage)
@@ -1466,14 +1570,25 @@ export class PruneWindowTrigger {
     if (baselineFromEstimate !== undefined && typeof baselineFromEstimate !== 'boolean') {
       throw new Error('cremator: trigger state baselineFromEstimate must be a boolean');
     }
+    if (baselineOverPassLine !== undefined && typeof baselineOverPassLine !== 'boolean') {
+      throw new Error('cremator: trigger state baselineOverPassLine must be a boolean');
+    }
+    if (baselineFromCompaction !== undefined && typeof baselineFromCompaction !== 'boolean') {
+      throw new Error('cremator: trigger state baselineFromCompaction must be a boolean');
+    }
     this.lastFireUsage = lastFireUsage;
     // ISSUE-1351: absent means the baseline is a billed one, which keeps the
     // ISSUE-1334 drop rule in force for a latch written before this field.
     this.baselineFromEstimate = baselineFromEstimate ?? false;
-    // ISSUE-1382: the verdict rides the baseline, so a resumed latch takes the
-    // one that was stored with it. `t1Failed45` IS that verdict — the last pass
-    // left the depth over its line — so a restart re-judges nothing.
-    this.baselineFromCompaction = false;
+    /*
+     * ISSUE-1390: the exemption rides the baseline too. A latch the running
+     * process exempted (a cold boundary, a fold or a summary left its baseline)
+     * must come back exempt. The hardcoded false that stood here judged the
+     * resumed baseline by the post-pass stop, so the same numbers answered
+     * `t1` in-process and `stood-down` after the restart. Absent means false (a
+     * file written before the field).
+     */
+    this.baselineFromCompaction = baselineFromCompaction ?? false;
     // ADR-0104: the mark keeps the excursion mark clear while it stands, so a
     // stored pair that contradicts that rule normalizes to the no-excursion side.
     this.belowSinceFire = rebuildBaseline === true ? false : belowSinceFire;
@@ -1521,11 +1636,14 @@ export class PruneWindowTrigger {
       this.t1Failed45 = false;
       this.t3Pending = false;
     }
-    // ISSUE-1382: the verdict rides the baseline, so a resumed latch takes the
-    // one stored with it — derived after every normalisation above, because a
-    // cleared hold means no verdict stands. A later share or line change does
-    // not re-judge it; only a new baseline does.
-    this.baselineOverPassLine = this.t1Failed45;
-    this.baselineFromCompaction = false;
+    /*
+     * ISSUE-1382 / ISSUE-1390: the verdict rides the baseline, so a resumed
+     * latch takes the one stored with it — read after every normalisation
+     * above, because a cleared hold means no verdict stands. A file written
+     * before the field carries the verdict in t1Failed45, which is the same
+     * fact (only a tier-1 pass result raises either). A later share or line
+     * change does not re-judge it; only a new baseline or a new surface does.
+     */
+    this.baselineOverPassLine = baselineOverPassLine ?? this.t1Failed45;
   }
 }
