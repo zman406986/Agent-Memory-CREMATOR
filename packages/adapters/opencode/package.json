@@ -69,7 +69,7 @@
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
-    "@cremator/core": "^0.2.0"
+    "@cremator/core": "^0.2.1"
   },
   "devDependencies": {
     "@opencode/ai": "2.4.0",

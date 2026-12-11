@@ -96,6 +96,15 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ## Changelog
 
+### 0.2.1 (2026-12-11)
+
+- The ladder re-arms when the context window or the model changes mid-session, and keeps its hold
+  across a restart.
+- Only a Tier 1 pass that finished over the line stands the ladder down; an ordinary cleanup pass no
+  longer does.
+- The popover draws a next-fire point the trigger will actually fire at, and says where the number
+  came from.
+
 ### 0.2.0 (2026-12-11)
 
 - Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
