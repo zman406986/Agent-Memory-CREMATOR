@@ -103,38 +103,17 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ### 0.2.1 (2026-12-11)
 
-- When CREMATOR takes the host's compaction turn, it writes the host's compaction start, summary
-  and end, and the summary is the whole reconstructed history; a fold that would not shrink the
-  conversation is refused.
-- At or behind the host's compaction point, a reading over the 70% line runs the takeover before
-  the host compacts, and a reading exactly on the line no longer fires.
-- A subagent that uses its parent's settings has read-only controls; an unreadable settings file
-  is refused instead of overwritten, and a refused rewrite names its reason.
-- Each session's journal lives in its own session folder; the old shared file stays as the archive.
-- On OpenCode, the compaction point waits up to five minutes for CREMATOR's own question, and the
-  menu names `opencode.json` for per-model settings.
-- The ladder re-arms when the context window or the model changes mid-session, and keeps its hold
-  across a restart; only a Tier 1 pass that finished over the line stands it down, and the popover
-  names the next fire and its source.
+Bug fixes
 
 ### 0.2.0 (2026-12-11)
 
-- Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
-  host compaction's place, and a summary that runs only if the context is still too large after the
-  fold.
-- When the agent says to forget a tool call's arguments or one of its own reasoning blocks, a default
-  install now removes them. Before, that answer was stored but nothing was removed.
-- A default install now writes a journal file. When the steps that should run at the host's compaction
-  point do not start, the journal says why.
+Expanded scope to burn not only tool-result memory, but also reasoning and tool-call args.
 
-- Settings can differ per model: whether CREMATOR runs on its own for a model, and the size at which
-  the Tier 1 pass starts for it.
-- The popover now shows two notes it did not show before: the Tier 1 pass is stood down, and a
-  trigger bar is set above the context window.
-- Until the app reports a model's context window, the popover shows token counts on a default window
-  and marks the count as a default.
-- In OpenCode, the session settings popover's buttons now have a visible edge, a button surface, and
-  hover, pressed and keyboard-focus looks.
+Cremation now runs in three tiers, escalating when previous tier's result fails to bring down context to configured level.
+
+Added savable trigger settings, configurable for different sessions and models.
+
+Bug fixes.
 
 ## Limitations
 
