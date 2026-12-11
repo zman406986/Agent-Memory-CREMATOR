@@ -222,7 +222,15 @@ export async function evaluateAndApplyTierBoundary(
   const belowSinceFireBefore = pruneTrigger.snapshot().belowSinceFire;
   // ADR-0121: only a host-billed reading may lower the baseline. `wire` is the
   // host's own request total; `local` is this adapter's estimate.
-  const decision = pruneTrigger.observeTier(resolved.reading, { billed: readingScale === 'host' });
+  // ISSUE-1426: the host rebuilds the array every step, so a local reading
+  // prices an array that still carries the bytes the transform cut from the
+  // shipped request -- the row that follows a pass showed 105,313 where the
+  // host billed 74,643. Only a billed row describes the request this mount
+  // sent, so only a billed row may arm the post-pass hold.
+  const decision = pruneTrigger.observeTier(resolved.reading, {
+    billed: readingScale === 'host',
+    armFromEstimate: readingScale === 'host',
+  });
   const t1Crossed = decision.fired && decision.tier === 't1';
   /**
    * The tag names the scale of the baseline the trigger now holds, so it moves

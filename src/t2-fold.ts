@@ -223,6 +223,22 @@ function sourceKindOfUser(
   return typeof msgSource?.['kind'] === 'string' ? msgSource['kind'] : null;
 }
 
+/**
+ * A T2 fold written under the host's compaction boundary (ISSUE-1435): the
+ * checkpoint marker alone is the host's, so CREMATOR's own fold marker says
+ * this replacement is a folded history that must ride into the next fold.
+ */
+function isCrematorFoldSourceOf(
+  ev: Record<string, unknown>,
+  message: Record<string, unknown> | null,
+): boolean {
+  const data = isRecord(ev['data']) ? ev['data'] : null;
+  const dataSource = data !== null && isRecord(data['source']) ? data['source'] : null;
+  const msgSource = message !== null && isRecord(message['source']) ? message['source'] : null;
+  const source = dataSource ?? msgSource;
+  return source?.['kind'] === 'compact-checkpoint'
+    && source['plugin'] === 'cremator' && source['form'] === 'fold';
+}
 export function foldItemsOf(
   session: TieredFoldSession,
   shadowedSeqs: readonly number[],
@@ -443,7 +459,7 @@ export function foldItemsOf(
       if (sourceKind === 'user') {
         const text = textOfContent(message?.['content']);
         if (text.trim() !== '') items.push({ kind: 'user', text });
-      } else if (sourceKind === 'cremator-folded') {
+      } else if (sourceKind === 'cremator-folded' || isCrematorFoldSourceOf(ev, message)) {
         const text = textOfContent(message?.['content']);
         if (text.trim() !== '') items.push({ kind: 'folded', text });
       }

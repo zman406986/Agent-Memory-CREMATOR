@@ -62,6 +62,13 @@ export type TieredSpliceOutcome =
       readonly shadowedTokenCount: number;
       readonly replacementTokenCount: number;
       readonly racoonsBytes: TieredSpliceByteFacts;
+      /** The host compaction id the T2 boundary was written under. */
+      readonly compactionId?: string;
+      readonly startSeq?: number;
+      readonly summarySeq?: number;
+      readonly endSeq?: number;
+      /** Set when the replacement landed but the closing end could not. */
+      readonly closeError?: string;
     }
   | {
       readonly ok: false;
@@ -79,6 +86,9 @@ export type TieredSpliceOutcome =
        * row from a host prune; absent means the price row never landed.
        */
       readonly priceSeq?: number;
+      /** The start/summary seqs when the block opened and then refused. */
+      readonly startSeq?: number;
+      readonly summarySeq?: number;
       readonly detail?: string;
     };
 
@@ -97,13 +107,16 @@ export type TieredSpliceQuote =
         readonly role: 'user';
         readonly content: readonly { readonly type: 'text'; readonly text: string }[];
         readonly source:
-          | { readonly kind: 'cremator-folded' }
+          | { readonly kind: 'compact-checkpoint'; readonly compactionId: string;
+              readonly plugin: 'cremator'; readonly form: 'fold' }
           | { readonly kind: 'cremator-summary'; readonly part: number };
         readonly racoonsBytes: TieredSpliceByteFacts;
       };
       readonly shadowedTokenCount: number;
       readonly replacementTokenCount: number;
       readonly racoonsBytes: TieredSpliceByteFacts;
+      /** Set for a T2 fold: the compaction transaction it will write. */
+      readonly compactionId?: string;
     }
   | {
       readonly ok: false;
@@ -317,13 +330,19 @@ export function quoteTieredSpan(input: TieredSpliceInput): TieredSpliceQuote {
   }
 
   // 3. Price shadowed span and replacement message with the same estimator.
+  // A T2 fold takes the host's place: its replacement is a compaction
+  // checkpoint, so the summary the host reads and this message carry one
+  // transaction id. The id is minted here, before anything is priced, and the
+  // write below reuses it, so the dry quote and the written row agree.
+  const compactionId = input.tier === 't2' ? randomUUID() : undefined;
   const pricedReplacementMessage = {
     id: randomUUID(),
     role: 'user' as const,
     content: [{ type: 'text' as const, text: input.replacementText }],
     source:
-      input.tier === 't2'
-        ? { kind: 'cremator-folded' as const }
+      input.tier === 't2' && compactionId !== undefined
+        ? { kind: 'compact-checkpoint' as const, compactionId,
+            plugin: 'cremator' as const, form: 'fold' as const }
         : { kind: 'cremator-summary' as const, part: input.part ?? 1 },
   };
 
@@ -349,7 +368,9 @@ export function quoteTieredSpan(input: TieredSpliceInput): TieredSpliceQuote {
     const priorReplacement = records.some((record) => {
       const source = isRecord(record) && isRecord(record['source']) ? record['source'] : null;
       const kind = source?.['kind'];
-      return kind === 'cremator-folded' || kind === 'cremator-summary';
+      return kind === 'cremator-folded' || kind === 'cremator-summary'
+        || (kind === 'compact-checkpoint' && source?.['plugin'] === 'cremator'
+          && source?.['form'] === 'fold');
     });
     if (priorReplacement) {
       const stored = records
@@ -405,27 +426,218 @@ export function quoteTieredSpan(input: TieredSpliceInput): TieredSpliceQuote {
     shadowedTokenCount,
     replacementTokenCount,
     racoonsBytes,
+    ...(compactionId === undefined ? {} : { compactionId }),
   };
 }
 
 /**
- * Atomically splices a T2 folded-actions or T3 early-history summary replacement
+ * Compaction ids CREMATOR's own T2 fold is writing right now. The mount's
+ * `session/event` listener must not read the fold's start/end as the host's
+ * native compaction: the fold rebuilds on the host's behalf, and re-arming on
+ * it would take a baseline twice.
+ */
+const ownCompactionIds = new Set<string>();
+
+/** True while `event` belongs to the bracket `spliceFold` is appending. */
+export function isOwnCompactionEvent(event: unknown): boolean {
+  if (!isRecord(event)) return false;
+  const data = isRecord(event['data']) ? event['data'] : null;
+  const id = data?.['compactionId'];
+  return typeof id === 'string' && ownCompactionIds.has(id);
+}
+
+/**
+ * Atomically splices a T2 folded history or T3 early-history summary replacement
  * over a contiguous surface span `[startSeq, endSeq]`.
  *
- * Appends two rows synchronously with no `await` between them:
- * 1. Log-only `compaction/prune` (omits `surfaceOp` and `sourceEventSeqs`).
- * 2. Surface-replacing `user/message` citing `[...shadowedSeqs, priceSeq]`.
+ * T2 takes the host's compaction boundary (ISSUE-1435): `compaction/start` →
+ * `compaction/summary` → the replacement `user/message` → `compaction/end`, all
+ * synchronous and all under one compaction id. The summary's content blocks are
+ * the replacement's own blocks: the history the fold keeps, not an abstract. A
+ * write that lands a start and then refuses closes with an `error` end when it
+ * can, so the log names the partial block instead of leaving it silent.
  *
- * ISSUE-997 accepted cost: if row 1 lands and row 2 refuses, the lone price row
- * stays in the log. The refusal names its seq, and the bench readers exclude a
- * row its `t2-fold-skipped`/`t3-summary-skipped` line names; a reader with no
- * journal to read still counts it as one host prune. The surface is untouched,
- * so the tier-3 fallback remains correct.
+ * T3 keeps the price-row shape: a log-only `compaction/prune` and the
+ * `cremator-summary` replacement. Its model-written summary is its own record.
+ *
+ * ISSUE-997 accepted cost, T3 only: if the prune row lands and the replacement
+ * refuses, the lone price row stays in the log. The refusal names its seq, and
+ * the bench readers exclude a row its `t3-summary-skipped` line names.
  */
 export async function spliceTieredSpan(input: TieredSpliceInput): Promise<TieredSpliceOutcome> {
   const quote = quoteTieredSpan(input);
   if (!quote.ok) return quote;
+  return input.tier === 't2' ? spliceFold(input, quote) : spliceSummary(input, quote);
+}
 
+/** The visible, log-only notice that names what the T2 summary is. */
+const FOLD_CARD_NAME = 'CREMATOR fold';
+
+function foldNoticeText(items: number): string {
+  return `Folded ${String(items)} earlier history items. Its compaction summary is `
+    + 'the reconstructed history, not a model-written abstract.';
+}
+
+/**
+ * Open and settle the fold's card. Both rows are log-only, so the notice never
+ * enters the model surface. A card that cannot be written does not fail the
+ * fold: the fold is the durable fact, the notice only says what it is.
+ */
+function appendFoldNotice(
+  session: TieredSpliceSession,
+  items: number,
+  compactionId: string,
+): void {
+  const commandId = `cremator-fold-${compactionId}`;
+  try {
+    // `source.kind === 'user'` is the host's only command-run source shape.
+    session.append!('command/run', { commandId, name: FOLD_CARD_NAME,
+      source: { kind: 'user' } });
+  } catch {
+    return;
+  }
+  try {
+    session.append!('command/done', { commandId, kind: 'success',
+      text: foldNoticeText(items) });
+  } catch {
+    // The open card stays; the fold itself landed.
+  }
+}
+
+async function flushQuietly(input: TieredSpliceInput): Promise<void> {
+  if (input.flush === undefined) return;
+  try {
+    await input.flush(input.session);
+  } catch {
+    // Rows are already appended to the live session.
+  }
+}
+
+async function spliceFold(
+  input: TieredSpliceInput,
+  quote: Extract<TieredSpliceQuote, { readonly ok: true }>,
+): Promise<TieredSpliceOutcome> {
+  const { session } = input;
+  const {
+    replacementMessage, shadowedTokenCount, replacementTokenCount, racoonsBytes, compactionId,
+  } = quote;
+  if (compactionId === undefined) {
+    return { ok: false, reason: 'append-failed', detail: 'the fold has no compaction id' };
+  }
+
+  let startSeq = 0;
+  let summarySeq = 0;
+  let endSeq = 0;
+  let closing = false;
+  let replacementSeq = 0;
+  ownCompactionIds.add(compactionId);
+  try {
+    // Row 0: the host's compaction opens. No `options`: markers are log-only.
+    const start = session.append!('compaction/start', {
+      compactionId, turn: input.turn,
+    });
+    startSeq = start!.seq;
+
+    // Row 1: the summary. Its content is the replacement's own content, block
+    // for block; the host format sets no length limit on it. `provider` and
+    // `model` name CREMATOR and say no model wrote it.
+    const summary = session.append!('compaction/summary', {
+      compactionId,
+      summary: replacementMessage.content.map(block => ({ type: block.type, text: block.text })),
+      shadowedRange: { start: input.startSeq, end: input.endSeq },
+      shadowedSeqs: [...input.shadowedSeqs],
+      shadowedTokenCount,
+      provider: 'cremator',
+      model: 'none',
+    });
+    summarySeq = summary!.seq;
+
+    // Row 2: the replacement, a host-readable compaction checkpoint. The
+    // marker fields are CREMATOR's own and survive format validation.
+    const replacement = session.append!('user/message', replacementMessage, {
+      surfaceOp: { op: 'replace', startSeq: input.startSeq, endSeq: input.endSeq },
+      sourceEventSeqs: [startSeq, summarySeq, ...input.shadowedSeqs],
+    });
+    replacementSeq = replacement!.seq;
+
+    // Row 3: the boundary closes. One attempt, as the host's own region makes:
+    // a close that throws is reported, never retried into a second end.
+    closing = true;
+    const end = session.append!('compaction/end', { compactionId, turn: input.turn });
+    endSeq = end!.seq;
+    closing = false;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (closing) {
+      // The end attempt itself failed. The start, summary and replacement all
+      // landed, so the surface is folded; report the open boundary and never
+      // fall back to a tier-3 summary over a surface this fold already changed.
+      ownCompactionIds.delete(compactionId);
+      return {
+        ok: true,
+        priceSeq: summarySeq,
+        replacementSeq,
+        lastSeqBeforeBlock: startSeq - 1,
+        shadowedTokenCount,
+        replacementTokenCount,
+        racoonsBytes,
+        compactionId,
+        startSeq,
+        summarySeq,
+        closeError: detail,
+      };
+    }
+
+    // The summary's span must still be current when the error end lands; when
+    // the replacement never landed the surface is untouched and it is.
+    if (!closing && startSeq !== 0) {
+      try {
+        session.append!('compaction/end', {
+          compactionId, turn: input.turn, error: detail,
+        });
+      } catch {
+        // The unmatched start is the host's own failed-close state.
+      }
+    }
+    ownCompactionIds.delete(compactionId);
+    return {
+      ok: false,
+      reason: 'append-failed',
+      shadowedTokenCount,
+      replacementTokenCount,
+      ...(startSeq === 0 ? {} : { startSeq }),
+      ...(summarySeq === 0 ? {} : { summarySeq, priceSeq: summarySeq }),
+      detail,
+    };
+  }
+
+  ownCompactionIds.delete(compactionId);
+  appendFoldNotice(session, input.shadowedSeqs.length, compactionId);
+  await flushQuietly(input);
+
+  return {
+    ok: true,
+    // The summary row is the fold's metering row; `priceSeq` keeps the old
+    // readers' name for the row a splice writes before the replacement.
+    priceSeq: summarySeq,
+    replacementSeq,
+    lastSeqBeforeBlock: startSeq - 1,
+    shadowedTokenCount,
+    replacementTokenCount,
+    racoonsBytes,
+    compactionId,
+    startSeq,
+    summarySeq,
+    ...(endSeq === 0
+      ? { closeError: 'the compaction/end append refused; the start stays open' }
+      : { endSeq }),
+  };
+}
+
+async function spliceSummary(
+  input: TieredSpliceInput,
+  quote: Extract<TieredSpliceQuote, { readonly ok: true }>,
+): Promise<TieredSpliceOutcome> {
   const { session } = input;
   const {
     replacementMessage, shadowedTokenCount, replacementTokenCount, racoonsBytes,
@@ -465,22 +677,13 @@ export async function spliceTieredSpan(input: TieredSpliceInput): Promise<Tiered
     };
   }
 
-  const lastSeqBeforeBlock = priceSeq - 1;
-
-  // 5. Flush after both rows have landed; flush errors do not fail the splice.
-  if (input.flush !== undefined) {
-    try {
-      await input.flush(session);
-    } catch {
-      // Rows are already appended to the live session.
-    }
-  }
+  await flushQuietly(input);
 
   return {
     ok: true,
     priceSeq,
     replacementSeq,
-    lastSeqBeforeBlock,
+    lastSeqBeforeBlock: priceSeq - 1,
     shadowedTokenCount,
     replacementTokenCount,
     racoonsBytes,

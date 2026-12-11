@@ -513,6 +513,8 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
       ...(splice.replacementTokenCount === undefined ? {} : { replacementTokenCount: splice.replacementTokenCount }),
       // ISSUE-997: a price row that landed before the refusal is named here.
       ...(splice.priceSeq === undefined ? {} : { priceSeq: splice.priceSeq }),
+      ...(splice.startSeq === undefined ? {} : { startSeq: splice.startSeq }),
+      ...(splice.summarySeq === undefined ? {} : { summarySeq: splice.summarySeq }),
       ...(splice.detail === undefined ? {} : { detail: splice.detail }),
     });
     return { applied: false };
@@ -530,6 +532,11 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     tier: 't2',
     ...(foldCount === null ? {} : foldCount),
     priceSeq: splice.priceSeq,
+    ...(splice.compactionId === undefined ? {} : { compactionId: splice.compactionId }),
+    ...(splice.startSeq === undefined ? {} : { startSeq: splice.startSeq }),
+    ...(splice.summarySeq === undefined ? {} : { summarySeq: splice.summarySeq }),
+    ...(splice.endSeq === undefined ? {} : { endSeq: splice.endSeq }),
+    ...(splice.closeError === undefined ? {} : { closeError: splice.closeError }),
     replacementSeq: splice.replacementSeq,
     lastSeqBeforeBlock: splice.lastSeqBeforeBlock,
     shadowedRange: { start: cut.startSeq, end: cut.endSeq },

@@ -114,6 +114,13 @@ export type {
   RacoonsSessionEntry, RacoonsStorageOptions, ResolvedRacoonsConfig, ResolvedRacoonsStorage,
 } from './plugin.js';
 export type { RacoonsStorageErrorCode } from './storage.js';
+// ISSUE-1428 / ADR-0144: each session's journal file, the mount's journal, and
+// a bounded reader that opens only the named session's file.
+export {
+  MOUNT_JOURNAL_FILE, RECENT_JOURNAL_RECORDS, SESSION_JOURNAL_FILE,
+  createSessionJournalSink, mountJournalPath, readRecentMountJournal, readRecentSessionJournal,
+  sessionJournalPath,
+} from './journal-file.js';
 export { revertSessionFromHost } from './mount-revert.js';
 export { DEFAULT_ASK_TIMEOUT_MS, askWire, isRacoonsAskRequest } from './llm-ask.js';
 export type {

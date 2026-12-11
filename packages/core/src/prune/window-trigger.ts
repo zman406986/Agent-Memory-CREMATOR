@@ -88,7 +88,10 @@ export function skipThresholdOf(windowTokens: number | null): number | null {
 
 /** The tier-1 fire point: the reading this ladder fires at, and whether a line capped it. */
 export interface T1FireTarget {
-  /** The first reading that fires: baseline plus the bar, bounded by the 70% stop line. */
+  /**
+   * The first reading that fires: baseline plus the bar, moved one token over the
+   * tier line when the two coincide, bounded by the 70% stop line.
+   */
   readonly at: number;
   /** True when the stop line, not the baseline plus bar, is the point. */
   readonly capped: boolean;
@@ -112,14 +115,22 @@ export function t1StoodDownOf(baselineOverPassLine: boolean,
   return baselineOverPassLine && !baselineFromCompaction;
 }
 
+// ISSUE-1431 / owner ruling 2026-12-11: the pass fires only when usage is OVER the
+// line. A growth point exactly on the tier line is not a fire point; it moves one
+// token over. Growth already under or over the line is unchanged: tier 1 fires
+// under the line too, and this is not a floor for every fire. The stop cap below
+// still wins and stays `stop - 1`.
 export function t1FireTargetOf(baselineTokens: number | null, thresholdTokens: number | null,
-  windowTokens: number | null): T1FireTarget | null {
+  windowTokens: number | null, tierLineTokens: number | null = null): T1FireTarget | null {
   if (thresholdTokens === null || !Number.isFinite(thresholdTokens) || thresholdTokens <= 0) {
     return null;
   }
   const baseline = baselineTokens !== null && Number.isSafeInteger(baselineTokens)
     && baselineTokens >= 0 ? baselineTokens : null;
-  const uncapped = (baseline ?? 0) + thresholdTokens;
+  const growth = (baseline ?? 0) + thresholdTokens;
+  // ISSUE-1431: `baseline + bar` exactly on the tier line would fire AT the line.
+  // The first reading over the line is the next one, so the point moves by one.
+  const uncapped = tierLineTokens !== null && growth === tierLineTokens ? growth + 1 : growth;
   const stop = skipThresholdOf(windowTokens);
   /*
    * ISSUE-1390 face six: the cap used to put the target ON the stop line, and
@@ -855,11 +866,28 @@ export class PruneWindowTrigger {
    * result left, stored on the baseline it judged, the same one fact the tiered
    * path reads (ADR-0135).
    */
-  private stoodDown(estimatedTokens: number): boolean {
+  private stoodDown(estimatedTokens: number, billed: boolean): boolean {
     const skipAt = this.skipThreshold;
-    if (skipAt !== null && estimatedTokens >= skipAt) return true;
+    // ISSUE-1436: the skip line is a bet that the host compaction is still
+    // ahead. When the host point is here or behind, the bet is lost: standing
+    // down hands the next turn to the host's compaction, so the fire takes it
+    // instead. An unknown point keeps the old answer; nothing else can win.
+    if (skipAt !== null && estimatedTokens >= skipAt
+      && !this.hostPointReached(estimatedTokens, billed)) return true;
     return this.lastFireUsage !== null && !this.belowSinceFire
       && t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction);
+  }
+
+  /**
+   * ISSUE-1436: whether the reading has reached the host's own compaction
+   * point. Only a known point and a host-scale reading answer true: a local
+   * estimate is not the host's own number (ADR-0050 decision 3, ISSUE-1285),
+   * so it cannot say the point is behind. A null point means this boundary
+   * cannot name where the host compacts, so the 70% skip line keeps its
+   * original stand-down.
+   */
+  private hostPointReached(reading: number, billed: boolean): boolean {
+    return billed && this.hostPoint !== null && reading >= this.hostPoint;
   }
 
   /**
@@ -887,9 +915,21 @@ export class PruneWindowTrigger {
    * recorded (ISSUE-909): the previous baseline, the excursion mark and the
    * tier counters stay exactly as they were, so a bad host row can neither
    * store itself as a baseline nor re-arm a crossing.
+   *
+   * ISSUE-1426: `armFromEstimate` says whether a local estimate can stand as
+   * the post-pass result. A mount that lets the host rebuild the array each
+   * step cannot: that array still carries the bytes the transform cut from the
+   * shipped request, so its estimate prices a request that was never sent. Such
+   * a mount passes false, and the post-pass hold waits for a billed row. A
+   * mount that splices the surface it ships keeps the default, because its
+   * estimate IS that surface (ADR-0129 decision 3).
    */
-  observeTier(reading: number, options: { billed?: boolean } = {}): TierDecision {
+  observeTier(
+    reading: number,
+    options: { billed?: boolean; armFromEstimate?: boolean } = {},
+  ): TierDecision {
     const billed = options.billed ?? true;
+    const armable = billed || options.armFromEstimate !== false;
     if (!validReading(reading)) return { fired: false, tier: null, reason: 'invalid-reading' };
     // A session policy can stop automatic passes without touching the latch:
     // no observation is recorded, so re-enabling resumes from the same baseline.
@@ -937,7 +977,7 @@ export class PruneWindowTrigger {
         else this.belowSinceFire = true;
         return { fired: false, tier: null, reason: 'below-bar' };
       }
-      if (this.stoodDown(reading)) return { fired: false, tier: null, reason: 'stood-down' };
+      if (this.stoodDown(reading, billed)) return { fired: false, tier: null, reason: 'stood-down' };
       const delta = this.rearmDelta;
       /*
        * ISSUE-1390 face six: the growth test reads the same capped point the
@@ -1040,7 +1080,18 @@ export class PruneWindowTrigger {
        */
       if (coldBaseline || postFold) this.baselineFromCompaction = true;
       if (postPass) this.baselineFromCompaction = false;
-      if (postPass && softLine !== null) {
+      /*
+       * ISSUE-1426: an unbilled reading is not a pass result. OpenCode rebuilds
+       * the array every step, so the row that follows a pass still carries the
+       * bytes the transform cut from the shipped request: its wire row is stale
+       * and the mount hands the latch a local estimate of that larger array
+       * (session of 2026-12-11: the arm row read 105,313 while the host billed
+       * the shipped request at 74,643, under the 80,001 line). A result that
+       * does not describe the shipped request arms nothing and stands nothing
+       * down: the queue comes from a measured result, and the re-base below
+       * already replaces such a baseline when the host bills (ISSUE-1351).
+       */
+      if (postPass && softLine !== null && armable) {
         // ADR-0099: the latest tier-1 pass decides the queue. A post-pass
         // reading over 40% queues tier 2 for the host-compaction hijack point;
         // a pass that brought the depth back to 40% or below clears the queue
@@ -1112,7 +1163,6 @@ export class PruneWindowTrigger {
 
     // Step 2: the effective line (ADR-0106 decision 2) — checked before no-growth
     const atLine = tierLine !== null && reading >= tierLine;
-    const barAtLine = atLine && bar === tierLine;
     // ADR-0126: the cap fire is gone. The host point is a trigger, never a term
     // in the tier-1 fire target, so a baseline one bar under the point waits for
     // its own growth like any other (ADR-0121) and the pre-step runs the ladder
@@ -1123,15 +1173,19 @@ export class PruneWindowTrigger {
       // not clamped to the line, so tier 1 fires here only when the configured
       // bar and the line coincide by value; every other bar waits for its own
       // growth, because the line no longer moves the tier-1 fire point.
-      // ADR-0112's equality case: the configured bar and the line coincide by
-      // value, so the exact 70% boundary may fire; anything above it is stopped.
-      // ADR-0126: the host point's mark no longer holds this fire back, so the
-      // one-shot property moves to the rule itself — one bar of growth (ADR-0121)
-      // — and a reading that repeats at the line fires once, not on every step.
+      // ADR-0112's equality case, read through ISSUE-1431: the configured bar and
+      // the line coincide by value, so the fire is the capped growth point — the
+      // last reading strictly under the 70% stop line, never the stop line and
+      // never a reading exactly on the tier line. ADR-0126: the host point's mark
+      // no longer holds this fire back, so the one-shot property moves to the rule
+      // itself — one bar of growth (ADR-0121) — and a reading that repeats at the
+      // line fires once, not on every step.
+      const lineTarget = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens, tierLine);
       if (!foldHoldsFire
         && bar === tierLine
-        && this.lastFireUsage !== null && reading >= this.lastFireUsage + bar
-        && (stopLine === null || reading <= stopLine)) {
+        && this.lastFireUsage !== null && lineTarget !== null
+        && reading >= lineTarget.at
+        && (stopLine === null || reading < stopLine)) {
         this.t1Count += 1;
         this.t1FiresPending += 1;
         this.belowSinceFire = false;
@@ -1152,10 +1206,12 @@ export class PruneWindowTrigger {
        * lowered-point arm and ISSUE-1286's `lineArmBaseline`: a hold comes from a
        * pass result and from nothing else.
        */
-      const lineTarget = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens);
       const latchGrowth = this.lastFireUsage !== null && lineTarget !== null
         && reading >= lineTarget.at
-        && (stopLine === null || reading < stopLine);
+        // ISSUE-1436: the stop line stands this growth down only while the host
+        // point is still ahead; at or over the point the growth is the turn we
+        // must take.
+        && (stopLine === null || reading < stopLine || this.hostPointReached(reading, billed));
       if (!latchGrowth && this.lastFireUsage !== null) {
         return { fired: false, tier: null, reason: 'stood-down' };
       }
@@ -1175,7 +1231,14 @@ export class PruneWindowTrigger {
     // re-arms both. `t2PostPassRatio` reaches the latch through the policy
     // override (`policyT2PostPassRatio`) or the tiered defaults, and `softLine`
     // is that ratio's first reading over the line.
-    if (stopLine !== null && reading >= stopLine) {
+    // ISSUE-1436: over the line with the host point behind is not a stand-down.
+    // The fire below takes the turn; only an unknown or still-ahead point keeps
+    // the skip line's answer.
+    // ISSUE-1436: a cold boundary has no growth cycle to fire — its first
+    // reading is the depth, not a crossing — so the point cannot start a pass
+    // before a baseline exists. Every later boundary measures growth from one.
+    if (stopLine !== null && reading >= stopLine
+      && (this.lastFireUsage === null || !this.hostPointReached(reading, billed))) {
       return { fired: false, tier: null, reason: 'stood-down' };
     }
     /*
@@ -1194,17 +1257,31 @@ export class PruneWindowTrigger {
     if (this.t1Held) {
       return { fired: false, tier: null, reason: 'stood-down' };
     }
+    // ISSUE-1436: at or over the skip line the capped target sits below the last
+    // fire, so it cannot measure growth. The uncapped bar does: after a fire at
+    // the point, the next fire waits one bar of NEW growth above that reading, or
+    // a below-bar excursion. Without this guard a fire over the line would fire
+    // again on every step at the same depth.
+    if (stopLine !== null && reading >= stopLine && this.lastFireUsage !== null
+      && this.lastFireUsage >= stopLine && reading < this.lastFireUsage + bar) {
+      return { fired: false, tier: null, reason: 'no-growth' };
+    }
     /*
      * ADR-0126: the growth target is `baseline + bar` bounded by the 70% stop
      * line, and nothing else. The host point was a third term (ADR-0106 decision
      * 3) and the cap-fire latch kept it from clamping twice (ADR-0113); both are
      * gone, so a reading under the target does not fire whatever the point says,
      * and the pre-step runs the ladder at the point itself (ADR-0108).
+     *
+     * ISSUE-1431: a growth point exactly on the tier line moves one token over
+     * (owner ruling: fire only when usage is OVER the line). The guard is not
+     * limited to a known baseline, so the cold ladder's bar-on-line point waits
+     * for line + 1 too.
      */
     // ADR-0121: growth is the only fire route; the excursion mark no longer
     // skips this test, it lowered the baseline above instead.
-    const fire = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens);
-    if (this.lastFireUsage !== null && fire !== null && reading < fire.at) {
+    const fire = t1FireTargetOf(this.lastFireUsage, bar, this.windowTokens, tierLine);
+    if (fire !== null && reading < fire.at) {
       return { fired: false, tier: null, reason: 'no-growth' };
     }
 

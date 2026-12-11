@@ -10,11 +10,13 @@
  * session on that mount — the values a session without its own write starts
  * from. Same fields, same parser, same serializer, one level up from `sessions/`.
  */
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { constants, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync,
+  writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, join } from 'node:path';
 import type { StorageSelection, StorageTarget } from './storage.js';
 import {
-  EMPTY_SESSION_POLICY, parseStoredPolicy, serializeSessionPolicy,
+  EMPTY_SESSION_POLICY, parseStoredPolicy, parseStoredPolicyResult, serializeSessionPolicy,
   type OpencodeSessionPolicy,
 } from './tier-policy.js';
 
@@ -47,6 +49,77 @@ export function sessionPolicyTarget(target: StorageTarget, sessionId: string): S
 interface CachedPolicy {
   readonly mtimeMs: number;
   readonly policy: OpencodeSessionPolicy;
+}
+
+/** ISSUE-1428: an existing policy file that cannot be read or parsed. */
+export class PolicyFileUnreadable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PolicyFileUnreadable';
+  }
+}
+
+type PolicyFileState =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'readable'; readonly policy: OpencodeSessionPolicy }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The file's state, keeping "missing" distinct from "cannot be read or parsed". */
+function readPolicyFileState(path: string): PolicyFileState {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return { kind: 'missing' };
+    return { kind: 'unreadable', reason: `the file cannot be read (${messageOf(error)})` };
+  }
+  const parsed = parseStoredPolicyResult(text);
+  return parsed.ok
+    ? { kind: 'readable', policy: parsed.policy }
+    : { kind: 'unreadable', reason: parsed.reason };
+}
+
+function unreadableAsidePath(path: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+  return `${path}.unreadable-${stamp}`;
+}
+
+/**
+ * Copy a file a save must not overwrite to a timestamped sibling. Exclusive
+ * create keeps a repeated save from replacing an earlier kept copy; a rare
+ * same-millisecond collision gets a short unique suffix.
+ */
+function keepUnreadableCopy(path: string): string {
+  const aside = unreadableAsidePath(path);
+  try {
+    copyFileSync(path, aside, constants.COPYFILE_EXCL);
+    return aside;
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== 'EEXIST') throw error;
+    const unique = `${aside}-${randomUUID().slice(0, 8)}`;
+    copyFileSync(path, unique, constants.COPYFILE_EXCL);
+    return unique;
+  }
+}
+
+/** Refuse one save, keeping the unreadable file and copying it aside first. */
+function refuseUnreadable(path: string, reason: string): never {
+  let aside: string | null = null;
+  let copyFailure: string | null = null;
+  try {
+    aside = keepUnreadableCopy(path);
+  } catch (error) {
+    copyFailure = messageOf(error);
+  }
+  throw new PolicyFileUnreadable(
+    `refusing to save over unreadable ${basename(path)}: ${reason}; `
+    + (aside === null
+      ? `the copy could not be written (${copyFailure ?? 'unknown error'})`
+      : `a copy was kept at ${aside}`));
 }
 
 /**
@@ -86,13 +159,19 @@ export class OpencodeSessionPolicyStore {
     return policy;
   }
 
-  /** Writes the record atomically; a failed write leaves the old one in place. */
+  /**
+   * Writes the record atomically; a failed write leaves the old one in place.
+   * ISSUE-1428: a file that cannot be read or parsed is never replaced — the
+   * save refuses, keeps it, and copies it aside first.
+   */
   write(target: StorageTarget, policy: OpencodeSessionPolicy): void {
     const path = sessionPolicyPath(target);
     if (path === null) {
       this.memory.set(target.databasePath, policy);
       return;
     }
+    const existing = readPolicyFileState(path);
+    if (existing.kind === 'unreadable') refuseUnreadable(path, existing.reason);
     mkdirSync(dirname(path), { recursive: true });
     const temporary = `${path}.${String(process.pid)}.tmp`;
     writeFileSync(temporary, serializeSessionPolicy(policy), 'utf8');
@@ -146,13 +225,15 @@ export class OpencodePolicyDefaultsStore {
     return policy;
   }
 
-  /** Writes the record atomically; a failed write leaves the old one in place. */
+  /** Writes atomically; an unreadable file is refused and copied aside (ISSUE-1428). */
   write(selection: StorageSelection, policy: OpencodeSessionPolicy): void {
     const path = allSessionsDefaultsPath(selection);
     if (path === null) {
       this.memory = policy;
       return;
     }
+    const existing = readPolicyFileState(path);
+    if (existing.kind === 'unreadable') refuseUnreadable(path, existing.reason);
     mkdirSync(dirname(path), { recursive: true });
     const temporary = `${path}.${String(process.pid)}.tmp`;
     writeFileSync(temporary, serializeSessionPolicy(policy), 'utf8');

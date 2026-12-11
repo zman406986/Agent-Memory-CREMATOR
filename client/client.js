@@ -1683,7 +1683,7 @@
       // (ISSUE-967, ISSUE-1091).
       function onToggleAuto() {
         try {
-          if (!draft) return;
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
           markFields(['enabled'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: !draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
@@ -1702,7 +1702,7 @@
       // when the projection says the server will hold something else.
       function onToggleStopNear() {
         try {
-          if (!draft) return;
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
           markFields(['stopNear'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
@@ -1718,7 +1718,7 @@
 
       function onSlider(key, event) {
         try {
-          if (!draft) return;
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
           var value = Number(event && event.target ? event.target.value : NaN);
           if (!isFinite(value)) return;
           var intent = nextSeq(intentSeq, sessionId);
@@ -1738,7 +1738,7 @@
 
       function onReset() {
         try {
-          if (!draft) return;
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
           markFields(['enabled', 't1', 't2', 't3', 'stopNear'], nextSeq(intentSeq, sessionId));
           cancelScheduledSave();
           persist({ reset: true });
@@ -2323,12 +2323,15 @@
           };
           var language = menuLanguage();
           var copies = TIER_COPY[language];
+          // ISSUE-1434 / ADR-0140 decision 5: while the parent's settings are
+          // in force every control below writes a value no boundary reads. One
+          // flag disables them all and the note above the group says why.
+          var inheritedSettings = policy.settingsSource === 'parent';
           var sliderRow = function (key, value) {
             var copy = copies[key];
             // ISSUE-1375: a subagent with the override on runs the parent's
-            // tier-1 bar, so this control cannot change what fires and is inert;
-            // the status line names the parent's layer.
-            var inertT1 = key === 't1' && policy.settingsSource === 'parent';
+            // tier-1 bar, so this control cannot change what fires and is inert.
+            var inert = inheritedSettings;
             // The server's own count applies while the slider shows the
             // server's own percentage; only a drag re-derives from the drag
             // (ISSUE-1034). ADR-0112 removed the host cap and the stored-T1
@@ -2394,14 +2397,14 @@
               step: '1',
               value: String(value),
               'aria-label': copy.prefix,
-              disabled: inertT1,
-              'aria-disabled': inertT1 ? 'true' : undefined,
+              disabled: inert,
+              'aria-disabled': inert ? 'true' : undefined,
               onChange: function (event) { onSlider(key, event); },
               style: {
                 width: '100%',
                 margin: '4px 0 0',
-                cursor: inertT1 ? 'not-allowed' : 'pointer',
-                opacity: inertT1 ? '0.6' : '1',
+                cursor: inert ? 'not-allowed' : 'pointer',
+                opacity: inert ? '0.6' : '1',
                 accentColor: 'var(--dsw-alias-label-primary, currentColor)'
               }
             })), h('div', {
@@ -2526,6 +2529,16 @@
               key: 'header',
               style: { fontWeight: 600, margin: '0 0 2px' }
             }, 'Session settings'),
+            // ISSUE-1434: one short sentence beside the parent's numbers, so a
+            // disabled control is never the only word about why it cannot move.
+            inheritedSettings ? h('div', {
+              key: 'inherited-note',
+              role: 'note',
+              style: {
+                margin: '4px 0 6px',
+                color: 'var(--dsw-alias-label-secondary, GrayText)'
+              }
+            }, 'Inherited from the parent session; these settings are read-only here.') : null,
             h('label', {
               key: 'auto',
               style: {
@@ -2534,14 +2547,15 @@
                 justifyContent: 'space-between',
                 gap: '12px',
                 margin: '4px 0',
-                cursor: 'pointer'
+                cursor: inheritedSettings ? 'not-allowed' : 'pointer'
               }
             }, h('span', null, 'Auto cremate', storedMarker(policy.stored && policy.stored.auto)), h('input', {
               type: 'checkbox',
               checked: draft.enabled,
               'aria-label': 'Auto cremate',
+              disabled: inheritedSettings,
               onChange: onToggleAuto,
-              style: { margin: '0', cursor: 'pointer' }
+              style: { margin: '0', cursor: inheritedSettings ? 'not-allowed' : 'pointer' }
             })),
             // ADR-0129: the option, with the owner's label verbatim. It is a
             // setting of the same record, so it sits with the switch, above the
@@ -2554,15 +2568,16 @@
                 justifyContent: 'space-between',
                 gap: '12px',
                 margin: '4px 0',
-                cursor: 'pointer'
+                cursor: inheritedSettings ? 'not-allowed' : 'pointer'
               }
             }, h('span', null, copies.option,
               storedMarker(policy.stored && policy.stored.stopNear)), h('input', {
               type: 'checkbox',
               checked: draft.stopNear === true,
               'aria-label': copies.option,
+              disabled: inheritedSettings,
               onChange: onToggleStopNear,
-              style: { margin: '0', cursor: 'pointer' }
+              style: { margin: '0', cursor: inheritedSettings ? 'not-allowed' : 'pointer' }
             })),
             // ISSUE-1377: a stored bar above the context window is shown as it is
             // and named as what it means. It is never clamped into the window, so
@@ -2686,13 +2701,17 @@
             }, 'Save current settings as all sessions default'), h('button', {
               type: 'button',
               onClick: onReset,
+              // ISSUE-1434: Reset writes this session's own file, which no
+              // boundary reads while the parent's settings are in force.
+              disabled: inheritedSettings,
               style: {
                 padding: '2px 8px',
                 borderRadius: '6px',
                 border: '1px solid var(--dsw-alias-border-l2, GrayText)',
                 background: 'transparent',
                 color: 'var(--dsw-alias-label-tertiary, GrayText)',
-                cursor: 'pointer',
+                cursor: inheritedSettings ? 'not-allowed' : 'pointer',
+                opacity: inheritedSettings ? '0.6' : '1',
                 font: 'inherit',
                 fontSize: '11px'
               }

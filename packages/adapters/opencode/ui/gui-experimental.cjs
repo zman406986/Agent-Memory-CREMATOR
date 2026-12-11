@@ -95,6 +95,10 @@ const STOP_AUTO_TRIGGER_LABEL = {
   en: "stop auto trigger if nearing compaction",
   zh: "接近压缩点时停止自动触发"
 };
+const PER_MODEL_SETTINGS_HINT = {
+  en: "Per-model settings are edited in opencode.json (project root, or ~/.config/opencode/opencode.json).",
+  zh: "每个模型的设置写在 opencode.json 里（项目根目录，或 ~/.config/opencode/opencode.json）。"
+};
 function foldDueTextOf(view, language = "en") {
   if (view.foldArmed !== true) return null;
   const tokens = typeof view.foldAtTokens === "number" && Number.isFinite(view.foldAtTokens) ? ` (${formatTokens(Math.floor(view.foldAtTokens))})` : "";
@@ -681,6 +685,7 @@ function menuOf(ctx, store, setStore, session) {
   autoText.textContent = "Auto cremate";
   auto.setAttribute("aria-label", "Auto cremate");
   autoRow.append(auto, autoText);
+  autoRow.setAttribute("title", PER_MODEL_SETTINGS_HINT[language]);
   const stopNearRow = doc.createElement("label");
   stopNearRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:12px;";
   const stopNear = doc.createElement("input");

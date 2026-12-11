@@ -97,6 +97,13 @@ export {
 export type {
   OpencodeStorageErrorCode, OpencodeStorageOptions, StorageSelection, StorageTarget,
 } from './storage.js';
+// ISSUE-1428 / ADR-0144: each session's journal file, the mount's journal, and
+// a bounded reader that opens only the named session's file.
+export {
+  JOURNAL_FILE, MOUNT_JOURNAL_FILE, RECENT_JOURNAL_RECORDS, createSessionJournalSink,
+  mountJournalPath, readRecentMountJournal, readRecentSessionJournal, sessionJournalPath,
+  sessionJournalSinkKey,
+} from './journal-file.js';
 export {
   OPENCODE_RECALL_TOOL_NAME, OPENCODE_TOOL_SPECS,
   createOpencodeTool, opencodeToolSpecs, recallOutputText, recallText,

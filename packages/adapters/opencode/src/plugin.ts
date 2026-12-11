@@ -102,11 +102,15 @@
  * value from code, and a host config carries the same list under the JSON key
  * `excludeTools`.
  *
- * **The journal can be a file.** `options.journal` is a function, which a JSON
- * config cannot carry. A host that wants durable evidence names an absolute
- * path in `crematorJournalFile`; the mount appends one JSON record per line to
- * that file. A write failure is swallowed: a journal sink must never change an
- * outcome (ADR-0013; the bench reads the file as evidence).
+ * **The journal lives in each session's folder.** `options.journal` is a
+ * function, which a JSON config cannot carry; a supplied sink stands. With no
+ * sink, a durable mount appends each record that names a session to
+ * `<root>/sessions/<session-dir>/journal.jsonl`, beside that session's mount
+ * state and ledger, and each record that names none to
+ * `<root>/mount-journal.jsonl` (ISSUE-1428 / ADR-0144). A configured
+ * `crematorJournalFile` is the old shared file: a durable mount never writes
+ * it, so it stays as the owner's archive. A write failure is swallowed: a
+ * journal sink must never change an outcome (ADR-0013).
  */
 
 import {
@@ -121,6 +125,7 @@ import {
   renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, parse, resolve } from 'node:path';
+import { createSessionJournalSink, sessionJournalSinkKey } from './journal-file.js';
 import type {
   ApplicationPort, ApplyReceipt, CapabilityFlags, Clock, DedupeClasses, Ledger,
   LedgerSourceReader,
@@ -191,7 +196,8 @@ import type {
   OpencodePolicyMount, OpencodePolicyView, OpencodeSessionPolicy,
 } from './tier-policy.js';
 import {
-  OpencodePolicyDefaultsStore, OpencodeSessionPolicyStore, sessionPolicyTarget,
+  ALL_SESSIONS_DEFAULTS_FILE, OpencodePolicyDefaultsStore, OpencodeSessionPolicyStore,
+  PolicyFileUnreadable, SESSION_POLICY_FILE, sessionPolicyTarget,
 } from './session-policy-store.js';
 import type { TierBoundaryOutcome } from './tier-ladder.js';
 import {
@@ -1232,6 +1238,26 @@ export interface OpencodeSessionEntry {
    */
   askInFlight: boolean;
   /**
+   * ISSUE-1430 / ADR-0141: the in-flight ask's own lifetime, awaitable. Set
+   * before `askInFlight` and resolved in the same `finally`, so the host
+   * compaction point can wait for the ask instead of refusing the fold. Null
+   * while no ask is in flight.
+   */
+  askSettled: Promise<void> | null;
+  /**
+   * ISSUE-1430 / ADR-0141: the instant the in-flight ask's own deadline runs
+   * out. The point's wait uses this bound, so it never outlives the ask:
+   * `askTimeoutMs` as configured, or the harness default when the deadline is
+   * off (`0`). Null while no ask is in flight.
+   */
+  askWaitDeadlineAtMs: number | null;
+  /**
+   * ISSUE-1430 / ADR-0141: the apply that follows this session's ask,
+   * awaitable. The point's wait covers the whole mutating lane, not just the
+   * generate call, so it never starts a second lane beside it.
+   */
+  applySettled: Promise<void> | null;
+  /**
    * Timed-out `generate` calls still live in the host (ISSUE-396). The timeout
    * clears `askInFlight` so the lane never waits, but the abandoned call can
    * still end a step: while one lives AND this session has seen an ask step
@@ -2063,6 +2089,12 @@ export type OpencodeRequestOnlyKind = 'compaction' | 'generate';
  */
 export type OpencodeRequestOnlyReason =
   | 'no-session' | 'no-array' | 'nothing-settled' | 'busy'
+  // ISSUE-1430 / ADR-0141: the point waited for our own ask and the bound ran
+  // out. Retryable: the queue is left for the next point.
+  | 'ask-wait-expired'
+  // ISSUE-1430 / ADR-0141: the point waited for our own ask and it settled;
+  // the lane continues in the same call.
+  | 'ask-waited'
   | 'no-window' | 'no-units' | 'nothing-applied' | 'cancelled'
   | 'plan-error' | 'merge-error' | 'engine-error';
 
@@ -2483,10 +2515,11 @@ export interface OpencodeMountOptions {
   readonly createPort?: (options: OpencodePortOptions) => OpencodeMountPort;
   readonly journal?: OpencodeJournalSink;
   /**
-   * A durable journal: one JSON record per line, appended to this path. The
-   * function sink a test supplies wins when both are set. This is the option a
-   * JSON host config can carry (`crematorJournalFile`), because a function
-   * cannot cross a config file.
+   * The old shared journal file. A durable mount accepts it but does not write
+   * it: each session's records go to that session's own folder and this path
+   * stays where the owner left it as the archive (ISSUE-1428 / ADR-0144). A
+   * `':memory:'` mount (tests only) still appends one JSON record per line to
+   * it, because it has no session folder. The function sink wins over both.
    */
   readonly journalFile?: string;
   readonly nowMs?: () => number;
@@ -3302,6 +3335,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       : capTokensFromHostPoint(windowTokens,
         hostPointTokensOf(windowTokens, hostCompaction.buffer));
   /**
+   * ISSUE-1436: the latch's host point is the host's own compaction point — the
+   * `compaction.buffer` line — never the CREMATOR cap above. A cap is a line we
+   * keep; the skip line may only yield to the point the host itself will reach.
+   */
+  const hostPointOfWindow = (windowTokens: number | null): number | null =>
+    windowTokens === null ? null
+      : hostPointTokensOf(windowTokens, hostCompaction.buffer);
+  /**
    * Validate the grammar here too, not only through `mountOptionsFromHost`: a
    * programmatic caller (a test, a rig, a JS host) can pass any string, and an
    * unknown grammar must never mount and then silently table nothing.
@@ -3389,8 +3430,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
    */
   const dedupeClasses = dedupeClassesOf(options.dedupeClasses);
   const clock: Clock = { nowMs: options.nowMs ?? (() => Date.now()) };
+  // ISSUE-1428 / ADR-0144: a supplied sink stands; otherwise a durable mount
+  // writes each record under the session it names (or the mount journal for a
+  // record that names none). `crematorJournalFile` is the old archive: a durable
+  // mount never writes it. A memory mount has no session folder, so it keeps the
+  // file sink the tests name.
+  //
+  // Resolved once, at mount: an unusable root is a refusal now, not at a user's
+  // first request. A relative root and a durable pair are typed refusals (C3).
+  const selection = resolveStorage(options.storage);
   const emit: OpencodeJournalSink = options.journal
-    ?? (options.journalFile === undefined ? () => {} : createFileJournalSink(options.journalFile));
+    ?? (selection.kind === 'durable'
+      ? createSessionJournalSink(selection.root)
+      : (options.journalFile === undefined ? () => {} : createFileJournalSink(options.journalFile)));
   const journal = (kind: OpencodeJournalKind, fields: Record<string, unknown>): void => {
     try {
       // The record kind always wins: a line may carry its own `kind` field
@@ -3437,9 +3489,6 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         + 'lane; with no crematorAskGrammar nothing can fire, so the trigger is inert',
     });
   }
-  // Resolved once, at mount: an unusable root is a refusal now, not at a user's
-  // first request. A relative root and a durable pair are typed refusals (C3).
-  const selection = resolveStorage(options.storage);
   /**
    * ISSUE-563 (owner ruling 2026-11-24): a second mount of one durable root
    * JOINS the live mount. Two terminals on one project must both work, so this
@@ -4369,11 +4418,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       }
     }
     /**
-     * ADR-0106 decision 2: the cap is derived from the current window and the
-     * host config, never restored with the snapshot, so the first observation
+     * ADR-0106 decision 2: the host point is derived from the current window and
+     * the host config, never restored with the snapshot, so the first observation
      * of this session already has it. A non-tiered mount ignores it.
      */
-    pruneTrigger.setHostPointTokens(hostPointForWindow(contextWindowTokens));
+    pruneTrigger.setHostPointTokens(hostPointOfWindow(contextWindowTokens));
     const entry: OpencodeSessionEntry = {
       sessionId, ledger, port,
       parentSessionId: forkParentId,
@@ -4556,6 +4605,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       reasoningRouteRefused: false,
       stepAskFired: false, queueArmedThisStep: false,
       askInFlight: false, abandonedAsks: 0, abandonedAsksConsumed: 0,
+      askSettled: null, askWaitDeadlineAtMs: null, applySettled: null,
       askInterrupts: new Set(), askStepRowsSeen: false,
       abandonedAskPromptDigests: new Set<string>(),
       askFires: seededAsk?.askFires ?? 0, passRound: 0, passRemovalsApplied: false,
@@ -5030,7 +5080,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         if (hostWindow !== null && Number.isSafeInteger(hostWindow) && hostWindow > 0) {
           entry.windowTokens = hostWindow;
           entry.pruneTrigger.setWindowTokens(hostWindow);
-          entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+          entry.pruneTrigger.setHostPointTokens(hostPointOfWindow(hostWindow));
           // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of this
           // window, so its T1 bar moves with the window in the same step.
           applyPolicy(entry);
@@ -5065,7 +5115,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         if (hostWindow !== null && Number.isSafeInteger(hostWindow) && hostWindow > 0) {
           entry.windowTokens = hostWindow;
           entry.pruneTrigger.setWindowTokens(hostWindow);
-          entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+          entry.pruneTrigger.setHostPointTokens(hostPointOfWindow(hostWindow));
           // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of this
           // window, so its T1 bar moves with the window in the same step.
           applyPolicy(entry);
@@ -5112,7 +5162,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         entry.pruneTrigger.setWindowTokens(hostWindow);
         // ADR-0106: the cap is a function of the window, so a switch that
         // changes the window replaces it in the same step.
-        entry.pruneTrigger.setHostPointTokens(hostPointForWindow(hostWindow));
+        entry.pruneTrigger.setHostPointTokens(hostPointOfWindow(hostWindow));
         // ISSUE-1192 / ADR-0110: a ratio the policy names is a share of the
         // routed model's window, so the T1 bar moves with it in the same step.
         applyPolicy(entry);
@@ -5905,19 +5955,28 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
            * (ISSUE-814: no `ended` is at hand here, so a landed row lands
            * whatever stands above it).
            */
-          if (entry.windowAsk.recordId !== null) {
-            try {
-              await settleWindowRecordLanding(entry);
-            } catch (error) {
-              journal('ask-error', { sessionId, origin: 'step', stage: 'window-landing',
-                message: error instanceof Error ? error.message : String(error) });
-            }
-          }
           // ISSUE-423: the apply window. A compaction that ends while this
           // apply runs defers its latch re-arm instead of clearing the baseline
           // the apply is still measuring against.
+          /**
+           * ISSUE-1430 / ADR-0141: the window record's landing belongs to the
+           * same mutating lane as the apply. Publishing the apply lifetime
+           * before the landing lets a host compaction point that lands while
+           * our ask is in flight wait for the whole lane, not just the generate
+           * call.
+           */
+          let settleApply: () => void = () => {};
           entry.applyInFlight = true;
+          entry.applySettled = new Promise<void>((resolve) => { settleApply = resolve; });
           try {
+            if (entry.windowAsk.recordId !== null) {
+              try {
+                await settleWindowRecordLanding(entry);
+              } catch (error) {
+                journal('ask-error', { sessionId, origin: 'step', stage: 'window-landing',
+                  message: error instanceof Error ? error.message : String(error) });
+              }
+            }
             deferredRemoved = await applyOpencodeAskVerdicts({
               entry, messages, snapshot: snap, plan: batch.plan, answers,
               bankedRows: batch.bankedRows,
@@ -5976,6 +6035,8 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               message: error instanceof Error ? error.message : String(error) });
           } finally {
             entry.applyInFlight = false;
+            entry.applySettled = null;
+            settleApply();
             settleCompactionRearm(entry);
           }
           /**
@@ -7384,6 +7445,82 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     return 'answered';
   }
 
+  /**
+   * ISSUE-1430 / ADR-0141: how long a host compaction point waits for our own
+   * mutating lane before it gives the fold up. The bound is the in-flight ask's
+   * own deadline; when no ask is in flight (an apply or a held port), the
+   * shipped ask bound stands in, because the point still never races a second
+   * lane. A wait that runs out is retryable: the caller journals it and leaves
+   * the tier-2 queue standing for the next point.
+   */
+  async function waitForAskAndApply(
+    entry: OpencodeSessionEntry,
+  ): Promise<{ readonly settled: boolean; readonly waitedMs: number; readonly boundMs: number }> {
+    const startedAtMs = clock.nowMs();
+    const askDeadlineAtMs = entry.askInFlight ? entry.askWaitDeadlineAtMs : null;
+    const boundMs = askDeadlineAtMs === null
+      ? OPENCODE_ASK_TIMEOUT_MS
+      : Math.max(0, askDeadlineAtMs - startedAtMs);
+    const deadlineAtMs = startedAtMs + boundMs;
+    /** Sleeps without holding the process open when the wait wins the race. */
+    const sleepFor = (ms: number): Promise<void> => new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Math.max(0, Math.floor(ms)));
+      timer.unref?.();
+    });
+    const waitWithin = async (promise: Promise<void>): Promise<boolean> => Promise.race([
+      promise.then(() => true),
+      sleepFor(deadlineAtMs - clock.nowMs()).then(() => false),
+    ]);
+    if (entry.askInFlight) {
+      while (entry.askInFlight) {
+        const ask = entry.askSettled;
+        if (ask === null) {
+          // A flag with no published promise (a seeded entry): poll a macrotask
+          // at a time, still inside the same bound.
+          if (clock.nowMs() >= deadlineAtMs) break;
+          await sleepFor(1);
+          continue;
+        }
+        if (await waitWithin(ask)) break;
+        if (clock.nowMs() >= deadlineAtMs) break;
+      }
+      if (entry.askInFlight) {
+        return { settled: false, waitedMs: clock.nowMs() - startedAtMs, boundMs };
+      }
+      /**
+       * ISSUE-1430: the ask resolves inside `askPass`'s `finally`, one
+       * microtask before the lane that owns it continues into the apply. Yield
+       * one macrotask so that continuation can publish `applySettled` before
+       * this wait reads it; without the yield the point could see no apply and
+       * start its own lane beside the step's.
+       */
+      await sleepFor(0);
+    }
+    for (;;) {
+      if (!entry.askInFlight && entry.requestOnlyGate === null && entry.applySettled === null) {
+        return { settled: true, waitedMs: clock.nowMs() - startedAtMs, boundMs };
+      }
+      const remainingMs = deadlineAtMs - clock.nowMs();
+      if (remainingMs <= 0) {
+        return { settled: false, waitedMs: clock.nowMs() - startedAtMs, boundMs };
+      }
+      const waits: Promise<void>[] = [];
+      if (entry.requestOnlyGate !== null) waits.push(entry.requestOnlyGate);
+      if (entry.applySettled !== null) waits.push(entry.applySettled);
+      if (waits.length === 0) {
+        await sleepFor(1);
+        continue;
+      }
+      const won = await Promise.race([
+        Promise.all(waits).then(() => true),
+        sleepFor(remainingMs).then(() => false),
+      ]);
+      if (!won && clock.nowMs() >= deadlineAtMs) {
+        return { settled: false, waitedMs: clock.nowMs() - startedAtMs, boundMs };
+      }
+    }
+  }
+
   async function requestOnlyStep(
     kind: OpencodeRequestOnlyKind, input: OpencodeSessionContext,
   ): Promise<void> {
@@ -7491,6 +7628,36 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     let ours = false;
     if (kind === 'compaction') {
       ours = await setOwnWindowRecordResult(entry, input);
+    }
+    /**
+     * ISSUE-1430 / ADR-0141: when the host compacts while our own ask is still
+     * in flight, the point waits for the ask and the apply that follows it, then
+     * serves the fold. It never refuses with a short `busy` and never starts a
+     * second mutating lane. The wait is bounded by the ask's own deadline; only
+     * a wait that runs out is refused, and that refusal is retryable: the queue
+     * is left standing for the next point.
+     *
+     * A generate request never waits for its own ask: it is the ask's request.
+     * A point whose window record is already ours (`ours`) has its result set,
+     * so it takes the existing busy checks below.
+     */
+    if (!ours && kind === 'compaction'
+      && (entry.askInFlight || entry.applyInFlight || entry.requestOnlyGate !== null)) {
+      const waited = await waitForAskAndApply(entry);
+      if (!waited.settled) {
+        skip('ask-wait-expired', {
+          active: entry.askInFlight ? 'ask' : 'apply',
+          waitedMs: waited.waitedMs,
+          boundMs: waited.boundMs,
+          retryable: true,
+        });
+        return;
+      }
+      // The wait is named so the journal proves the point waited rather than
+      // skipped: the same call now serves the fold.
+      skip('ask-waited', {
+        waitedMs: waited.waitedMs, boundMs: waited.boundMs, retryable: false,
+      });
     }
     if (entry.requestOnlyGate !== null) { skip('busy', { active: 'request-only' }); return; }
     if (entry.applyInFlight) { skip('busy', { active: 'apply' }); return; }
@@ -7750,11 +7917,25 @@ type OpencodeAskOrigin = 'step' | 'idle' | 'command' | 'compaction';
     if (entry.askedRevisions.has(batch.revision)) {
       return { outcome: 'claimed-revision', answers: new Map() };
     }
+    /**
+     * ISSUE-1430 / ADR-0141: the ask's own lifetime is published before the
+     * host call leaves, so a host compaction point that lands while this ask is
+     * in flight waits for it instead of refusing the fold. The bound is the
+     * ask's own deadline; with the deadline off (`0`) the shipped harness
+     * bound stands in, because the point must not wait forever.
+     */
+    let settleAsk: () => void = () => {};
+    entry.askSettled = new Promise<void>((resolve) => { settleAsk = resolve; });
+    entry.askWaitDeadlineAtMs = clock.nowMs()
+      + (askTimeoutMs > 0 ? askTimeoutMs : OPENCODE_ASK_TIMEOUT_MS);
     entry.askInFlight = true;
     try {
       return await askOnce(entry, origin, generate, batch);
     } finally {
       entry.askInFlight = false;
+      entry.askSettled = null;
+      entry.askWaitDeadlineAtMs = null;
+      settleAsk();
       settleCompactionRearm(entry);
     }
   }
@@ -9561,7 +9742,11 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
       ? [...OPENCODE_MOUNT_SEAMS] : [...OPENCODE_MOUNT_SEAMS, 'session.generate'],
     ...selection.kind === 'durable' ? { storageRoot: selection.root }
       : { storage: ':memory:' },
-    ...(options.journalFile === undefined ? {} : { journalFile: options.journalFile }),
+    // ISSUE-1428 / ADR-0144: on a durable mount the configured file is the old
+    // archive, not a live sink; a memory mount still writes it.
+    ...(options.journalFile === undefined ? {}
+      : selection.kind === 'durable' ? { journalArchive: options.journalFile }
+        : { journalFile: options.journalFile }),
     /** This mount's record in the root's `mounts/` folder (ISSUE-563). */
     ...(mountLock === null ? {} : { record: mountLock.path }),
     /** Live mounts this process can see on the root, this one included. */
@@ -9729,10 +9914,16 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
     try {
       policies.write(target, merged.policy);
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof PolicyFileUnreadable) {
+        journal('mount-state-error', {
+          sessionId, fact: 'policy-save-refused', file: SESSION_POLICY_FILE, message,
+        });
+      }
       return {
         ...policyViewOf(sessionId),
         ok: false,
-        reason: `save-failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `save-failed: ${message}`,
       };
     }
     if (entry !== undefined) applyPolicy(entry);
@@ -9797,10 +9988,16 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
     try {
       policyDefaults.write(selection, next);
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof PolicyFileUnreadable) {
+        journal('mount-state-error', {
+          sessionId, fact: 'policy-save-refused', file: ALL_SESSIONS_DEFAULTS_FILE, message,
+        });
+      }
       return {
         ...policyViewOf(sessionId),
         ok: false,
-        reason: `save-failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `save-failed: ${message}`,
       };
     }
     // A session that set a field keeps it; every other field now reads the new
@@ -10624,12 +10821,22 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
             }
             : undefined);
       /**
+       * The root this activation's records belong to. Resolved before the sink,
+       * because the default sink routes a durable mount's records per session
+       * (ISSUE-1428 / ADR-0144).
+       */
+      const selection = resolveStorage(merged.storage);
+      /**
        * One sink for every line this activation writes itself (registration
        * outcomes, event-loop failures). The mount's own lines go through the
-       * shared group's fan-out, which writes each distinct sink once.
+       * shared group's fan-out, which writes each distinct sink once. A durable
+       * mount uses the per-session sink; a memory mount keeps the test file.
        */
       const sink: OpencodeJournalSink | null = merged.journal
-        ?? (merged.journalFile === undefined ? null : createFileJournalSink(merged.journalFile));
+        ?? (selection.kind === 'durable'
+          ? createSessionJournalSink(selection.root)
+          : (merged.journalFile === undefined ? null
+            : createFileJournalSink(merged.journalFile)));
       const emit: OpencodeJournalSink = (record) => {
         try { sink?.(record); } catch { /* a journal sink must never change an outcome */ }
       };
@@ -10641,7 +10848,6 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
        * mount with a private seam (a test opener/port/clock) is never shared,
        * and neither is a `':memory:'` mount: it has no durable identity.
        */
-      const selection = resolveStorage(merged.storage);
       const sharedRoot = mountRegistryKey(selection);
       const canShare = sharedRoot !== null
         && merged.openLedger === undefined
@@ -10663,7 +10869,9 @@ export function createOpencodePlugin(options: OpencodeMountOptions = {}): Openco
             sinkKey: sink === null ? null : (
               merged.journal !== undefined
                 ? sharedSinkKeyOf(merged.journal)
-                : `file:${resolve(merged.journalFile ?? '')}`),
+                : selection.kind === 'durable'
+                  ? sessionJournalSinkKey(selection.root)
+                  : `file:${resolve(merged.journalFile ?? '')}`),
             askGenerate: askGenerate ?? null,
             sessionCompact: sessionCompact ?? null,
             sessionContext: sessionContext ?? null,

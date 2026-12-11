@@ -219,19 +219,24 @@ export function stopLineOf(windowTokens: number | null): number | null {
  * here rather than imported; a test holds it to core's answer. The target is
  * the baseline plus the bar, capped at the last reading strictly under the 70%
  * stop line: the trigger stands down at the line itself, so a target ON the
- * line could never fire. A missing baseline is the cold ladder, the bar alone.
+ * line could never fire. ISSUE-1431: a growth point exactly on the tier line is
+ * not a fire point either; it moves one token over, so the menu and the trigger
+ * name the same reading. A missing baseline is the cold ladder, the bar alone.
  * Null only when the bar is unusable.
  */
 function t1FireTargetTokensOf(
   baselineTokens: number | null,
   thresholdTokens: number | null,
   windowTokens: number | null,
+  tierLineTokens: number | null = null,
 ): number | null {
   if (thresholdTokens === null || !Number.isFinite(thresholdTokens)
     || thresholdTokens <= 0) return null;
   const baseline = baselineTokens !== null && Number.isSafeInteger(baselineTokens)
     && baselineTokens >= 0 ? baselineTokens : null;
-  const uncapped = (baseline ?? 0) + thresholdTokens;
+  const growth = (baseline ?? 0) + thresholdTokens;
+  // ISSUE-1431: never exactly on the tier line; the first reading over it fires.
+  const uncapped = tierLineTokens !== null && growth === tierLineTokens ? growth + 1 : growth;
   const stop = stopLineOf(windowTokens);
   const bounded = stop === null ? uncapped : Math.min(uncapped, stop - 1);
   return Math.max(1, Math.ceil(bounded));
@@ -276,12 +281,29 @@ export function t2LineOf(
  * so a hand-edited `policy.json` cannot wedge a mount.
  */
 export function parseStoredPolicy(text: string): OpencodeSessionPolicy {
+  const result = parseStoredPolicyResult(text);
+  return result.ok ? result.policy : EMPTY_SESSION_POLICY;
+}
+
+/**
+ * ISSUE-1428: the same read, keeping a malformed file distinct from a record
+ * that names nothing. The boundary keeps using {@link parseStoredPolicy}; a
+ * save uses this so it can refuse instead of merging over the empty record.
+ */
+export function parseStoredPolicyResult(text: string):
+{ readonly ok: true; readonly policy: OpencodeSessionPolicy }
+| { readonly ok: false; readonly reason: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
-  } catch {
-    return EMPTY_SESSION_POLICY;
+  } catch (error) {
+    return { ok: false,
+      reason: `the file is not valid JSON (${error instanceof Error ? error.message : String(error)})` };
   }
+  return { ok: true, policy: policyFromParsed(parsed) };
+}
+
+function policyFromParsed(parsed: unknown): OpencodeSessionPolicy {
   if (!isRecord(parsed)) return EMPTY_SESSION_POLICY;
   const autoPrune = parsed['autoPrune'];
   const t1Percent = parsed['t1Percent'];
@@ -560,9 +582,10 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
     : applied.t1Percent === null
       ? mount.pruneThresholdTokens
       : tokensOfPercent(applied.t1Percent, window);
-  // ADR-0112: T1 is independent of the tier line, so the bar is reported as
-  // configured; the stop line still bounds the next fire target. ADR-0126: the
-  // host point is reported beside the target and bounds nothing.
+  // ADR-0112: T1's bar is reported as configured, not clamped to the tier line;
+  // ISSUE-1431: the next fire target moves one token over the line when the bar's
+  // growth point would land exactly on it. The stop line still bounds the target.
+  // ADR-0126: the host point is reported beside the target and bounds nothing.
   const t1Tokens = barTokens;
   const t2Tokens = t2LineOf(window, t2Ratio);
   const t3Tokens = tierLineOf(window, t3Ratio);
@@ -575,7 +598,7 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
   const stoodDown = input.stoodDown === true;
   const nextFireTokens = stoodDown || t1Tokens === null
     ? null
-    : t1FireTargetTokensOf(input.lastFireUsage, t1Tokens, window);
+    : t1FireTargetTokensOf(input.lastFireUsage, t1Tokens, window, t3Tokens);
   /**
    * ADR-0129: the fold the menu reports. The queued tier 2 is the armed state;
    * the option in force decides the point it runs at. With the option on the

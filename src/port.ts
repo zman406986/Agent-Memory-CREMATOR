@@ -120,6 +120,15 @@ export class DshApplicationPort implements ApplicationPort {
   private readonly coverage = new CoverageMeter();
   private readonly uncertain = new Set<IntentId>();
   /**
+   * The refusal the last `apply` answered, when the revert seam named one
+   * (ISSUE-1427). `applyValidatedRevert` already speaks in codes and
+   * sentences (`price-unavailable` and its reason); the `ApplyResult` arm has
+   * only the core's three `reason` words, so this keeps the finer answer for
+   * the ledger's `abandoned` row (ISSUE-638) and the mount's `prune-apply`
+   * row. Cleared on every `apply`, so a stale refusal never outlives its call.
+   */
+  private lastRefusal: { readonly code: string; readonly detail: string } | null = null;
+  /**
    * The manifests of the archives this port applied, with the file each part
    * came from (ISSUE-053). A ledger miss may answer from those files while
    * they still hold the archived bytes; nothing here caches bytes.
@@ -252,6 +261,7 @@ export class DshApplicationPort implements ApplicationPort {
   }
 
   async apply(request: ApplyRequest): Promise<ApplyResult> {
+    this.lastRefusal = null;
     const prior = this.receipts.get(request.intent.intentId);
     if (prior !== undefined) {
       return prior.applicationSha256 === request.intent.applicationSha256
@@ -338,6 +348,17 @@ export class DshApplicationPort implements ApplicationPort {
   }
 
   /**
+   * The refusal the last `apply` answered, or `null` when it applied, was
+   * unknown, or refused without a named code. Additive: the engine reads it
+   * for the ledger's `abandoned` row (ISSUE-638), and the mount's apply leg
+   * reads it for the `prune-apply` row (ISSUE-1427). The `reason` word the
+   * `ApplyResult` carries is unchanged; this is the finer answer beside it.
+   */
+  refusal(): { readonly code: string; readonly detail: string } | null {
+    return this.lastRefusal;
+  }
+
+  /**
    * Drop one durable receipt once the ledger's `applied` row supersedes it
    * (ISSUE-436). The live map keeps this process's answer; the durable map only
    * exists to resolve a prepared row after a remount, and that row is finished.
@@ -400,7 +421,12 @@ export class DshApplicationPort implements ApplicationPort {
       return { status: 'not-applied', reason: 'host-error' };
     }
     const outcome = applyValidatedRevert(session, revert, application.appendRecords, partialKeeps);
-    if (outcome.status === 'refused') return { status: 'not-applied', reason: 'unsupported' };
+    if (outcome.status === 'refused') {
+      // ISSUE-1427: keep the refusal's own code and sentence. The status and
+      // reason word stay exactly as they were; only the finer answer is kept.
+      this.lastRefusal = Object.freeze({ code: outcome.code, detail: outcome.detail });
+      return { status: 'not-applied', reason: 'unsupported' };
+    }
     if (outcome.status === 'unknown') {
       this.uncertain.add(intent.intentId);
       return { status: 'unknown' };

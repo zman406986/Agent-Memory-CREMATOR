@@ -21,7 +21,6 @@
  * host that already owns durable storage may inject `openLedger` instead.
  */
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import {
@@ -72,6 +71,7 @@ import type { RecordOnlyPruneOutcome } from './prune.js';
 import { CREMATE_COMMAND_NAME, createCremateCommand, cremateMarkerOf } from './cremate-command.js';
 import { CREMATE_T2_COMMAND_NAME } from './cremate-command.js';
 import { MANUAL_T2_LABEL, manualFoldSkipText } from './cremate-command.js';
+import { isOwnCompactionEvent } from './tiered-splice.js';
 import type { CrematePassResult, CremateWait, DshCommand, DshCommandRegistry }
   from './cremate-command.js';
 import { PRUNE_ROUND_FILE, keptUnitsOfPass, readKeptUnits,
@@ -105,6 +105,7 @@ import {
 } from './storage.js';
 import type { RacoonsStorageOptions, ResolvedRacoonsStorage } from './storage.js';
 import { RacoonsStorageError, RacoonsStorageRetryError } from './storage.js';
+import { createSessionJournalSink } from './journal-file.js';
 import { createRefusingLedger } from './refusing-ledger.js';
 import { commitRebuild, journalRepairOutcome, repairRebuild } from './rebuild-commit.js';
 import type { RebuildAppendIntent, RebuildCommitInput, RebuildCommitResult,
@@ -5083,6 +5084,10 @@ const hijackLockJournaled = new Map<string, number>();
     // compaction during one ask cannot arm a second above-bar ask while that
     // ask's apply runs (ADR-0050's backstop still fires, at the window's end).
     if (event.type === 'compaction/start' || event.type === 'compaction/end') {
+      // Our own T2 fold borrows the host's boundary (ISSUE-1435). It is not a
+      // host compaction: re-arming on it would take a second baseline, and the
+      // journal would name our rebuild as the host's.
+      if (isOwnCompactionEvent(event)) return;
       const phase = event.type === 'compaction/start' ? 'start' : 'end';
       const armed = config.nativeCompactionBackstop;
       const entry = sessions.get(session.id);
@@ -5907,7 +5912,10 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         // Read for the journal line only: the engine decides, and its answer is
         // what the line reports (CRITIC-022 P2 #8).
         enforcement: config.enforcement,
-        revertHistory: entry.adapter.capabilities.revertHistory });
+        revertHistory: entry.adapter.capabilities.revertHistory,
+        // ISSUE-1427: the port keeps the refused revert's own code and
+        // sentence; the line names them beside the engine's `unsupported`.
+        refusal: () => entry.port.refusal?.() ?? null });
       // ISSUE-436: the pass's applied row supersedes the crash-window receipt.
       if (applied !== null && applied.status === 'applied') {
         collectSettledReceipt(entry, applied.intentId);
@@ -6656,6 +6664,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // reached, so the lock itself is named, once per open compaction.
     const openLock = config.tieredCompaction !== null && !manualTier2Step
       ? hostCompactionLockOf(session) : null;
+    // ISSUE-1436: a boundary fire at or over the host point is the hijack's own
+    // turn. The tiered block below fills this in; the pass branch and the
+    // hijack gate read it so the forced pass and the fold run before the host's
+    // compaction instead of an ordinary pass.
+    let hostPointFire: { readonly reading: number; readonly thresholdTokens: number } | null = null;
     if (openLock !== null && hijackLockJournaled.get(session.id) !== openLock) {
       hijackLockJournaled.set(session.id, openLock);
       journal('tier-hijack-off', { sessionId: entry.sessionId, turn: ordinals.turn,
@@ -6779,6 +6792,15 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         }
       } finally {
         passRunning.delete(session.id);
+      }
+      // ISSUE-1436: the host's OWN reading is at or over its point, not merely
+      // this boundary's reading over the point's threshold. A probe below its
+      // threshold means the host is not at the point yet, whatever our estimate
+      // says; that boundary keeps the ordinary pass.
+      if (tieredOutcome?.pendingT1 === true && probePoint !== null
+        && probePoint.reading >= probePoint.thresholdTokens) {
+        hostPointFire = { reading: probePoint.reading,
+          thresholdTokens: probePoint.thresholdTokens };
       }
     }
     // The bar's reading is observed at EVERY step boundary, whatever runs after
@@ -6946,6 +6968,26 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     const foldHoldsTierOne = !manualRequested
       && entry.pruneTrigger.tierTwoQueued
       && entry.pruneTrigger.stopAutoTriggerNearCompaction;
+    // ISSUE-1372 / ADR-0133: the gate's own condition, so a due host point the
+    // chain did not start on is named with what refused it. Without this line
+    // the host's compaction is the only trace a stand-down leaves.
+    // ISSUE-1436: hoisted above the pass branch so a fired boundary can send
+    // the step to the hijack instead of spending the crossing on an ordinary
+    // pass; the gate's own journal row stays below, where the due-point probe
+    // and its fallback reading are known.
+    const hijackGateOff = config.tieredCompaction === null ? 'tiered-compaction-off'
+      : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
+      : !windowReady ? 'window-unknown'
+      : passRunning.has(session.id) ? 'pass-running'
+      : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
+      : cremateMessageId !== undefined ? 'cremate-command-step'
+      : retainedPrefixArmApplies(entry) ? 't3-retained-prefix-above-host-point'
+      : manualRequested ? 'manual-request' : null;
+    // ISSUE-1436: the hijack takes a boundary fire only when it can run: the
+    // gate is open and no host compaction is already in flight. A lock is the
+    // one case where the ordinary pass still owns the step.
+    const hostHijack = hostPointFire !== null && hijackGateOff === null
+      && openLock === null;
     if (!passRunningHere && cremateTier === 't2' && commandPrune
       && cremateMessageId !== undefined) {
       // ADR-0122: the popover's `T2 cremate now` item. One fold in this
@@ -6965,6 +7007,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const afterFold = await entry.port.snapshot();
       estimate = measureRequest(entry, afterFold, prefix);
     } else if (!passRunningHere && !foldHoldsTierOne
+      && !hostHijack
       && (pruneRequests.has(session.id) || crossed || pendingT1 || commandPrune)) {
       prunePassRan = true;
       try {
@@ -7071,17 +7114,6 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // fold and the measured tier-3 test. ADR-0099's `tierTwoQueued` term here was
     // the stand-down ADR-0126's Consequences left undecided; this record decides
     // it.
-    // ISSUE-1372 / ADR-0133: the gate's own condition, so a due host point the
-    // chain did not start on is named with what refused it. Without this line
-    // the host's compaction is the only trace a stand-down leaves.
-    const hijackGateOff = config.tieredCompaction === null ? 'tiered-compaction-off'
-      : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
-      : !windowReady ? 'window-unknown'
-      : passRunning.has(session.id) ? 'pass-running'
-      : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
-      : cremateMessageId !== undefined ? 'cremate-command-step'
-      : retainedPrefixArmApplies(entry) ? 't3-retained-prefix-above-host-point'
-      : manualRequested ? 'manual-request' : null;
     // ISSUE-1372: the window state rides on every refusal row, known or not.
     // ISSUE-1404: one place names it, so a configured window is never drawn as a
     // default and the host's answer is never claimed for a config number.
@@ -7151,6 +7183,19 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         } catch (error) {
           point = { found: false, reason: `host-probe-threw: ${messageOf(error)}` };
         }
+      }
+      // ISSUE-1436: the boundary fired at or over the host point, so this
+      // hijack owns the turn even when the probe's own answer was not due: the
+      // probe prices the previous request, the boundary prices the surface this
+      // step sends. The synthesized point carries that reading and the point it
+      // reached; a lock stays the stand-down above, where the host is already
+      // compacting and nothing here can win.
+      if (!lockHeld && hostPointFire !== null && fallbackWindow !== null
+        && !(point.found && point.reading >= point.thresholdTokens)) {
+        point = { found: true, reading: hostPointFire.reading,
+          thresholdTokens: hostPointFire.thresholdTokens,
+          windowTokens: fallbackWindow, source: 'fallback',
+          reason: 'host-point-reached' };
       }
       // ADR-0099 R-C: the host's pressure compaction prunes oversized tool
       // results first, re-measures, and stops when the trimmed depth is under
@@ -9290,10 +9335,11 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       // at the mount, so nothing here decides whether the row is configurable.
       const config = resolvePluginConfig(hostConfig);
       const storage = resolveStorage(options.storage, config.crematorStorageRoot);
-      // ISSUE-1372 / ADR-0133: a mount given no sink and a durable root writes
-      // its journal to one file in that root, where the bench's rig writes its
-      // own. A supplied sink stands; the in-memory test pair writes none.
-      const journalSink = options.journal ?? fileJournalSink(storage.root);
+      // ISSUE-1428 / ADR-0144: a supplied sink stands; otherwise a durable mount
+      // writes each record under the session it names (or the mount journal for
+      // a record that names none). The old shared file is never opened.
+      const journalSink = options.journal
+        ?? (storage.root === undefined ? undefined : createSessionJournalSink(storage.root));
       /**
        * ISSUE-424 / ISSUE-577 / ADR-0075: one live mount per durable root. The
        * registry is read before any session opens a ledger, so a second apply
@@ -10449,22 +10495,6 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         }
       });
     },
-  };
-}
-
-/**
- * ISSUE-1372 / ADR-0133: the journal file a default mount writes. One JSON line
- * per record, appended; a failed append is dropped, as the bench's sink drops
- * it — evidence only, never control flow.
- */
-const JOURNAL_FILE = 'cremator-events.jsonl';
-function fileJournalSink(root: string | undefined): RacoonsJournalSink | undefined {
-  if (root === undefined) return undefined;
-  try { mkdirSync(root, { recursive: true }); } catch { return undefined; }
-  const file = join(root, JOURNAL_FILE);
-  return (record) => {
-    try { appendFileSync(file, `${JSON.stringify(record)}\n`); }
-    catch { /* evidence only, never control flow */ }
   };
 }
 

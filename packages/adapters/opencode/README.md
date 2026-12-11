@@ -105,7 +105,7 @@ different options log `mount-shared` and the first mount's options win.
 | `crematorDedupeClasses` | `{ supersededByReread?: boolean, callEcho?: boolean }` | All off | Optional dedupe passes; unknown class names are refused. |
 | `crematorAskTimeoutMs` | Non-negative integer (`0` = off, max `2147483647`) | `300000` | Per-ask deadline in ms; timeouts are terminal for their units. |
 | `crematorStorageRoot` | Absolute path | `~/.cremator/opencode` | Must be absolute (`C:/Users/<user>/.cremator/opencode`). |
-| `crematorJournalFile` | Absolute path | Off | Appends one JSON record per line; write errors never change an outcome. |
+| `crematorJournalFile` | Absolute path | Off | The old shared journal. A durable mount accepts it but does not write it: each session's records go to `<root>/sessions/<session-dir>/journal.jsonl` and mount records to `<root>/mount-journal.jsonl` (ISSUE-1428; ADR-0144), and this path stays as the archive. A `':memory:'` test mount still appends one JSON record per line to it. |
 | `excludeTools` | `string[]` | Unset | Deletes listed tools from `context.tools` before the request (e.g. `["subagent"]`). |
 
 Example with explicit storage root and test-harness tool exclusion (use the home path your device

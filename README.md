@@ -21,13 +21,18 @@ Across continuous 105-task coding sessions, the product as it stands finished al
 
 [![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
 
+**Product as it stands against unmodified runs (these pairs used dsh v0.2.3)**
+
 | Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| *Product as it stands against unmodified runs (these pairs used dsh v0.2.3)* | | | | | | | |
-| Product as it stands | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
+| CREMATOR v0.2.0 (Scope expanded) | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
 | Unmodified harness | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
-| *Earlier shapes against earlier unmodified runs (these pairs used dsh v0.2.1)* | | | | | | | |
-| Tool results only | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
+
+**Earlier shapes against earlier unmodified runs (these pairs used dsh v0.2.1)**
+
+| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CREMATOR v0.1.3 (tool-results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
 | Tool results, arguments, and reasoning | 74 | 806 | 1 | 179.5 | $1.43 | 24.8% | 5.8% |
 | Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
 
@@ -98,12 +103,19 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ### 0.2.1 (2026-12-11)
 
+- When CREMATOR takes the host's compaction turn, it writes the host's compaction start, summary
+  and end, and the summary is the whole reconstructed history; a fold that would not shrink the
+  conversation is refused.
+- At or behind the host's compaction point, a reading over the 70% line runs the takeover before
+  the host compacts, and a reading exactly on the line no longer fires.
+- A subagent that uses its parent's settings has read-only controls; an unreadable settings file
+  is refused instead of overwritten, and a refused rewrite names its reason.
+- Each session's journal lives in its own session folder; the old shared file stays as the archive.
+- On OpenCode, the compaction point waits up to five minutes for CREMATOR's own question, and the
+  menu names `opencode.json` for per-model settings.
 - The ladder re-arms when the context window or the model changes mid-session, and keeps its hold
-  across a restart.
-- Only a Tier 1 pass that finished over the line stands the ladder down; an ordinary cleanup pass no
-  longer does.
-- The popover draws a next-fire point the trigger will actually fire at, and says where the number
-  came from.
+  across a restart; only a Tier 1 pass that finished over the line stands it down, and the popover
+  names the next fire and its source.
 
 ### 0.2.0 (2026-12-11)
 

@@ -165,6 +165,17 @@ export const STOP_AUTO_TRIGGER_LABEL: Readonly<Record<MenuLanguage, string>> = {
 };
 
 /**
+ * ISSUE-1429 / ADR-0142: the per-model record is edited in the host JSON, not
+ * in this menu. One sentence names the file and both standard locations; it is
+ * the session Auto cremate row's tooltip, so the menu draws no per-model
+ * trigger or auto-cremate control of its own.
+ */
+export const PER_MODEL_SETTINGS_HINT: Readonly<Record<MenuLanguage, string>> = {
+  en: 'Per-model settings are edited in opencode.json (project root, or ~/.config/opencode/opencode.json).',
+  zh: '每个模型的设置写在 opencode.json 里（项目根目录，或 ~/.config/opencode/opencode.json）。',
+};
+
+/**
  * ADR-0129: the row that says the fold is due and the point it runs at. The
  * view names both; null while no fold is due, so the menu never predicts one.
  * The two sentences are the same arithmetic the trigger reads: with the option

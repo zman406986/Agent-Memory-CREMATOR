@@ -36,7 +36,7 @@ import type {
 } from './session-policy.js';
 import {
   EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, SESSION_POLICY_DEFAULTS, SessionPolicyError,
-  SessionPolicyUnavailable, effectiveSessionPolicy, isEmptySessionPolicy,
+  SessionPolicyFileUnreadable, SessionPolicyUnavailable, effectiveSessionPolicy, isEmptySessionPolicy,
   mergeSessionPolicy, modelEntryOf, readModelSettings, sessionDefaultsFromEffective,
   settingsLayersOf, storedDefaultsOf, triggerOverridesOf, validateSessionPolicy,
 } from './session-policy.js';
@@ -284,7 +284,7 @@ const POLICY_WRITE_CLOCK = { nowMs: () => Date.now() };
  * nothing; `null` means the section ran.
  */
 async function writeUnderSessionLock(storageRoot: string, sessionId: string,
-  write: () => void): Promise<Response | null> {
+  write: () => void, warn?: (message: string) => void): Promise<Response | null> {
   const target = resolveSessionStorage(storageRoot, sessionId);
   if (!existsSync(target.databasePath)) {
     try {
@@ -300,6 +300,12 @@ async function writeUnderSessionLock(storageRoot: string, sessionId: string,
   // The section's own validation refusal is a 400, not a lock failure; the
   // shared helper reports both as `ran: false` with the original error.
   if (lock.error instanceof SessionPolicyError) {
+    // ISSUE-1428: an unreadable file is refused by name and logged once; the
+    // other validation refusals stay silent because the caller already sees
+    // them and no file is at risk.
+    if (lock.error instanceof SessionPolicyFileUnreadable) {
+      try { warn?.(messageOf(lock.error)); } catch { /* logging only */ }
+    }
     return errorResponse(messageOf(lock.error));
   }
   return errorResponse(`refusing to write policy.json without the backup's cross-process lock: `
@@ -362,6 +368,18 @@ function coldTriggerViewOf(host: PolicyRouteHost, policy: SessionPolicy,
   };
 }
 
+/**
+ * ISSUE-1434 / ADR-0140 decision 5: the parent whose settings this session
+ * runs, or null when its own are in force. The GET answers it as
+ * `settingsSource: 'parent'`; the PUT refuses a session-scoped write while it
+ * is non-null, because no boundary reads the child's own file in that state.
+ */
+function inheritedParentOf(host: PolicyRouteHost, sessionId: string,
+  record: ModelSettings = host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS): string | null {
+  if (!record.subagentsInheritParent) return null;
+  return host.parentSessionOf?.(sessionId) ?? null;
+}
+
 async function policyView(host: PolicyRouteHost, sessionId: string,
   listModels = false): Promise<unknown> {
   const policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
@@ -373,8 +391,7 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
   // ISSUE-1375 / ADR-0140 decision 6: with the override on and a parent named,
   // the settings that run are the parent's, so the status line names the
   // parent's layers. The window stays this child's own.
-  const parentId = record.subagentsInheritParent
-    ? host.parentSessionOf?.(sessionId) ?? null : null;
+  const parentId = inheritedParentOf(host, sessionId, record);
   const source = parentId === null ? 'session' as const : 'parent' as const;
   const sourceSession = parentId === null ? entry : host.sessions.get(parentId);
   const sourcePolicy = parentId === null || host.storageRoot === null
@@ -604,7 +621,7 @@ function t1BarTokensOf(policy: SessionPolicy, windowTokens: number | null,
 
 /** Answer one policy request. Every failure is a typed JSON response. */
 export async function handlePolicyRequest(host: PolicyRouteHost,
-  request: Request): Promise<Response> {
+  request: Request, reporter?: PolicyRouteReporter): Promise<Response> {
   if (request.method === 'GET') {
     // ISSUE-1259: the row config page's read. No session is named because the
     // question is what a session with no saved settings starts from, and the
@@ -701,6 +718,15 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     return jsonResponse(await policyView(host, sessionId, true));
   }
   if (sessionId === null) return errorResponse('session is required');
+  // ISSUE-1434 / ADR-0140 decision 5: while the parent's settings are in force
+  // the child's own file is read by nothing, so a save here would store a value
+  // the next read replaces. The popover disables every such control; this is
+  // the guard a stale page or a hand-made request meets. `saveAsDefault` is not
+  // this session's file — it writes the row's global record — so it stays open.
+  if (!('saveAsDefault' in body) && inheritedParentOf(host, sessionId) !== null) {
+    return errorResponse(
+      "this session inherits the parent session's settings; its own settings are read-only");
+  }
   const storageRoot = host.storageRoot;
   if (storageRoot === null) {
     return errorResponse('no durable storage root is configured for a session policy');
@@ -754,7 +780,7 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
       // untouched. Only the per-field range is validated above.
       if (isEmptySessionPolicy(merged)) host.savePolicy(sessionId, null);
       else host.savePolicy(sessionId, merged);
-    });
+    }, message => reporter?.warn(message));
     if (refused !== null) return refused;
     // ISSUE-1377 (survey fault 2): the latch takes the changed bar now, so the
     // popover's next fire and the trigger's next fire are the same number.
@@ -824,11 +850,12 @@ async function answerNode(response: ServerResponse, method: string | undefined,
  * layer cannot represent (a forbidden method, a client that dropped its body)
  * still gets a typed JSON answer, never a throw into the host's router.
  */
-function policyRouteHandler(host: PolicyRouteHost): (request: IncomingMessage,
+function policyRouteHandler(host: PolicyRouteHost,
+  reporter?: PolicyRouteReporter): (request: IncomingMessage,
   response: ServerResponse) => Promise<void> {
   return async (request, response) => {
     try {
-      const answered = await handlePolicyRequest(host, await fetchRequestOf(request));
+      const answered = await handlePolicyRequest(host, await fetchRequestOf(request), reporter);
       await answerNode(response, request.method, answered);
     } catch {
       if (response.headersSent) {
@@ -862,7 +889,7 @@ export function registerPolicyRoute(webServer: unknown, host: PolicyRouteHost,
     }) => unknown).call(webServer, {
       kind: 'prefix',
       path: POLICY_ROUTE_PATH,
-      handler: policyRouteHandler(host),
+      handler: policyRouteHandler(host, reporter),
     });
     return typeof dispose === 'function' ? dispose as () => void : () => {};
   } catch (error) {

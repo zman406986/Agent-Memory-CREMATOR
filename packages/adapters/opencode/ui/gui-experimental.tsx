@@ -45,6 +45,7 @@ import {
   menuLanguageOf,
   menuNoticeOf,
   nextFireTextOf,
+  PER_MODEL_SETTINGS_HINT,
   sliderOf,
   stopAutoTriggerNearCompactionOf,
   STOP_AUTO_TRIGGER_LABEL,
@@ -658,6 +659,10 @@ function menuOf(ctx, store, setStore, session) {
   autoText.textContent = 'Auto cremate';
   auto.setAttribute('aria-label', 'Auto cremate');
   autoRow.append(auto, autoText);
+  // ISSUE-1429 / ADR-0142: the per-model record lives in opencode.json. The
+  // session switch stays; this tooltip names the file and both locations the
+  // host reads, so the menu needs no per-model control.
+  autoRow.setAttribute('title', PER_MODEL_SETTINGS_HINT[language]);
   // ADR-0129: the option's box, with the owner's label verbatim, under the
   // switch it changes the behaviour of.
   const stopNearRow = doc.createElement('label');

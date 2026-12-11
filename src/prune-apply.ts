@@ -79,6 +79,12 @@ export interface PruneApplyOptions {
    */
   readonly enforcement?: string;
   readonly revertHistory?: boolean | undefined;
+  /**
+   * The refusal the port kept from the apply the engine just answered
+   * (ISSUE-1427), read only when the engine's reason is the collapsed
+   * `unsupported`. Absent, the line keeps the engine's reason word exactly.
+   */
+  readonly refusal?: () => { readonly code: string; readonly detail: string } | null;
   readonly journal: MountJournal;
 }
 
@@ -133,10 +139,19 @@ export async function applyPrunePass(options: PruneApplyOptions): Promise<Engine
   // refusal was invisible here and only the ledger's `abandoned` row named it.
   // The field is added only when the engine names one; the kind and the status
   // word are unchanged.
+  // ISSUE-1427: the port's `reason` is always one of three core words, so a
+  // refused revert's own code (`price-unavailable`, ...) and sentence are read
+  // from the port's refusal seam for that same `unchanged` line. A refusal with
+  // no code keeps `unsupported` and adds no detail; an applied or rejected pass
+  // never reads the seam, so a previous refusal cannot ride its row.
+  const refusal = result.status === 'unchanged' && result.reason === 'unsupported'
+    ? options.refusal?.() ?? null : null;
   journal('prune-apply', { sessionId, eventId, round, window: windowTokens,
     removals: application.removals.length, status: result.status,
     intentId: result.intentId,
-    ...(result.reason === undefined ? {} : { reason: result.reason }),
+    ...(refusal === null
+      ? result.reason === undefined ? {} : { reason: result.reason }
+      : { reason: refusal.code, detail: refusal.detail }),
     ...(result.removedBytes === undefined ? {} : { removedBytes: result.removedBytes }),
     ...(options.enforcement === undefined ? {} : { enforcement: options.enforcement }),
     ...(options.revertHistory === undefined ? {} : { revertHistory: options.revertHistory }),

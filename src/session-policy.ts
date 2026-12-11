@@ -17,9 +17,15 @@
  * boundary costs one stat in the steady state. The writer is atomic: a temp file
  * in the same directory is renamed over `policy.json`. A reset removes the file;
  * an ENOENT is not a failure.
+ *
+ * ISSUE-1428: the reader stays lenient so a hand-edited file never wedges a
+ * boundary, but the writer refuses a file it could not read or parse. The
+ * merge would otherwise start from `{}` and the rename would erase the only
+ * copy; instead the file stays byte for byte and a timestamped copy is kept.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync,
+  writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DEFAULT_TIERED_COMPACTION } from '@cremator/core';
 import type { TieredCompactionConfig, TriggerPolicyOverrides } from '@cremator/core';
@@ -188,6 +194,18 @@ export class SessionPolicyUnavailable extends Error {
   constructor() {
     super('cremator: no durable storage root is configured for a session policy');
     this.name = 'SessionPolicyUnavailable';
+  }
+}
+
+/**
+ * ISSUE-1428: a `policy.json` that exists but cannot be read or parsed. A save
+ * refuses by this name instead of merging over the empty policy and renaming
+ * the only copy away.
+ */
+export class SessionPolicyFileUnreadable extends SessionPolicyError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionPolicyFileUnreadable';
   }
 }
 
@@ -696,17 +714,53 @@ function salvageSessionPolicy(parsed: unknown): SessionPolicy {
   return Object.freeze(policy);
 }
 
-function readPolicyFile(path: string): SessionPolicy {
+type PolicyFileState =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'readable'; readonly policy: SessionPolicy }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+function fileErrorOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The file's state, keeping "missing" distinct from "cannot be read or parsed". */
+function readPolicyFileState(path: string): PolicyFileState {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
-  } catch {
-    return EMPTY_POLICY;
+  } catch (error) {
+    if (isNotFound(error)) return { kind: 'missing' };
+    return { kind: 'unreadable', reason: `the file cannot be read (${fileErrorOf(error)})` };
   }
+  let parsed: unknown;
   try {
-    return salvageSessionPolicy(JSON.parse(text));
-  } catch {
-    return EMPTY_POLICY;
+    parsed = JSON.parse(text);
+  } catch (error) {
+    return { kind: 'unreadable', reason: `the file is not valid JSON (${fileErrorOf(error)})` };
+  }
+  return { kind: 'readable', policy: salvageSessionPolicy(parsed) };
+}
+
+function unreadableAsidePath(path: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+  return `${path}.unreadable-${stamp}`;
+}
+
+/**
+ * Copy a file a save must not overwrite to a timestamped sibling. Exclusive
+ * create keeps a repeated save from replacing an earlier kept copy; a rare
+ * same-millisecond collision gets a short unique suffix.
+ */
+function keepUnreadableCopy(path: string): string {
+  const aside = unreadableAsidePath(path);
+  try {
+    copyFileSync(path, aside, constants.COPYFILE_EXCL);
+    return aside;
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== 'EEXIST') throw error;
+    const unique = `${aside}-${randomUUID().slice(0, 8)}`;
+    copyFileSync(path, unique, constants.COPYFILE_EXCL);
+    return unique;
   }
 }
 
@@ -730,14 +784,34 @@ export class SessionPolicyStore {
     }
     const cached = this.cache.get(path);
     if (cached !== undefined && cached.mtimeMs === mtimeMs) return cached.policy;
-    const policy = readPolicyFile(path);
+    const state = readPolicyFileState(path);
+    const policy = state.kind === 'readable' ? state.policy : EMPTY_POLICY;
     this.cache.set(path, { mtimeMs, policy });
     return policy;
   }
 
-  /** Replace one session's overrides atomically. */
+  /**
+   * Replace one session's overrides atomically. ISSUE-1428: when the existing
+   * file cannot be read or parsed, the save refuses, keeps the file byte for
+   * byte and copies it aside first; a merge must never erase the only copy.
+   */
   write(root: string, sessionId: string, policy: SessionPolicy): void {
     const path = sessionPolicyPath(root, sessionId);
+    const existing = readPolicyFileState(path);
+    if (existing.kind === 'unreadable') {
+      let aside: string | null = null;
+      let copyFailure: string | null = null;
+      try {
+        aside = keepUnreadableCopy(path);
+      } catch (error) {
+        copyFailure = fileErrorOf(error);
+      }
+      throw new SessionPolicyFileUnreadable(
+        `refusing to save over unreadable ${SESSION_POLICY_FILE}: ${existing.reason}; `
+        + (aside === null
+          ? `the copy could not be written (${copyFailure ?? 'unknown error'})`
+          : `a copy was kept at ${aside}`));
+    }
     const directory = dirname(path);
     mkdirSync(directory, { recursive: true });
     const temp = join(directory,
