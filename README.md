@@ -33,7 +33,6 @@ Across continuous 105-task coding sessions, the product as it stands finished al
 | Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | CREMATOR v0.1.3 (tool-results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
-| Tool results, arguments, and reasoning | 74 | 806 | 1 | 179.5 | $1.43 | 24.8% | 5.8% |
 | Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
 
 Median results across three 105-task continuous sessions per condition on dsh (400,000-token window). Total tokens and cost include main turns, removal queries, and host compactions or folds; savings are measured against each condition's unmodified run. † Fold in the compaction's place.
