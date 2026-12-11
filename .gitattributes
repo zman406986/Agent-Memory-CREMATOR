@@ -1,0 +1,15 @@
+# This repo is authored on Windows with core.autocrlf=true, and edited from more than
+# one device. Nothing here builds from a shell, so this
+# is defensive only: keep any stray *.sh LF-only — CRLF breaks bash.
+*.sh text eol=lf
+
+# Committed build outputs: the build writes LF. With core.autocrlf=true this Vite
+# product otherwise checks out as CRLF, and every `npm run build` reports it
+# modified. Path-scoped on purpose: no repo-wide renormalisation. Add a line only
+# where a committed output's churn is proven; ui/tui.js and ui/status.cjs are
+# hand-written, and no dist/ file is tracked.
+packages/adapters/opencode/ui/gui-experimental.cjs text eol=lf
+
+# NOTE: no attribute is asserted for the 千星沙箱 project / export formats, because
+# those formats are not known yet. Add the rule when Phase 0 lands the first real
+# project file (docs/project/ref-glossary.md, Phase gate).

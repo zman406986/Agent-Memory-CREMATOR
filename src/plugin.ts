@@ -513,6 +513,13 @@ export interface RacoonsPluginOptions {
    */
   readonly judgeRoute?: JudgeRoute;
   /**
+   * The host's message estimate for the price rows a revert or content fix
+   * writes (ISSUE-1425), when the entry cannot load the installed tree's meter
+   * (a test process). The loaded host meter wins whenever it resolves; this is
+   * never a substitute in production.
+   */
+  readonly estimateMessage?: (message: unknown) => number;
+  /**
    * The base the host's own rebuild readers and meter resolve from
    * (`createRequire`, then the `@deepseek-ai` names; ISSUE-685's load rule).
    * Absent means the running entry (`process.argv[1]`), which is inside the
@@ -1304,6 +1311,12 @@ export interface RacoonsMount {
    * other options keep the value the mount was built with and need a restart.
    */
   adoptConfig(next: ResolvedRacoonsConfig): { changed: boolean; window: number | null };
+  /**
+   * ISSUE-1421 (fault 3): the context window in force right now. `adoptConfig`
+   * lands a joined apply's window on the mount, so a reader that holds a copy
+   * from registration would answer the old one forever; read this at the ask.
+   */
+  readonly configWindowTokens: number | null;
   /**
    * Exact-route context windows resolved from the host's model-info seam,
    * keyed by `provider\0model` (ADR-0071), owned by the boundary so one model
@@ -2682,7 +2695,11 @@ export function createRacoonsMount(options: {
   readonly warn?: (message: string) => void;
   /** Host session flush callback, invoked after T2/T3 splices. */
   readonly flush?: (session: DshMountSession) => Promise<void>;
-  /** Host message token estimator, used for T2/T3 splice pricing. */
+  /**
+   * Host message token estimator: T2/T3 splice pricing, and the price rows a
+   * revert or content fix writes (ISSUE-1425). A test process passes one; the
+   * loaded host meter wins whenever it resolves.
+   */
   readonly estimateMessage?: (msg: unknown) => number;
   /**
    * ADR-0099: predict the host's own compaction at this pre-step, by the host's
@@ -3918,7 +3935,8 @@ const hijackLockJournaled = new Map<string, number>();
       entry.host = host;
       // The entry's own copy map rides along (ISSUE-820): the seam and the
       // transcript must name a landed copy by the same node.
-      const nextSeam = revertSessionFromHost(host, entry.copyOriginBySeq);
+      const nextSeam = revertSessionFromHost(host, entry.copyOriginBySeq,
+        options.estimateMessage);
       const nextRoot = typeof host.header?.cwd === 'string' && host.header.cwd.length > 0
         ? host.header.cwd : undefined;
       entry.port.updateHostSeams(nextSeam, nextRoot);
@@ -4032,7 +4050,7 @@ const hijackLockJournaled = new Map<string, number>();
     // exists (ISSUE-010's capability-truth law). The seam closes over the host
     // object and reads its surface at apply time, so a later host mutation is
     // seen; only a mount that opens with no host stays revert-less for good.
-    const seam = revertSessionFromHost(host, copyOriginBySeq);
+    const seam = revertSessionFromHost(host, copyOriginBySeq, options.estimateMessage);
     // ISSUE-422: a fork/clone is the third case beside fresh and restart. The
     // host announces no fork event in the seam this mount reads, so the in-repo
     // identity is the durable state's own install record: state that names a
@@ -7728,6 +7746,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
 
   return { sessions, storageRoot: storage.root ?? null, counters, observedSessionIds, sessionFor,
     adoptConfig,
+    // ISSUE-1421 (fault 3): read through to the config `adoptConfig` replaces,
+    // never a value copied when a caller registered its route.
+    get configWindowTokens(): number | null { return config.contextWindowTokens; },
     syncTranscript, observe, requestPrune,
     readSessionPolicy, writeSessionPolicy, readDefaults, readModelSettings: readModelSettingsRecord,
     modelWindows, storedWindowOf, storedCompletionDefaultOf,
@@ -8816,6 +8837,31 @@ function rebuildPriceOf(session: DshMountSession, shadowedSeqs: readonly number[
   return total;
 }
 
+/**
+ * The host meter's price, strict about what it cannot read (ISSUE-1425).
+ * `rebuildPriceOf` answers 0 for a missing projection because the commit's
+ * price row is best-effort; a revert or content-fix price row that claimed 0
+ * would leave the context bar at its old number, so this throws by name and
+ * the caller refuses the append instead.
+ */
+function strictHostPriceOf(session: DshMountSession, shadowedSeqs: readonly number[],
+  estimateMessage: (message: unknown) => number): number {
+  if (typeof session.deriveEventMessage !== 'function') {
+    throw new Error('the host has no message projection');
+  }
+  const derive = session.deriveEventMessage;
+  let total = 0;
+  for (const seq of shadowedSeqs) {
+    const event = session.eventAt?.(seq);
+    if (event === undefined) {
+      throw new Error(`the host has no event at seq ${String(seq)}`);
+    }
+    const message = derive.call(session, event);
+    total += message === null || message === undefined ? 0 : estimateMessage(message);
+  }
+  return total;
+}
+
 /** The session facade the block writes through: the live surface and one append. */
 function rebuildHostSessionOf(session: DshMountSession): RebuildHostSession {
   return {
@@ -9338,7 +9384,9 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           ...options.openLedger === undefined ? {} : { openLedger: options.openLedger },
           ...journalSink === undefined ? {} : { journal: journalSink },
           ...flushSession === undefined ? {} : { flush: flushSession },
-          ...cachedHostMeter === null ? {} : { estimateMessage: cachedHostMeter },
+          ...cachedHostMeter !== null ? { estimateMessage: cachedHostMeter }
+            : options.estimateMessage === undefined ? {}
+              : { estimateMessage: options.estimateMessage },
           hostCompaction,
           ...hostToolResultPruner === undefined ? {} : { hostToolResultPruner },
           warn });
@@ -9389,7 +9437,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               const disposePolicy = registerPolicyRoute(webServer, {
                 sessions: mount.sessions,
                 storageRoot: storage.root ?? null,
-                configWindowTokens: wiringConfig.contextWindowTokens,
+                // ISSUE-1421 (fault 3, the route-side residual of ISSUE-1395):
+                // a joined apply changes the mount's config after this object is
+                // built, so the route reads the window at the ask, not a copy.
+                get configWindowTokens(): number | null { return mount.configWindowTokens; },
                 tiered: wiringConfig.tieredCompaction !== null,
                 config: {
                   pruneThresholdTokens: wiringConfig.pruneThresholdTokens,
@@ -10097,6 +10148,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             // next row would otherwise read as that copy.
             const repairPredicted: number[] = [];
             const repairAppended = new Set<number>();
+            const repairMeter = cachedHostMeter ?? options.estimateMessage ?? null;
             const repairResult = await repairRebuild({
               sessionId: session.id,
               begin: openRow.begin,
@@ -10107,6 +10159,12 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               newMessageId: randomUUID,
               turn, step,
               ...(repairSignal === undefined ? {} : { signal: repairSignal }),
+              // ISSUE-1425: the content fix prices the false result it
+              // replaces with the host's own meter, or skips by name.
+              ...(repairMeter === null ? {} : {
+                shadowedTokenCount: (seqs: readonly number[]) =>
+                  strictHostPriceOf(session, seqs, repairMeter),
+              }),
               session: {
                 surfaceNodes: () => [...(session.surface?.nodes ?? [])],
                 eventAt: (seq: number) => session.eventAt?.(seq),

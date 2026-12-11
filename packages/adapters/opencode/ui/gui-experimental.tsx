@@ -560,7 +560,12 @@ function menuOf(ctx, store, setStore, session) {
   const language = menuLanguageOf(localeTagOf(ctx));
   const root = doc.createElement('div');
   root.setAttribute('data-cremator-menu', 'session-settings');
-  root.style.cssText = 'display:flex;flex-direction:column;gap:10px;min-width:280px;'
+  // ISSUE-1418: the host owns the popover frame and keeps it at 320px, so the
+  // frame's 4px inset leaves 312px. The menu fills that frame instead of forcing
+  // a width wider than the surface it sits on: a 420px root overflowed the
+  // background by 108px (ISSUE-1412). border-box keeps the 2px padding inside.
+  root.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;'
+    + 'min-width:0;max-width:none;box-sizing:border-box;'
     + 'padding:2px;font:inherit;color:inherit;';
   /*
    * ISSUE-1388: the button shape rides inside the root. A style element there

@@ -51,9 +51,9 @@ tombstone names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-The session settings are in the CREMATOR popover. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
+Shared session settings are in the CREMATOR popover; per-model settings are on the config page of the CREMATOR plugin row. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
 
-- To give a model its own settings, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
+- To give a model its own settings, open that page, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
 - "subagents always inherit parent session's settings" is a second switch. On, a subagent uses the parent session's settings, whatever model it runs. A forked session is not changed by it.
 - With the first switch off, every model uses the one set of settings, as before.
 - On OpenCode the same settings are written in its JSON config.

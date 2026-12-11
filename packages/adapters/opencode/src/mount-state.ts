@@ -910,6 +910,19 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
   if (baselineFromEstimate !== undefined
     && typeof baselineFromEstimate !== 'boolean') return null;
   /**
+   * ISSUE-1390 / ISSUE-1419: the two marks the running latch answered with.
+   * Core writes them beside the baseline (`window-trigger.ts:1488-1491`) and
+   * `restore` reads them (`:1573-1591`); dropping either made a restart judge
+   * the same baseline differently. Absent means false, so a file written
+   * before the fields restores with the fallback it always had.
+   */
+  const baselineOverPassLine = value['baselineOverPassLine'];
+  if (baselineOverPassLine !== undefined
+    && typeof baselineOverPassLine !== 'boolean') return null;
+  const baselineFromCompaction = value['baselineFromCompaction'];
+  if (baselineFromCompaction !== undefined
+    && typeof baselineFromCompaction !== 'boolean') return null;
+  /**
    * ISSUE-1407 finding 2: the tier-3 summary the ladder is waiting on. It was
    * written by every snapshot and read by nothing, so a restart forgot the
    * summary the fold had just asked for and asked it again. Absent means none
@@ -934,6 +947,8 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
     ...(pointFireConsumed === true ? { pointFireConsumed: true } : {}),
     ...(lineArmBaseline === true ? { lineArmBaseline: true } : {}),
     ...(baselineFromEstimate === true ? { baselineFromEstimate: true } : {}),
+    ...(baselineOverPassLine === true ? { baselineOverPassLine: true } : {}),
+    ...(baselineFromCompaction === true ? { baselineFromCompaction: true } : {}),
     ...(t3Pending === true ? { t3Pending: true } : {}),
   };
 }
@@ -1044,6 +1059,15 @@ function tierStateOf(value: unknown): DurableTierState | null {
   const freshLegacyArm = rawT2ArmUnserved === undefined
     && !triggerHasQueuedField && trigger.t2Queued;
   const t2ArmUnserved = rawT2ArmUnserved ?? (freshLegacyArm ? true : undefined);
+  /**
+   * ISSUE-1419: a person's `T2 cremate now` order. Core's trigger never writes
+   * it: the press stores it here (`plugin.ts:8552-8554`) and the hook spends it
+   * (`:7128-7137`). An absent field is a file written before the order existed
+   * and reads as no order; a non-boolean refuses the record like its sibling
+   * marker above; only `true` is carried.
+   */
+  const rawManualT2 = value['manualT2'];
+  if (rawManualT2 !== undefined && typeof rawManualT2 !== 'boolean') return null;
   const wirePerLocal = value['wirePerLocal'];
   if (wirePerLocal !== null
     && (typeof wirePerLocal !== 'number' || !Number.isFinite(wirePerLocal)
@@ -1071,6 +1095,7 @@ function tierStateOf(value: unknown): DurableTierState | null {
     liveRevision,
     baselineScale,
     ...(t2ArmUnserved === undefined ? {} : { t2ArmUnserved }),
+    ...(rawManualT2 === true ? { manualT2: true } : {}),
   };
 }
 

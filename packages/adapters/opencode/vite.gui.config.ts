@@ -2,15 +2,27 @@
 // CommonJS file, `ui/gui-experimental.cjs`, and inlines local modules; the
 // preset keeps the app's own modules external. Run through `npm run build:gui`
 // in this package, which is part of the package's `build`.
+//
+// `guiConfig` owns the entry and the build settings. The drift gate
+// (ISSUE-1420) calls it with a temporary output path, so the bytes it compares
+// come from this config and not from a second copy of the settings.
 import { defineConfig } from 'vite';
 import { gui } from '@opencode/plugin/gui/vite';
 
-export default defineConfig({
-  plugins: [gui({ entry: 'ui/gui-experimental.tsx', outFile: 'ui/gui-experimental.cjs' })],
-  build: {
-    // Readable output: the loaded bundle is reviewed beside its source, and a
-    // minified copy would hide which refusal texts it carries (ISSUE-972).
-    minify: false,
-    sourcemap: false,
-  },
-});
+const ENTRY = 'ui/gui-experimental.tsx';
+const BUNDLE = 'ui/gui-experimental.cjs';
+
+/** The build's entry, plugin and settings; a caller may move only the output path. */
+export function guiConfig(outFile: string = BUNDLE) {
+  return defineConfig({
+    plugins: [gui({ entry: ENTRY, outFile })],
+    build: {
+      // Readable output: the loaded bundle is reviewed beside its source, and a
+      // minified copy would hide which refusal texts it carries (ISSUE-972).
+      minify: false,
+      sourcemap: false,
+    },
+  });
+}
+
+export default guiConfig();

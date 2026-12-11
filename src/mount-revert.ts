@@ -29,7 +29,7 @@
  * this surface — and the port refused every later apply as `stale-revision`
  * (ISSUE-820).
  */
-import type { DshContentBlock, DshRevertSession, DshSurfaceNode,
+import type { DshContentBlock, DshPriceRow, DshRevertSession, DshSurfaceNode,
   DshSurfaceType } from './revert.js';
 import type { DshMountEvent, DshMountSession } from './plugin.js';
 import { resolvedOriginSeq } from './rebuild-plan.js';
@@ -142,16 +142,43 @@ function surfaceOf(session: DshMountSession, sessionId: string,
  *
  * `copyOriginBySeq` is the session's own copy map (ISSUE-691), read live: the
  * mount hands the entry's map, which each landing block writes before its rows.
+ *
+ * The price pair (ISSUE-1425) exists only when the mount supplies the host
+ * estimator and the session supplies the host's message projection. A session
+ * without either still yields a seam; the apply then refuses `price-unavailable`
+ * rather than move the surface with a price it cannot name.
  */
 export function revertSessionFromHost(session: DshMountSession | undefined,
-  copyOriginBySeq?: ReadonlyMap<number, number>): DshRevertSession | null {
+  copyOriginBySeq?: ReadonlyMap<number, number>,
+  estimateMessage?: (message: unknown) => number): DshRevertSession | null {
   if (session === undefined) return null;
   if (typeof session.append !== 'function' || typeof session.eventAt !== 'function'
     || typeof session.seq !== 'number' || !Array.isArray(session.surface?.nodes)) return null;
   const sessionId = session.id;
+  const derive = session.deriveEventMessage;
   return {
     surface: () => surfaceOf(session, sessionId, copyOriginBySeq),
     nextSeq: () => session.seq ?? 0,
     append: (type, data, intent) => ({ seq: session.append(type, data, { ...intent }).seq }),
+    ...(derive === undefined || estimateMessage === undefined ? {} : {
+      // The host's own number over exactly the shadowed nodes: the fold trusts
+      // this claim and prices the replacement with the same estimator.
+      shadowedTokenCount: (seqs: readonly number[]): number => {
+        let total = 0;
+        for (const seq of seqs) {
+          const event = session.eventAt?.(seq);
+          if (event === undefined) {
+            throw new Error(`racoons: the host surface names no event at seq ${String(seq)}`);
+          }
+          const message = derive.call(session, event);
+          // The host prices a null derivation as 0 (`surface-projection.ts:95`).
+          total += message === null || message === undefined ? 0 : estimateMessage(message);
+        }
+        return total;
+      },
+      // No options: a price row is not a surface event, and dsh rejects
+      // `surfaceOp`/`sourceEventSeqs` on one.
+      appendPriceRow: (data: DshPriceRow) => ({ seq: session.append('compaction/prune', data).seq }),
+    }),
   };
 }

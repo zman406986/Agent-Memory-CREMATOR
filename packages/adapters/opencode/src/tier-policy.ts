@@ -213,6 +213,31 @@ export function stopLineOf(windowTokens: number | null): number | null {
 }
 
 /**
+ * The tier-1 fire point, mirrored from core's `t1FireTargetOf`
+ * (`packages/core/src/prune/window-trigger.ts:115-136`). This module is inlined
+ * into the GUI bundle and imports no core module, so the function is repeated
+ * here rather than imported; a test holds it to core's answer. The target is
+ * the baseline plus the bar, capped at the last reading strictly under the 70%
+ * stop line: the trigger stands down at the line itself, so a target ON the
+ * line could never fire. A missing baseline is the cold ladder, the bar alone.
+ * Null only when the bar is unusable.
+ */
+function t1FireTargetTokensOf(
+  baselineTokens: number | null,
+  thresholdTokens: number | null,
+  windowTokens: number | null,
+): number | null {
+  if (thresholdTokens === null || !Number.isFinite(thresholdTokens)
+    || thresholdTokens <= 0) return null;
+  const baseline = baselineTokens !== null && Number.isSafeInteger(baselineTokens)
+    && baselineTokens >= 0 ? baselineTokens : null;
+  const uncapped = (baseline ?? 0) + thresholdTokens;
+  const stop = stopLineOf(windowTokens);
+  const bounded = stop === null ? uncapped : Math.min(uncapped, stop - 1);
+  return Math.max(1, Math.ceil(bounded));
+}
+
+/**
  * The tier line in tokens, exactly as configured (ADR-0112: neither the host
  * compaction point nor the 70% stop line caps it; both are advisory warnings).
  */
@@ -541,7 +566,6 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
   const t1Tokens = barTokens;
   const t2Tokens = t2LineOf(window, t2Ratio);
   const t3Tokens = tierLineOf(window, t3Ratio);
-  const stopLine = stopLineOf(window);
   /**
    * ISSUE-1407 finding 3 / ADR-0135: a stood-down tier 1 fires nothing, so
    * there is no next fire to name. The bar above the baseline is arithmetic
@@ -551,12 +575,7 @@ export function policyView(input: OpencodePolicyInput): OpencodePolicyView {
   const stoodDown = input.stoodDown === true;
   const nextFireTokens = stoodDown || t1Tokens === null
     ? null
-    : input.lastFireUsage === null
-      ? t1Tokens
-      : Math.min(
-        input.lastFireUsage + t1Tokens,
-        stopLine ?? Number.POSITIVE_INFINITY,
-      );
+    : t1FireTargetTokensOf(input.lastFireUsage, t1Tokens, window);
   /**
    * ADR-0129: the fold the menu reports. The queued tier 2 is the armed state;
    * the option in force decides the point it runs at. With the option on the

@@ -770,17 +770,22 @@ function tokensFor(windowTokens: number, ratio: number): number {
 
 /**
  * The numbers a route reports as `effective` (ISSUE-886). The policy wins,
- * then the all-sessions defaults (ADR-0114), then the plugin config, then the
- * built-in proportions. Token counts are null exactly when the window is
- * unknown, as the route contract states. An absolute policy bar still arms the
- * latch without a window through {@link triggerOverridesOf}, but no automatic
- * observation runs and the manual pass refuses `no-window` until a window
- * resolves (ADR-0078).
+ * then the model entry for the automatic switch (ISSUE-1421: the same chain
+ * `triggerOverridesOf` reads), then the all-sessions defaults (ADR-0114), then
+ * the plugin config, then the built-in proportions. Token counts are null
+ * exactly when the window is unknown, as the route contract states. An absolute
+ * policy bar still arms the latch without a window through
+ * {@link triggerOverridesOf}, but no automatic observation runs and the manual
+ * pass refuses `no-window` until a window resolves (ADR-0078).
  */
 export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: number | null,
   config: SessionPolicyConfigView,
-  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS): EffectiveSessionPolicy {
-  const enabled = policy.enabled ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled;
+  defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS,
+  modelEntry: ModelSettingsEntry | null = null): EffectiveSessionPolicy {
+  // ISSUE-1421: the switch is answered by the same chain the latch reads, so
+  // the payload and `triggerOverridesOf` cannot name opposite states.
+  const enabled = policy.enabled ?? modelEntry?.enabled
+    ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled;
   const t2PostPassRatio = policy.t2PostPassRatio
     ?? defaults.t2PostPassRatio
     ?? config.tieredCompaction?.t2PostPassRatio

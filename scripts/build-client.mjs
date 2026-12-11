@@ -12,8 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /**
  * Copy one classic-script source to its built path. The copy is verbatim; the
- * only build step is the classic-script parse. Exported for the drift test
- * (ISSUE-941), which builds into a temp path and compares the bytes.
+ * only build step is the classic-script parse.
  */
 export function buildClient(sourcePath, targetPath) {
   const source = readFileSync(sourcePath, 'utf8');

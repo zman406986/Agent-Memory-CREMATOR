@@ -584,6 +584,14 @@ export interface RebuildRepairInput {
   readonly step: number;
   /** The host facade the repair reads and writes through. */
   readonly session: RebuildRepairSession;
+  /**
+   * The host meter over exactly these surface seqs, as a price row claims them
+   * (ISSUE-1425). A content fix appends a `compaction/prune` row immediately
+   * before its replacement; absent, null, or a non-finite/negative number
+   * refuses the fix by name (`price-unavailable`) rather than claim free
+   * content and leave the context bar unchanged.
+   */
+  readonly shadowedTokenCount?: (seqs: readonly number[]) => number | null;
   /** The flush after the last append. */
   readonly flush: () => Promise<void>;
   /** The `request/header` events the rows' `headerSeq` fields cite, by log seq. */
@@ -997,6 +1005,12 @@ function takeStock(input: RebuildRepairInput):
     // one can sit between them, and passing it is what lets the repair append
     // only the rest.
     if (SESSION_BOOKKEEPING_TYPES.has(event.type)) continue;
+    // A price row is log-only, never a surface move (ISSUE-1425). A content
+    // fix that landed before a later cut leaves its price row here, adjacent
+    // to the fixed result; skipping it lets the next repair see the fix as the
+    // closer it already is (ISSUE-1064) instead of abandoning on a foreign row.
+    // A host compaction's own surface replacement behind it is still foreign.
+    if (event.type === 'compaction/prune') continue;
     // The host's own rows after the cut: the resume closers — one false error
     // result per re-advertised call without its result copy, then `step/end`,
     // then `turn/end` — and the turn and step the repair's own request runs
@@ -1132,6 +1146,27 @@ function replaceInterruptedContent(input: RebuildRepairInput, originSeq: number,
   const falseMessage = falseData['message'] as Record<string, unknown>;
   const data = { ...falseData,
     message: { ...falseMessage, content: origin.message.content } };
+  // ISSUE-1425: the host folds the replacement below at
+  // `estimate(replacement) - claim.tokens`; without the claim it folds at zero.
+  const meter = input.shadowedTokenCount;
+  if (meter === undefined) {
+    throw new Error(`price-unavailable: no host meter for the false result at seq ${String(falseSeq)}`);
+  }
+  let count: number | null;
+  try {
+    count = meter.call(input, [falseSeq]);
+  } catch (error) {
+    throw new Error(`price-unavailable: ${messageOf(error)}`);
+  }
+  if (count === null || !Number.isFinite(count) || count < 0) {
+    throw new Error(`price-unavailable: the host meter gave ${String(count)} for seq ${String(falseSeq)}`);
+  }
+  // Adjacent, with no await between: the fold expires the claim on any other row.
+  input.session.append('compaction/prune', {
+    shadowedRange: { start: falseSeq, end: falseSeq },
+    shadowedSeqs: [falseSeq],
+    shadowedTokenCount: count,
+  });
   return input.session.append('tool/result', data, {
     surfaceOp: { op: 'replace', startSeq: falseSeq, endSeq: falseSeq },
     sourceEventSeqs: [falseSeq],

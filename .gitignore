@@ -13,6 +13,32 @@ desktop.ini
 .project
 .classpath
 
+# Local agent / session state — never tracked
+.workbuddy/
+.opencode/
+.local/
+.zcode/plans/
+.team-leader-ledger.md
+.racoons-pm-team-ledger.md
+.racoons-*-team-ledger.md
+
+# Scratchpad — throwaway test files and temp junk; only the README is tracked.
+# The `*` glob (not a trailing slash) is required: git cannot re-include a file
+# whose parent directory is excluded, so a trailing-slash rule would kill the
+# `!` line silently.
+scratchpad/*
+!scratchpad/README.md
+
+# Parallel-team worktrees (each is its own checkout; never tracked)
+.worktrees/
+
+# Vendored read-only reference clones — example slot, one commented block per clone.
+# A vendored clone is neither this repo's code nor a dependency: nothing here builds
+# it, imports it or runs it, and its own `.git` must never become a gitlink in this
+# tree (if it does, the clone turns into a commit pointer). Record what each clone
+# is and why it is here in a note under archive/, and cite that note here.
+# <vendored-clone-name>/
+
 # Logs
 logs/
 *.log
@@ -24,13 +50,27 @@ logs/
 *.rar
 *.lnk
 
-# LaTeX build outputs
+# LaTeX build outputs — derived and regenerable. The paper's submission set is source-only
+# (`archive/2026-10-23-paper/outline.md` §Files: paper.tex, sections/, refs.bib), so a
+# compiled PDF is not a deliverable of record. `.blg` is BibTeX's log, same rule as `*.log`.
 *.aux
 *.bbl
 *.blg
 *.toc
 *.out
 *.xdv
+# `**` so the rule also covers a paper's own subdirectory (e.g. the short version under
+# archive/2026-10-23-paper/short/), not just one level below docs/plans/.
+docs/plans/**/*.pdf
+archive/**/*.pdf
+
+# Local ZCode configuration contains device-specific absolute paths.
+.zcode/config.json
+
+# Throwaway output lives in folders, never loose.
+# The whole root is ignored, not one level inside it: a suite that misplaces its
+# own path (build/build/…) still can never be committed.
+build/
 
 # Node / TypeScript build outputs
 node_modules/
@@ -38,3 +78,9 @@ lib/
 dist/
 coverage/
 *.tsbuildinfo
+
+# owner-local private-token list; never commit
+dev/privacy/private-tokens.local.txt
+.tmp/
+.guard-profile/
+Microsoft/

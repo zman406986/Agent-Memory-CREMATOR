@@ -38,10 +38,27 @@ export interface DshSurfaceIntent {
 }
 
 /**
+ * The price row the host's surface fold reads (ISSUE-1425): a
+ * `compaction/prune` event immediately before a surface replacement, naming
+ * the span and nodes it shadows and the host's own estimate of that content.
+ * Without it the fold prices the replacement at zero delta, so the context bar
+ * keeps the pre-revert total until the next assistant message.
+ */
+export interface DshPriceRow {
+  readonly shadowedRange: { readonly start: number; readonly end: number };
+  readonly shadowedSeqs: readonly number[];
+  readonly shadowedTokenCount: number;
+}
+
+/**
  * The host primitive a revert uses: one `append` that shadows a contiguous
  * current-surface span. dsh has no transaction API, so a batched revert is one
  * append — and a batched span the host refuses applies as an ordered sequence
  * of single-node appends instead (ADR-0036), all in one pre-step.
+ *
+ * The price pair (ISSUE-1425) is optional only so a seam that cannot price is
+ * representable; `applyValidatedRevert` refuses by name rather than move the
+ * surface without it.
  */
 export interface DshRevertSession {
   /** Current surface nodes in model-visible order. */
@@ -51,6 +68,10 @@ export interface DshRevertSession {
   append(
     type: DshAppendableType, data: Readonly<Record<string, unknown>>, intent: DshSurfaceIntent,
   ): { readonly seq: number };
+  /** The host meter's estimate over exactly these current-surface seqs. */
+  shadowedTokenCount?(seqs: readonly number[]): number;
+  /** Append one price row; the caller appends its replacement next, with no await between. */
+  appendPriceRow?(data: DshPriceRow): { readonly seq: number };
 }
 
 /** Every refusal is decided before the first append, batched or per node. */
@@ -61,7 +82,9 @@ export type DshRevertRefusalCode =
   | 'system-head'
   | 'tool-pair-imbalance'
   | 'unsupported-content'
-  | 'plan-shape';
+  | 'plan-shape'
+  /** The host has no shadow-price meter, so a zero price would be a guess. */
+  | 'price-unavailable';
 
 export interface DshRevertAppend {
   readonly type: DshAppendableType;
@@ -666,6 +689,48 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/** The error text a refusal or an unknown detail carries. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Every price row the application will append, computed before the first
+ * append (ISSUE-1425). The host's fold trusts `shadowedTokenCount` as the old
+ * content's price and prices the replacement itself, so both numbers must come
+ * from the host's own estimator. An absent, throwing or non-finite meter
+ * refuses by name: a false zero would tell the host the replaced span was free.
+ */
+function priceAppends(session: DshRevertSession, appends: readonly DshRevertAppend[]):
+  { readonly ok: true; readonly rows: readonly DshPriceRow[];
+    readonly write: (data: DshPriceRow) => { readonly seq: number } }
+  | { readonly ok: false; readonly refusal: DshAppendRefusal } {
+  const meter = session.shadowedTokenCount;
+  const write = session.appendPriceRow;
+  if (meter === undefined || write === undefined) {
+    return { ok: false, refusal: refused('price-unavailable',
+      'The host session has no shadow-price meter, so a replacement cannot be priced') };
+  }
+  const rows: DshPriceRow[] = [];
+  for (const append of appends) {
+    const seqs = [...append.sourceEventSeqs];
+    let count: number;
+    try {
+      count = meter.call(session, seqs);
+    } catch (error) {
+      return { ok: false, refusal: refused('price-unavailable',
+        `The host meter failed for seqs ${seqs.join(', ')}: ${messageOf(error)}`) };
+    }
+    if (!Number.isFinite(count) || count < 0) {
+      return { ok: false, refusal: refused('price-unavailable',
+        `The host meter returned ${String(count)} for seqs ${seqs.join(', ')}`) };
+    }
+    rows.push({ shadowedRange: { start: append.surfaceOp.startSeq, end: append.surfaceOp.endSeq },
+      shadowedSeqs: seqs, shadowedTokenCount: count });
+  }
+  return { ok: true, rows, write: data => write.call(session, data) };
+}
+
 /**
  * One prepared application (ADR-0004, amended for this lane by ADR-0036).
  * Ordering is the caller's contract: the ledger has already prepared the
@@ -697,13 +762,23 @@ export function applyValidatedRevert(
   const planned = planRevertAppend(revert, receipts, surface, nextSeq, partialKeeps);
   if (planned.status === 'planned') {
     const { append } = planned;
+    const priced = priceAppends(session, [append]);
+    if (!priced.ok) return priced.refusal;
+    const row = priced.rows[0];
+    if (row === undefined) return refused('plan-shape', 'A planned append holds one price row');
     let seq: number;
+    let priceSeq: number | undefined;
     try {
+      // Adjacent on the host, with no await between: the fold expires a claim
+      // on any event that is not its replacement.
+      priceSeq = priced.write(row).seq;
       seq = session.append(append.type, append.data,
         { surfaceOp: append.surfaceOp, sourceEventSeqs: append.sourceEventSeqs }).seq;
     } catch (error) {
       return { status: 'unknown', append, landed: 0,
-        detail: error instanceof Error ? error.message : 'The host append failed' };
+        detail: priceSeq === undefined
+          ? `The price row failed: ${messageOf(error)}`
+          : `The price row landed at seq ${String(priceSeq)}; the replacement failed: ${messageOf(error)}` };
     }
     // Read the surface back from the host: the append is committed, and whatever
     // the host spliced is the outcome (the adapter never guesses the splice).
@@ -714,16 +789,26 @@ export function applyValidatedRevert(
   if (planned.code !== 'multi-node-tool-result') return planned;
   const sequenced = planRevertPerNode(revert, receipts, surface, nextSeq, partialKeeps);
   if ('code' in sequenced) return sequenced;
+  // All rows are priced before the first append: a meter that fails on the
+  // second node must not leave the first pair landed under a refusal.
+  const priced = priceAppends(session, sequenced.appends);
+  if (!priced.ok) return priced.refusal;
 
   const issued: DshRevertAppend[] = [];
   let lastSeq = -1;
-  for (const append of sequenced.appends) {
+  for (const [index, append] of sequenced.appends.entries()) {
+    const row = priced.rows[index];
+    if (row === undefined) return refused('plan-shape', 'Every per-node append holds one price row');
+    let priceSeq: number | undefined;
     try {
+      priceSeq = priced.write(row).seq;
       lastSeq = session.append(append.type, append.data,
         { surfaceOp: append.surfaceOp, sourceEventSeqs: append.sourceEventSeqs }).seq;
     } catch (error) {
       return { status: 'unknown', append, landed: issued.length,
-        detail: error instanceof Error ? error.message : 'The host append failed' };
+        detail: priceSeq === undefined
+          ? `The price row failed: ${messageOf(error)}`
+          : `The price row landed at seq ${String(priceSeq)}; the replacement failed: ${messageOf(error)}` };
     }
     issued.push(append);
   }

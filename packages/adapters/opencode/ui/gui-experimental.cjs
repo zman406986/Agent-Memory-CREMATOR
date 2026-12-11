@@ -599,7 +599,7 @@ function menuOf(ctx, store, setStore, session) {
   const language = menuLanguageOf(localeTagOf(ctx));
   const root = doc.createElement("div");
   root.setAttribute("data-cremator-menu", "session-settings");
-  root.style.cssText = "display:flex;flex-direction:column;gap:10px;min-width:280px;padding:2px;font:inherit;color:inherit;";
+  root.style.cssText = "display:flex;flex-direction:column;gap:10px;width:100%;min-width:0;max-width:none;box-sizing:border-box;padding:2px;font:inherit;color:inherit;";
   const shape = doc.createElement("style");
   shape.textContent = MENU_BUTTON_CSS;
   root.appendChild(shape);

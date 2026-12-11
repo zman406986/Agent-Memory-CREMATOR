@@ -504,6 +504,9 @@ export type OpencodeJournalKind =
   | 'tier-window-resolved'
   | 't2-folded'
   | 't2-fold-skipped'
+  // ISSUE-1417: the fold this request handed the host stood behind no record
+  // because the compaction that carried it failed; the durable row was reset.
+  | 't2-fold-record-cleared'
   // ADR-0103: a queued tier 2 answered the host's `compaction` hook with the
   // dry-priced fold (or named why the hook was left alone). `tier-hijack` is the
   // one line per served queue; `tier-hijack-fallback` names an unknown window
@@ -1413,6 +1416,14 @@ export interface OpencodeSessionEntry {
    * the same call runs is a later compaction and still moves the generation.
    */
   compactionHookOwnStartSeen: boolean;
+  /**
+   * ISSUE-1417: true from the moment the T2 fold text is handed to the host as
+   * its compaction hook's answer (`:7379`) until a `session.compaction.ended`
+   * arrives. The host owns the compaction record for that answer, so only this
+   * flag tells a fold the host still owes a record for from one a completed
+   * record already covers. A `failed` compaction while it is set drops the fold.
+   */
+  foldAwaitingHostRecord: boolean;
   /**
    * ADR-0088 (ISSUE-719): the units banked and still awaiting a record, oldest
    * first. The record ask carries every unit of the session into one record
@@ -4209,8 +4220,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             const record = row as Record<string, unknown>;
             if (record['type'] !== 'compaction' || record['status'] !== 'completed') return false;
             const metadata = record['metadata'];
-            return !(metadata !== null && typeof metadata === 'object'
-              && (metadata as Record<string, unknown>)['racoonsWindow'] !== undefined);
+            if (metadata === null || typeof metadata !== 'object') return true;
+            const meta = metadata as Record<string, unknown>;
+            // ADR-0088: a row our own window record wrote names itself.
+            if (meta['racoonsWindow'] !== undefined) return false;
+            /**
+             * ISSUE-1417: a T1-only answer, a T2 fold and a T3 summary are
+             * answered BY this adapter and written by the host (`racoonsTier`,
+             * no window). They did rewrite the surface, but they ARE the
+             * ladder's own record: counting them as host compactions here drops
+             * the very fold they carried, through ISSUE-889's stale rule below.
+             * A row that names neither marker is the host's.
+             */
+            return meta['racoonsTier'] === undefined;
           });
         }
       } catch {
@@ -4518,6 +4540,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       tierHijackFallbackJournaled: false,
       requestOnlyGate: null,
       compactionHookInFlight: false, compactionHookOwnStartSeen: false,
+      foldAwaitingHostRecord: false,
       // ISSUE-1101: a unit the case-3 catch returned to pending has no
       // verdict left to reconstruct it, so the caught list itself is durable.
       // The claim that suppresses its re-tabling stands beside it.
@@ -7351,6 +7374,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     // change, so the idle turn-end fact stands on ordinals that no longer exist.
     entry.completedThroughTurnOrdinal = null;
     entry.port.clearCompletedTurnFact?.();
+    // ISSUE-1417: the host, not this adapter, writes the compaction record for
+    // this answer; the fold is durable while that record is only owed.
+    entry.foldAwaitingHostRecord = true;
     (input as { result?: unknown }).result = {
       summary: text,
       metadata: { keepID, racoonsTier: 'folded' },
@@ -8517,11 +8543,12 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
    *
    * ISSUE-1407 finding 6: the order rides these two durable markers, never the
    * trigger's queue. Arming the queue meant `restore` — the rehydration API —
-   * and its stored-hold normalizer (`window-trigger.ts:1518-1523`) clears
-   * `t2Queued` whenever the carried baseline sits under the tier-2 line, which
-   * is the ordinary state after a press (a 100,000 bar over a 400,000 window
-   * with the baseline at 120,000). The item journalled `ordered`, the hook then
-   * read `tierTwoQueued` false and refused, and no fold was ever written.
+   * whose stored-hold normalizer cleared `t2Queued` whenever the carried
+   * baseline sat under the tier-2 line, which is the ordinary state after a
+   * press (a 100,000 bar over a 400,000 window with the baseline at 120,000).
+   * The item journalled `ordered`, the hook then read `tierTwoQueued` false and
+   * refused, and no fold was ever written. ISSUE-1424 retired that release; the
+   * order still rides its own markers, not the automatic queue.
    */
   entry.tiers = { ...entry.tiers, manualT2: true, t2ArmUnserved: true,
     trigger: entry.pruneTrigger.snapshot() };
@@ -9278,8 +9305,34 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
       if (entry !== undefined && phase === 'ended') {
         entry.meterRowStale = true;
         dropHeldRequest(entry, sessionId);
+        /**
+         * ISSUE-1417: any `ended` says the compaction that closed is done, and
+         * the host has written its record for the fold it carried. Only a
+         * `failed` can leave a fold standing with no record behind it.
+         */
+        entry.foldAwaitingHostRecord = false;
       }
       if (!recordSettled) {
+        /**
+         * ISSUE-1417: this `failed` is a host compaction's, not our own record's
+         * (that one settled above), so no completed row will land for the fold
+         * this mount handed the host at `:7379`. The fold's anchors still match
+         * the raw array the failed compaction never rewrote, so leaving
+         * `entry.tiers.fold` to stand makes the next request replay it through
+         * `replayTierState` with nothing recording that anything compacted. Drop
+         * it: a fresh tier state keeps the freshly snapshotted trigger — a failed
+         * compaction re-arms nothing — and the keeps stand, because the surface
+         * they resolved into was never erased.
+         */
+        if (entry !== undefined && phase === 'failed' && entry.foldAwaitingHostRecord) {
+          entry.foldAwaitingHostRecord = false;
+          const dropped = entry.tiers.fold;
+          entry.tiers = { ...emptyTierState(), trigger: entry.pruneTrigger.snapshot() };
+          entry.persistTierState();
+          journal('t2-fold-record-cleared', { sessionId, reason: 'compaction-failed',
+            ...(dropped === null ? {} : { textLength: dropped.text.length,
+              shadowedCount: dropped.shadowedCount }) });
+        }
         /**
          * A native compaction rewrote the surface. Re-arm the depth latch as a
          * fresh session (ADR-0050 decision 3 / Issue-022 DoD): the next above-bar
@@ -9578,8 +9631,11 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
         && (trigger.t2Queued === true || entry?.tiers.manualT2 === true),
       // ISSUE-1407 finding 3 / ADR-0135: the stand-down is the trigger's own
       // verdict, read through the one function that decides it, so the menu
-      // never draws a fire the trigger has stopped.
-      stoodDown: entry !== undefined && entry.pruneTrigger.t1StoodDown,
+      // never draws a fire the trigger has stopped. ISSUE-1419: the trigger
+      // fires and holds on `t1Held`, not `t1StoodDown`; the hold also lifts on
+      // a below-bar dip, after which the next crossing does fire. The dsh route
+      // reads the same getter (`src/plugin.ts:6415`, `:6432`).
+      stoodDown: entry !== undefined && entry.pruneTrigger.t1Held,
     });
   };
   /** Sessions whose refused model size was already named (ISSUE-1375). */

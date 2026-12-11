@@ -52,7 +52,7 @@ export {
 } from './revert.js';
 export type {
   DshAppendDecision, DshAppendPlan, DshAppendRefusal, DshAppendSequence, DshAppendableType,
-  DshContentBlock, DshPartialKeep, DshPartialKeepSet, DshRevertAppend, DshRevertOutcome,
+  DshContentBlock, DshPartialKeep, DshPartialKeepSet, DshPriceRow, DshRevertAppend, DshRevertOutcome,
   DshRevertRefusalCode, DshRevertSession, DshSequenceDecision, DshSurfaceIntent, DshSurfaceNode,
   DshSurfaceType,
 } from './revert.js';

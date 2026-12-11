@@ -337,7 +337,8 @@
         foldAtTokens: countOf(trigger.foldAtTokens),
         // ISSUE-1375 / ADR-0140: the row's per-model record, the models the
         // host's own config lists, the model this session runs, and which layer
-        // is in force. The block below edits only the record.
+        // is in force. The route still carries them; since ISSUE-1414 no
+        // popover row draws or edits them.
         modelSettings: payload.modelSettings && typeof payload.modelSettings === 'object'
           ? payload.modelSettings : null,
         modelKeys: Array.isArray(payload.modelKeys)
@@ -349,7 +350,9 @@
         // size (ADR-0140 decisions 5 and 6).
         settingsSource: settingsSource,
         settingsStatus: typeof payload.settingsStatus === 'string' ? payload.settingsStatus : null,
-        autoTriggerOff: trigger.autoTriggerOff === true
+        // ISSUE-1421 (fault 4): the name the mount writes and the payload type
+        // declares. The old `autoTriggerOff` was carried by no payload.
+        automaticTriggerOff: trigger.automaticTriggerOff === true
       };
     } catch (error) {
       return null;
@@ -397,7 +400,14 @@
           t2: count(effective.t2Tokens),
           t3: count(effective.t3Tokens)
         },
-        saved: record && typeof record === 'object' && !Array.isArray(record) ? record : null
+        saved: record && typeof record === 'object' && !Array.isArray(record) ? record : null,
+        // ISSUE-1414: the per-model record and the host's model list ride the
+        // same sessionless read, so the page's controls draw from and repaint
+        // into the one answer.
+        modelSettings: payload.modelSettings && typeof payload.modelSettings === 'object'
+          && !Array.isArray(payload.modelSettings) ? payload.modelSettings : null,
+        modelKeys: Array.isArray(payload.modelKeys)
+          ? payload.modelKeys.filter(function (key) { return typeof key === 'string'; }) : []
       };
     } catch (error) {
       return null;
@@ -451,7 +461,9 @@
   // starts no second reset.
   var DEFAULTS_RESET_WAIT = 'Reset to default: waiting 150 ms, so a slider drag made'
     + ' just before this click lands first.';
-  var POPOVER_WIDTH = 264;
+  // ISSUE-1412: 264 wrapped too many sentences; 396 is 1.5x and leaves more of
+  // each sentence on one line.
+  var POPOVER_WIDTH = 396;
     // The row a 2xx answer whose body the panel cannot read leaves: the host
     // did answer, so the failure is named instead of dropped (ISSUE-1140).
     var UNREADABLE_ANSWER = 'Not saved: the host answered with a policy this panel could not read.';
@@ -646,103 +658,37 @@
      */
     var pluginCtx = null;
 
-    // ISSUE-1375 / ADR-0140: the per-model record. These controls write the
-    // plugin's config row, not policy.json, so they have their own 150 ms
-    // debounce and never ride the session save queue. The model list is the
-    // host's own answer carried by the route; the block keeps no second list.
-    function ModelSettingsBlock(props) {
-      var policy = props && props.policy ? props.policy : {};
-      var sessionId = props && typeof props.sessionId === 'string' ? props.sessionId : '';
-      var windowTokens = typeof props.windowTokens === 'number' ? props.windowTokens : null;
-      var recordState = React.useState(policy.modelSettings);
-      var record = recordState[0];
-      var setRecord = recordState[1];
-      var keysState = React.useState(policy.modelKeys || []);
-      var keys = keysState[0];
-      var setKeys = keysState[1];
-      var selectedState = React.useState(policy.modelKey || '');
-      var selected = selectedState[0];
-      var setSelected = selectedState[1];
-      var statusState = React.useState(policy.settingsStatus || '');
-      var status = statusState[0];
-      var setStatus = statusState[1];
-      var noteState = React.useState('');
-      var note = noteState[0];
-      var setNote = noteState[1];
-      var timer = React.useRef(0);
-      var newest = React.useRef(policy.modelSettings);
+    // ISSUE-1375 / ADR-0140, drawn on the row config page since ISSUE-1414:
+    // the per-model record's controls, as one hook-free draw. The surface that
+    // calls it owns the record, the host's model list, the chosen model, the
+    // write and its notes; `onSave` takes the whole next record, and the
+    // caller's own debounce and route decide how it lands. The model list is
+    // the host's own answer carried by the route; the draw keeps no second
+    // list.
+    function modelSettingsRows(view) {
+      var record = view && view.record ? view.record : null;
+      var keys = view && Array.isArray(view.keys) ? view.keys : [];
+      var selected = view && typeof view.selected === 'string' ? view.selected : '';
+      var onSelect = view && typeof view.onSelect === 'function' ? view.onSelect : function () {};
+      var onSave = view && typeof view.onSave === 'function' ? view.onSave : function () {};
+      var note = view && typeof view.note === 'string' ? view.note : '';
+      var windowTokens = view && typeof view.windowTokens === 'number' ? view.windowTokens : null;
       // A record the route did not carry reads as the shipped answer: the
       // switch off and the override off, so no model has an entry.
       var shape = function (value) {
         return value && typeof value === 'object' && !Array.isArray(value) ? value
           : { differentiateModels: false, subagentsInheritParent: false, models: {} };
       };
-      React.useEffect(function () {
-        newest.current = policy.modelSettings;
-        setRecord(policy.modelSettings);
-        setKeys(policy.modelKeys || []);
-        setStatus(policy.settingsStatus || '');
-        if (!selected && policy.modelKey) setSelected(policy.modelKey);
-        if (!selected && policy.modelKeys && policy.modelKeys.length > 0) {
-          setSelected(policy.modelKeys[0]);
-        }
-      }, [policy]);
-      React.useEffect(function () {
-        return function () {
-          if (!timer.current) return;
-          try { clearTimeout(timer.current); } catch (ignored) { /* shut */ }
-          timer.current = 0;
-        };
-      }, []);
-      // One debounce for the whole record: a control change sends the record
-      // it builds, and the answer's own view replaces it (ADR-0140 decision 1).
-      var save = function (next) {
-        newest.current = next;
-        setRecord(next);
-        setNote('');
-        if (timer.current) {
-          try { clearTimeout(timer.current); } catch (ignored) { /* replaced */ }
-        }
-        timer.current = setTimeout(function () {
-          timer.current = 0;
-          var body = newest.current;
-          if (typeof fetch !== 'function' || !sessionId) return;
-          fetch(POLICY_ROUTE + encodeURIComponent(sessionId), {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ modelSettings: body })
-          }).then(function (response) {
-            return response.json().then(function (answer) {
-              return { ok: response.ok, answer: answer };
-            }, function () { return { ok: response.ok, answer: null }; });
-          }).then(function (result) {
-            if (!result.ok) {
-              var text = result.answer && typeof result.answer.error === 'string'
-                ? result.answer.error : 'the host refused the record';
-              setNote('Not saved: ' + text);
-              return;
-            }
-            if (result.answer && result.answer.modelSettings) {
-              newest.current = result.answer.modelSettings;
-              setRecord(result.answer.modelSettings);
-            }
-            if (result.answer && Array.isArray(result.answer.modelKeys)) {
-              setKeys(result.answer.modelKeys);
-            }
-            if (result.answer && typeof result.answer.settingsStatus === 'string') {
-              setStatus(result.answer.settingsStatus);
-            }
-            setNote('Saved');
-          }).catch(function (error) {
-            setNote('Not saved: ' + String(error && error.message ? error.message : error));
-          });
-        }, SAVE_DEBOUNCE_MS);
-      };
       var base = shape(record);
       var models = base.models && typeof base.models === 'object' && !Array.isArray(base.models)
         ? base.models : {};
-      var entry = selected && models[selected] && typeof models[selected] === 'object'
-        ? models[selected] : {};
+      // A selection the list no longer holds falls back to the first model, so
+      // a list that shrank cannot point the controls at a model they cannot
+      // name.
+      var chosen = selected && keys.indexOf(selected) !== -1 ? selected
+        : keys.length > 0 ? keys[0] : '';
+      var entry = chosen && models[chosen] && typeof models[chosen] === 'object'
+        ? models[chosen] : {};
       var withEntry = function (key, next) {
         var copy = {};
         for (var name in models) {
@@ -765,9 +711,8 @@
             onChange: function (event) { onChange(event.target.checked); }
           }), h('span', null, label));
       };
-      var layerText = status || 'In force: the all-sessions defaults';
       var children = [
-        h('div', { key: 'title', style: { fontWeight: 600, marginTop: '10px' } }, 'Model settings'),
+        h('div', { key: 'title', style: { fontWeight: 600 } }, 'Model settings'),
         check('differentiate', 'differentiate settings for different models',
           base.differentiateModels === true, function (on) {
             var whole = {};
@@ -775,7 +720,7 @@
               if (Object.prototype.hasOwnProperty.call(base, field)) whole[field] = base[field];
             }
             whole.differentiateModels = on;
-            save(whole);
+            onSave(whole);
           })
       ];
       if (base.differentiateModels === true) {
@@ -794,8 +739,8 @@
           }
           children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
             h('select', {
-              value: selected,
-              onChange: function (event) { setSelected(event.target.value); },
+              value: chosen,
+              onChange: function (event) { onSelect(event.target.value); },
               style: { font: 'inherit', fontSize: '11px', maxWidth: '160px' }
             }, options)));
           children.push(check('auto', 'Auto cremate for this model', entry.enabled !== false,
@@ -805,7 +750,7 @@
                 if (Object.prototype.hasOwnProperty.call(entry, field)) whole[field] = entry[field];
               }
               whole.enabled = on;
-              save(withEntry(selected, whole));
+              onSave(withEntry(chosen, whole));
             }));
           children.push(h('div', { key: 'size-title', style: { margin: '6px 0 0' } },
             'T1 trigger size for this model'));
@@ -825,7 +770,7 @@
                 }
                 whole.t1Percent = Number(event.target.value);
                 delete whole.t1Tokens;
-                save(withEntry(selected, whole));
+                onSave(withEntry(chosen, whole));
               }
             }), h('span', null, tokensLabel(windowTokens, shownPercent, 'modelT1', null))));
           children.push(h('label', { key: 'tokens', style: rowStyle },
@@ -849,7 +794,7 @@
                   whole.t1Tokens = count;
                   delete whole.t1Percent;
                 }
-                save(withEntry(selected, whole));
+                onSave(withEntry(chosen, whole));
               }
             })));
           if (typeof entry.t1Percent === 'number' && typeof entry.t1Tokens === 'number') {
@@ -865,13 +810,8 @@
             if (Object.prototype.hasOwnProperty.call(base, field)) whole[field] = base[field];
           }
           whole.subagentsInheritParent = on;
-          save(whole);
+          onSave(whole);
         }));
-      children.push(h('div', {
-        key: 'layer',
-        role: 'status',
-        style: { margin: '6px 0 0', opacity: 0.8 }
-      }, layerText));
       if (note) {
         children.push(h('div', {
           key: 'note',
@@ -883,7 +823,7 @@
           }
         }, note));
       }
-      return h('div', null, children);
+      return children;
     }
 
     function CrematedCounter(props) {
@@ -2495,7 +2435,7 @@
           var stoodDownReason = policy.stoodDown === true;
           var nextFire = null;
           if (stoodDownReason) {
-            var autoOff = policy.autoTriggerOff === true;
+            var autoOff = policy.automaticTriggerOff === true;
             // ISSUE-1394: the row may name the compaction point only when a
             // fold is queued there; with the option off and the verdict down
             // there is no point to name, and the row says so instead.
@@ -2758,14 +2698,6 @@
               }
             }, 'Reset')));
         }
-        // ISSUE-1375 / ADR-0140: the per-model controls sit under the session
-        // settings, so one popover holds both records a boundary reads.
-        var modelBlock = policy
-          ? h(ModelSettingsBlock, {
-            key: 'model-settings', policy: policy, sessionId: sessionId,
-            windowTokens: policy.windowTokens
-          })
-          : null;
         var popover = h('div', {
           ref: popoverRef,
           role: 'dialog',
@@ -2788,7 +2720,7 @@
             fontSize: '12px',
             lineHeight: '1.4'
           }
-        }, row, settings, modelBlock);
+        }, row, settings);
         var shown = popover;
         try {
           if (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined') {
@@ -2869,6 +2801,31 @@
       // counts the attempts, so a late timer from one attempt cannot speak over a
       // newer attempt or over the answer that already ended it.
       var resetAttempt = React.useRef(0);
+      // ISSUE-1414: the per-model record's controls moved here from the
+      // popover. The record, the host's model list, the chosen model and the
+      // save note are the page's own state; the read below repaints them from
+      // the same answer that draws the defaults.
+      var modelRecordState = React.useState(null);
+      var modelRecord = modelRecordState[0];
+      var setModelRecord = modelRecordState[1];
+      var modelKeysState = React.useState([]);
+      var modelKeys = modelKeysState[0];
+      var setModelKeys = modelKeysState[1];
+      var modelSelectedState = React.useState('');
+      var modelSelected = modelSelectedState[0];
+      var setModelSelected = modelSelectedState[1];
+      var modelNoteState = React.useState('');
+      var modelNote = modelNoteState[0];
+      var setModelNote = modelNoteState[1];
+      var modelTimer = React.useRef(0);
+      var modelNewest = React.useRef(null);
+      React.useEffect(function () {
+        return function () {
+          if (!modelTimer.current) return;
+          try { clearTimeout(modelTimer.current); } catch (ignored) { /* shut */ }
+          modelTimer.current = 0;
+        };
+      }, []);
       function readDefaults(authoritative) {
         var seq = readSeq.current + 1;
         readSeq.current = seq;
@@ -2887,6 +2844,10 @@
               setDefaultsRead(served
                 ? { values: served, authoritative: authoritative === true }
                 : { failed: true });
+              if (served) {
+                setModelRecord(served.modelSettings);
+                setModelKeys(served.modelKeys);
+              }
             }, function () {
               if (readSeq.current === seq) setDefaultsRead({ failed: true });
             });
@@ -3047,6 +3008,53 @@
 
         function onClear(key) {
           write([{ op: 'unset', path: ['sessionDefaults', key] }]);
+        }
+
+        // ISSUE-1414: the page's own per-model write, the same request the
+        // popover's block used to send: one debounced PUT of the whole record
+        // to the policy route, now with no session in it, because the record
+        // is one per config row and this page names no session. The storage,
+        // the validation and the 150 ms window are the popover's own; the
+        // answer is the sessionless view, so the fields repaint what the
+        // write left.
+        function saveModelRecord(next) {
+          modelNewest.current = next;
+          setModelRecord(next);
+          setModelNote('');
+          if (modelTimer.current) {
+            try { clearTimeout(modelTimer.current); } catch (ignored) { /* replaced */ }
+          }
+          modelTimer.current = window.setTimeout(function () {
+            modelTimer.current = 0;
+            if (typeof fetch !== 'function') return;
+            fetch(DEFAULTS_WRITE_ROUTE, {
+              method: 'PUT',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              cache: 'no-store',
+              body: JSON.stringify({ modelSettings: modelNewest.current })
+            }).then(function (response) {
+              return response.json().then(function (answer) {
+                return { ok: response.ok, answer: answer };
+              }, function () { return { ok: response.ok, answer: null }; });
+            }).then(function (result) {
+              if (!result.ok) {
+                var text = result.answer && typeof result.answer.error === 'string'
+                  ? result.answer.error : 'the host refused the record';
+                setModelNote('Not saved: ' + text);
+                return;
+              }
+              var nextServed = result.answer ? readDefaultsPayload(result.answer) : null;
+              if (nextServed) {
+                setDefaultsRead({ values: nextServed, authoritative: true });
+                setModelRecord(nextServed.modelSettings);
+                setModelKeys(nextServed.modelKeys);
+              }
+              setModelNote('Saved');
+            }).catch(function (error) {
+              setModelNote('Not saved: '
+                + String(error && error.message ? error.message : error));
+            });
+          }, SAVE_DEBOUNCE_MS);
         }
 
         // ISSUE-1260 / ADR-0114 decision 6: the one action that clears the saved
@@ -3285,42 +3293,20 @@
             copies[tiers[at][1]], tiers[at][2]));
         }
 
-        // ISSUE-1375 / ADR-0140: the record the popover writes, as the row
-        // holds it. Only plain words: a value the reader refused still shows
-        // here as the file has it, so the operator can fix it.
-        var modelLines = [];
-        var modelRecord = null;
-        try { modelRecord = value ? value.modelSettings : null; } catch (ignored) { modelRecord = null; }
-        if (modelRecord && typeof modelRecord === 'object' && !Array.isArray(modelRecord)) {
-          modelLines.push('differentiate settings for different models: '
-            + (modelRecord.differentiateModels === true ? 'on' : 'off'));
-          modelLines.push("subagents always inherit parent session's settings: "
-            + (modelRecord.subagentsInheritParent === true ? 'on' : 'off'));
-          var recordModels = modelRecord.models && typeof modelRecord.models === 'object'
-            ? modelRecord.models : {};
-          var named = 0;
-          for (var modelName in recordModels) {
-            if (!Object.prototype.hasOwnProperty.call(recordModels, modelName)) continue;
-            var modelEntry = recordModels[modelName];
-            if (!modelEntry || typeof modelEntry !== 'object') continue;
-            named += 1;
-            var size = typeof modelEntry.t1Percent === 'number' ? modelEntry.t1Percent + '%'
-              : typeof modelEntry.t1Tokens === 'number' ? modelEntry.t1Tokens + ' tokens'
-                : 'not set';
-            modelLines.push(modelName + ': automatic cremate '
-              + (modelEntry.enabled === false ? 'off' : 'on') + '; T1 ' + size);
-          }
-          if (named === 0) modelLines.push('no model has an entry');
-        } else {
-          modelLines.push('not set: the file holds no per-model record');
-        }
+        // ISSUE-1375 / ADR-0140, moved here from the popover (ISSUE-1414): the
+        // per-model controls, drawing the record the sessionless read carried
+        // and writing it back through the same debounced PUT the popover used.
+        var modelChildren = modelSettingsRows({
+          record: modelRecord,
+          keys: modelKeys,
+          selected: modelSelected,
+          onSelect: setModelSelected,
+          onSave: saveModelRecord,
+          note: modelNote,
+          windowTokens: served ? served.windowTokens : null
+        });
         var modelRecordView = h('div', { key: 'model-settings', style: { margin: '14px 0 0' } },
-          h('div', { style: { fontWeight: 600 } }, 'Model settings'),
-          h('div', { style: { fontSize: '11px', opacity: 0.8 } },
-            "Edited in the composer dock's popover; this page shows the record as it stands."),
-          h('div', null, modelLines.map(function (line) {
-            return h('div', { key: line }, line);
-          })));
+          modelChildren);
         var statusLine = work && work.note
           ? h('div', {
             role: 'status',
@@ -3465,9 +3451,9 @@
             style: { margin: '0', cursor: 'pointer' }
           })),
           h('div', { key: 'sliders' }, rows),
-          // ISSUE-1375 / ADR-0140: the per-model record is edited in the
-          // popover; the row's page shows it read-only, so one file and one
-          // popover cannot disagree about what stands there.
+          // ISSUE-1375 / ADR-0140, edited here since ISSUE-1414: this page is
+          // the only surface that draws the per-model record; the popover no
+          // longer carries it.
           modelRecordView,
           // ISSUE-1260 / ADR-0114 decision 6: the page's own clear of the whole
           // record. One click, no dialog, and it is the same route write the

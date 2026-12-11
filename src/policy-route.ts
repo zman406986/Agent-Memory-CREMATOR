@@ -339,16 +339,22 @@ async function windowOf(host: PolicyRouteHost, sessionId: string): Promise<numbe
  * ISSUE-1377 (survey fault 6): the view a session with no live latch gets. It is
  * the same one-function target the latch and the mounted popover use
  * (t1TargetOf), so a fork's line and a live session's line can never disagree.
+ * ISSUE-1421 (fault 2): the caller passes the bar it already resolved for the
+ * slider (the model entry included) and the policy that resolution ran on, so
+ * this view cannot recompute a second bar from a chain that omits the entry.
  */
 function coldTriggerViewOf(host: PolicyRouteHost, policy: SessionPolicy,
-  windowTokens: number | null, defaultsInForce: SessionDefaults): PolicyTriggerView | null {
+  windowTokens: number | null, defaultsInForce: SessionDefaults,
+  bar: number | null): PolicyTriggerView | null {
   if (!host.tiered) return null;
-  const bar = t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce);
-  const target = t1TargetOf(null, bar, windowTokens);
+  // A null bar is the stored-ratio case (the client shows that ratio verbatim);
+  // the fallback keeps every other configured/default bar as before.
+  const thresholdTokens = bar ?? t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce);
+  const target = t1TargetOf(null, thresholdTokens, windowTokens);
   return {
     rebuildBaseline: false,
     baselineTokens: null,
-    thresholdTokens: bar,
+    thresholdTokens,
     hostPointTokens: null,
     hostPointSource: 'documented-defaults',
     rearmAt: target === null ? null : target.rearmAt,
@@ -396,9 +402,12 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     && (sourceEntry.t1Percent !== undefined || sourceEntry.t1Tokens !== undefined);
   const entryInForce = entryHasSize && sourcePolicy.t1TriggerRatio === undefined
     && sourcePolicy.pruneThresholdTokens === undefined;
-  const resolvedEntry = entryHasSize
-    ? triggerOverridesOf(sourcePolicy, windowTokens, defaultsInForce, sourceEntry) : null;
-  const resolvedTokens = resolvedEntry?.t1Tokens ?? null;
+  // ISSUE-1421 (fault 2): resolve the override once. The slider and the cold
+  // next-fire line read this one bar, so the entry cannot reach one and not
+  // the other.
+  const resolvedOverride = triggerOverridesOf(sourcePolicy, windowTokens, defaultsInForce,
+    sourceEntry);
+  const resolvedTokens = entryInForce ? resolvedOverride.t1Tokens : null;
   // The trigger runs the source's chain: the session's own file, or the
   // parent's when the override is on. The slider shows that same chain, never
   // the child's own numbers beside a parent value that is the one in force.
@@ -412,7 +421,8 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     ? Math.max(1, Math.round(windowTokens * barPolicy.t1TriggerRatio)) : null;
   const sliderBar = entryInForce && resolvedTokens !== null ? resolvedTokens
     : parentRatioBar ?? todayBar;
-  const todayEffective = effectiveSessionPolicy(barPolicy, windowTokens, host.config, defaultsInForce);
+  const todayEffective = effectiveSessionPolicy(barPolicy, windowTokens, host.config,
+    defaultsInForce, sourceEntry);
   const sliderEffective = entryInForce && resolvedTokens !== null && windowTokens !== null
     ? { ...todayEffective, t1TriggerRatio: resolvedTokens / windowTokens, t1Tokens: resolvedTokens }
     : entryInForce && resolvedTokens !== null
@@ -423,8 +433,8 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
   // route answers the cold target the latch itself would have: one bar above
   // zero, capped by the window's stop line, from the same numbers the boundary
   // would install. The mount's own answer always wins when it has one.
-  const trigger = entry?.triggerView?.() ?? coldTriggerViewOf(host, policy, windowTokens,
-    defaultsInForce);
+  const trigger = entry?.triggerView?.() ?? coldTriggerViewOf(host, barPolicy, windowTokens,
+    defaultsInForce, sliderBar);
   return {
     sessionId,
     windowTokens,
@@ -542,8 +552,9 @@ async function defaultsView(host: PolicyRouteHost, listModels = false): Promise<
     effective: effectiveSessionPolicy({}, windowTokens, host.config, defaultsInForce),
     allSessions: storedDefaultsOf(defaultsInForce),
     defaults: SESSION_POLICY_DEFAULTS,
-    // ISSUE-1375 / ADR-0140: the config page draws the record read-only, from
-    // the same live value the popover edits, so the two cannot disagree.
+    // ISSUE-1375 / ADR-0140: the config page draws the record from the same
+    // live value it edits since ISSUE-1414, so the page cannot show a stale
+    // copy.
     modelSettings: host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS,
     modelKeys: await modelKeysOf(host, listModels),
   };
@@ -655,12 +666,14 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     }
     return jsonResponse(await defaultsView(host));
   }
-  if (sessionId === null) return errorResponse('session is required');
   /**
-   * ISSUE-1375 / ADR-0140: the per-model record is one per config row, not one
-   * per session. The record is stored as written and nothing is clamped; the
-   * boundary refuses an oversized size alone (keeping the entry's other fields
-   * in force), and the answer's status line names that refusal in plain words.
+   * ISSUE-1375 / ADR-0140, edited from the row config page since ISSUE-1414:
+   * the per-model record is one per config row, not one per session. The page
+   * that owns the editing names no session, so this write is read before the
+   * session requirement: the storage, the validation and the write path are
+   * exactly the ones the popover used, only the answer differs. The record is
+   * stored as written and nothing is clamped; the boundary refuses an
+   * oversized size alone (keeping the entry's other fields in force).
    */
   if ('modelSettings' in body) {
     if (Object.keys(body).length !== 1) {
@@ -678,10 +691,16 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     } catch (error) {
       return errorResponse(messageOf(error));
     }
-    // The answer is the GET view, so the page repaints the record it just wrote
-    // and re-asks the host's model list (ADR-0140 decision 8's save moment).
+    // The answer is the GET view, so the page repaints the record it just
+    // wrote and re-asks the host's model list (ADR-0140 decision 8's save
+    // moment). A session named answers that session's view, the shape the
+    // popover repainted; the page names no session, so it answers the
+    // sessionless defaults view, which carries the record and the model list
+    // the page draws.
+    if (sessionId === null) return jsonResponse(await defaultsView(host, true));
     return jsonResponse(await policyView(host, sessionId, true));
   }
+  if (sessionId === null) return errorResponse('session is required');
   const storageRoot = host.storageRoot;
   if (storageRoot === null) {
     return errorResponse('no durable storage root is configured for a session policy');

@@ -47,9 +47,9 @@ CREMATOR 主要这样工作：每当新上下文到达预设阈值，就安排�
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-会话设置在 CREMATOR 的弹出面板里。默认情况下，所有模型共用一套设置：CREMATOR 要不要自动运行，以及 Tier 1 清理从多大开始。
+共享的会话设置在 CREMATOR 的弹出面板里；按模型区分的设置在 CREMATOR 插件行的配置页上。默认情况下，所有模型共用一套设置：CREMATOR 要不要自动运行，以及 Tier 1 清理从多大开始。
 
-- 想让某个模型单独设置，先打开“differentiate settings for different models”（按模型区分设置），选中这个模型，再设“Auto cremate for this model”（这个模型是否自动焚化）和“T1 trigger size for this model”（这个模型的 T1 触发大小，可以填上下文窗口的百分比，也可以填 token 数）。
+- 想让某个模型单独设置，在这个配置页里打开“differentiate settings for different models”（按模型区分设置），选中这个模型，再设“Auto cremate for this model”（这个模型是否自动焚化）和“T1 trigger size for this model”（这个模型的 T1 触发大小，可以填上下文窗口的百分比，也可以填 token 数）。
 - “subagents always inherit parent session's settings”（子智能体一律沿用父会话的设置）是另一个开关。打开后，子智能体不管跑的是哪个模型，都用父会话的设置。分叉出来的会话不受它影响。
 - 第一个开关关着时，所有模型仍共用那一套设置，和以前一样。
 - 在 OpenCode 上，同样的设置写在它的 JSON 配置里。

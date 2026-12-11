@@ -452,9 +452,10 @@ export class PruneWindowTrigger {
   /**
    * ISSUE-1382: whether the baseline in force was measured at or over the
    * post-pass line in force when it was written. The verdict rides the baseline,
-   * so no later share or line change re-imposes or erases it. A restore, a cold
-   * boundary, a fold result and a new surface clear it: none of them is a
-   * tier-1 pass's own result. ISSUE-1390: persisted with the snapshot.
+   * so no later share or line change re-imposes or erases it. A cold boundary,
+   * a fold result and a new surface clear it: none of them is a tier-1 pass's
+   * own result. ISSUE-1390: persisted with the snapshot; ISSUE-1424: a restart
+   * carries it rather than judging it again.
    */
   private baselineOverPassLine = false;
 
@@ -1469,8 +1470,16 @@ export class PruneWindowTrigger {
         lastFireUsage: this.lastFireUsage,
         belowSinceFire: this.belowSinceFire,
         baselinePending: this.baselinePending,
+        // ISSUE-1424: written only when a pass is pending, so a record of an
+        // ordinary single-tier baseline keeps the shape it always had.
+        ...(this.baselineReason !== null ? { baselineReason: this.baselineReason } : {}),
         ...(this.rebuildBaseline ? { rebuildBaseline: true } : {}),
         ...(this.baselineFromEstimate ? { baselineFromEstimate: true } : {}),
+        // ISSUE-1424: single tier decides the same post-pass verdict the tiered
+        // path does, and both marks plus the pending reason were only ever in
+        // memory, so a restart judged the baseline the running latch exempted.
+        ...(this.baselineOverPassLine ? { baselineOverPassLine: true } : {}),
+        ...(this.baselineFromCompaction ? { baselineFromCompaction: true } : {}),
       };
     }
     return {
@@ -1496,7 +1505,8 @@ export class PruneWindowTrigger {
    * Rehydrate a persisted snapshot (ISSUE-336), so the first above-bar
    * observation after a restart does not immediately re-ask just-judged units.
    * A malformed state is refused by name; a store reads fail-open and never
-   * hands garbage here.
+   * hands garbage here. Only stored facts are read: a carried tier-2 queue and
+   * its hold are kept, not judged against a line this process draws (ISSUE-1424).
    */
   restore(state: PruneWindowTriggerState): void {
     const {
@@ -1622,27 +1632,12 @@ export class PruneWindowTrigger {
      */
     if (t2Queued === false) this.t1Failed45 = false;
     this.t3Pending = t3Pending ?? false;
-    /**
-     * ADR-0129 decision 6: a resumed latch must not hold tier 1 on a baseline
-     * the line has cleared. A stored queue whose carried baseline is at or under
-     * the line is a hold no result of this build can have armed — the pass that
-     * armed it left that reading, and this build only arms on a reading over the
-     * line — so the restore releases it here. Tier 1 then fires one bar above
-     * that carried baseline like any other cleared hold.
-     */
-    const line = this.t2SoftLine;
-    if (this.lastFireUsage !== null && line !== null && this.lastFireUsage < line) {
-      this.t2Queued = false;
-      this.t1Failed45 = false;
-      this.t3Pending = false;
-    }
     /*
      * ISSUE-1382 / ISSUE-1390: the verdict rides the baseline, so a resumed
-     * latch takes the one stored with it — read after every normalisation
-     * above, because a cleared hold means no verdict stands. A file written
-     * before the field carries the verdict in t1Failed45, which is the same
-     * fact (only a tier-1 pass result raises either). A later share or line
-     * change does not re-judge it; only a new baseline or a new surface does.
+     * latch takes the one stored with it. Read after the queue normalisations
+     * above because the pair rule can spend `t1Failed45`, which is the same
+     * fact in a file written before the field; a later share or line change
+     * does not re-judge it, and neither does a restart (ISSUE-1424).
      */
     this.baselineOverPassLine = baselineOverPassLine ?? this.t1Failed45;
   }
