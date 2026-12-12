@@ -236,8 +236,8 @@ export interface TierDecision {
    * ADR-0129 decision 3 retired ADR-0105 decision 1's at-line arm, and this
    * marker with it: only a tier's own pass result arms the hold, so no
    * stand-down arms the queue from a reading and no decision carries the key.
-   * It stays in the type because a reader of an older decision still names it
-   * in its comparisons; every decision this build answers leaves it absent.
+   * It stays in the type only so a decision written before ADR-0129 still
+   * reads; every decision this build answers leaves it absent.
    */
   readonly t2Armed?: 'tier-line';
 }
@@ -358,6 +358,42 @@ export interface WindowlessFallback {
 }
 
 /**
+ * ISSUE-1339: both tier-line shapes derive from the same exact product. A share
+ * is stored as a decimal (0.67232 is a stored value, not a whole percent), so
+ * rounding it to hundredths moves the line: 0.67232 x 200,000 is 134,464, while
+ * 67% of the window is 134,000. The share's shortest round-tripping decimal is
+ * parsed into an integer fraction, the product is taken in integers, and the
+ * only rounding is the crossing's own: 'at-or-above' rounds the product up,
+ * 'over' takes its floor plus one. The two differ by one token only where the
+ * share lands exactly on a token.
+ */
+export function tierLineFromShare(
+  windowTokens: number,
+  ratio: number,
+  crossing: 'at-or-above' | 'over',
+): number {
+  const share = decimalFractionOf(ratio);
+  const scaled = BigInt(windowTokens) * share.numerator;
+  if (crossing === 'over') return Number(scaled / share.denominator) + 1;
+  return Number((scaled + share.denominator - 1n) / share.denominator);
+}
+
+/** The stored decimal as an exact integer fraction (ISSUE-1339). */
+function decimalFractionOf(value: number): { numerator: bigint; denominator: bigint } {
+  const text = String(value);
+  const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/u.exec(text);
+  if (match === null) return { numerator: BigInt(Math.round(value * 100)), denominator: 100n };
+  const whole = match[1] ?? '0';
+  const digits = match[2] ?? '';
+  const exponent = Number(match[3] ?? '0');
+  let numerator = BigInt(whole + digits);
+  let denominator = 10n ** BigInt(digits.length);
+  if (exponent > 0) numerator *= 10n ** BigInt(exponent);
+  if (exponent < 0) denominator *= 10n ** BigInt(-exponent);
+  return { numerator, denominator };
+}
+
+/**
  * ADR-0112: the effective tier line is exactly the configured ratio's line.
  * The host compaction point and the 70% stop line stay advisory warnings, and
  * the host route and the latch share this derivation.
@@ -366,7 +402,7 @@ export function effectiveTierLineOf(
   windowTokens: number,
   ratio: number,
 ): number {
-  return Math.ceil(windowTokens * ratio);
+  return tierLineFromShare(windowTokens, ratio, 'at-or-above');
 }
 
 /**
@@ -581,7 +617,7 @@ export class PruneWindowTrigger {
   get t2SoftLine(): number | null {
     const ratio = this.policyT2PostPassRatio ?? this.tiered?.t2PostPassRatio;
     if (ratio === undefined || this.windowTokens === null) return null;
-    return Math.floor(this.windowTokens * ratio) + 1;
+    return tierLineFromShare(this.windowTokens, ratio, 'over');
   }
 
   /**
@@ -598,7 +634,21 @@ export class PruneWindowTrigger {
   get t3SoftLine(): number | null {
     const ratio = this.policyTierLineRatio ?? this.tiered?.tierLineRatio;
     if (ratio === undefined || this.windowTokens === null) return null;
-    return Math.floor(this.windowTokens * ratio) + 1;
+    return tierLineFromShare(this.windowTokens, ratio, 'over');
+  }
+
+  /**
+   * ISSUE-1438: the tier line the latch in force reads, `ceil(ratio x W)`
+   * (ADR-0112). The next-fire target needs it to move a growth point that lands
+   * exactly on the line (ISSUE-1431), and a caller must not derive a second
+   * line: this getter answers the one the crossing judgment uses. Null without
+   * a window or without a tiered config.
+   */
+  get tierLineTokens(): number | null {
+    if (this.tiered === null) return null;
+    const ratio = this.policyTierLineRatio ?? this.tiered.tierLineRatio;
+    if (ratio === undefined || this.windowTokens === null) return null;
+    return effectiveTierLineOf(this.windowTokens, ratio);
   }
 
   /**
@@ -825,7 +875,7 @@ export class PruneWindowTrigger {
     if (this.windowTokens === null) return null;
     if (!this.isTiered) return this.postPassStopThreshold;
     const ratio = this.policyT2PostPassRatio ?? this.tiered!.t2PostPassRatio;
-    return Math.floor(this.windowTokens * ratio) + 1;
+    return tierLineFromShare(this.windowTokens, ratio, 'over');
   }
 
   /**
@@ -871,8 +921,13 @@ export class PruneWindowTrigger {
     // ISSUE-1436: the skip line is a bet that the host compaction is still
     // ahead. When the host point is here or behind, the bet is lost: standing
     // down hands the next turn to the host's compaction, so the fire takes it
-    // instead. An unknown point keeps the old answer; nothing else can win.
+    // instead. A mount that names no point cannot show the host is still ahead
+    // either, so it does not get the bet (owner ruling 2026-12-12): an unknown
+    // point must not silence the ladder for the rest of the session, or the host
+    // compacts the turn we were waiting for. A local estimate still never claims
+    // the point — it is not the host's own number (ADR-0050 decision 3).
     if (skipAt !== null && estimatedTokens >= skipAt
+      && this.hostPoint !== null
       && !this.hostPointReached(estimatedTokens, billed)) return true;
     return this.lastFireUsage !== null && !this.belowSinceFire
       && t1StoodDownOf(this.baselineOverPassLine, this.baselineFromCompaction);
@@ -904,6 +959,13 @@ export class PruneWindowTrigger {
   private noteBaselineAt(reading: number, billed = true): void {
     this.lastFireUsage = reading;
     this.baselineFromEstimate = !billed;
+    /*
+     * ISSUE-1406: the rebuild mark describes ONE baseline — a mark left by the
+     * depth it named does not survive that depth's replacement. The writers
+     * that DO leave a rebuilt depth (a fold's, a summary's and a cold
+     * boundary's result) set it after this call.
+     */
+    this.rebuildBaseline = false;
   }
 
   /**
@@ -940,6 +1002,22 @@ export class PruneWindowTrigger {
     if (configuredBar === null) return { fired: false, tier: null, reason: 'below-bar' };
 
     if (!this.isTiered) {
+      /*
+       * ISSUE-1356 / ISSUE-1351: a baseline a local estimate set is not a
+       * billed point, so the first host-billed reading is a BASELINE step, not
+       * an observation. It REPLACES the estimate up or down, exactly as the
+       * tiered path's `replacesEstimate` does, and it never measures growth
+       * against it. dsh's mount forces `baselinePending` for the same reading;
+       * this is that force, so the baseline step below owns the state (the
+       * estimate mark clears and the marks a pass left are judged afresh).
+       * Falling through to the growth test fired at or over the skip line,
+       * because the capped target sits under the reading itself (core probe:
+       * 300,000 in a 400,000 window with the host point behind fired tier 1).
+       */
+      if (!this.baselinePending && billed && this.baselineFromEstimate) {
+        this.baselinePending = true;
+        this.baselineReason = null;
+      }
       if (this.baselinePending) {
         this.baselinePending = false;
         this.noteBaselineAt(reading, billed);
@@ -1012,7 +1090,7 @@ export class PruneWindowTrigger {
     // configured fallback line instead of a share of a window nobody knows.
     const softLine = this.windowTokens === null
       ? this.effectiveFoldLine
-      : Math.floor(this.windowTokens * t2PostPassRatio) + 1;
+      : tierLineFromShare(this.windowTokens, t2PostPassRatio, 'over');
     const tierLine = this.windowTokens === null
       ? null
       : this.tierLineOf(this.windowTokens, tierLineRatio);
@@ -1023,6 +1101,59 @@ export class PruneWindowTrigger {
      * queues its tier-2 fold.
      */
     const bar = configuredBar;
+
+    /**
+     * ADR-0129: the option, and the queued tier 2, hold the automatic tier-1
+     * trigger. The hold is read at every exit that would fire, not at the top:
+     * every stand-down below keeps its own name and its own reason, and the hold
+     * names itself only where this reading really would have fired. No tier
+     * counter moves and the baseline stays where the pass left it, so nothing has
+     * to be undone when the fold writes its own post-splice baseline. A manual
+     * press does not pass through here: it runs a pass because a person asked
+     * for one, not because a reading crossed a line.
+     */
+    const foldHoldsFire = this.policyStopAutoNearCompaction
+      && (this.t2Queued || this.t3Pending);
+    /**
+     * Owner ruling 2026-12-12: the skip line stands a reading down only while a
+     * known host point is still ahead of it. A mount that names no point cannot
+     * show the host is still ahead, so the boundary takes the turn instead of
+     * waiting for a growth point the host will never let it reach: tier 1 fires
+     * at the line and the fold is armed from the pass's own result. The live
+     * shape (opencode, 2026-12-12 01:56:51) read 161,817 against a 140,000 line,
+     * was taken as a pass baseline, and the host compacted 6 ms later.
+     *
+     * A pass result already in hand is judged by the branch below, not fired
+     * again; a cold boundary keeps its own answer (there is no growth cycle yet);
+     * a baseline drawn from a local estimate is replaced by the first billed row
+     * before it can fire (ADR-0050 decision 3, ISSUE-1351); and the ladder's hold
+     * and an armed fold keep their exits (ADR-0129).
+     * `pointAhead` is false for a local estimate too: an unbilled reading cannot
+     * claim the point, so it fires nothing here (ADR-0050 decision 3).
+     */
+    const pointAhead = this.hostPoint !== null && !this.hostPointReached(reading, billed);
+    const passResultPending = this.baselinePending
+      && (this.baselineReason === 'post-t1' || this.baselineReason === 'post-t2'
+        || this.baselineReason === 'cold');
+    if (stopLine !== null && reading >= stopLine && !pointAhead
+      && this.lastFireUsage !== null && !passResultPending
+      && !this.baselineFromEstimate
+      && !this.t1Held && !foldHoldsFire) {
+      this.baselinePending = false;
+      this.baselineReason = null;
+      this.belowSinceFire = false;
+      this.noteBaselineAt(reading, billed);
+      this.rebuildBaseline = false;
+      this.t1Count += 1;
+      this.t1FiresPending += 1;
+      // The depth this pass starts from is over the line, so the pass cannot
+      // leave a baseline under it: the verdict holds until the pass's own result
+      // replaces it (ADR-0135). That is also what stops a same-depth re-read
+      // from firing again before the pass reports.
+      this.baselineOverPassLine = true;
+      this.baselineFromCompaction = false;
+      return { fired: true, tier: 't1', reason: 't1' };
+    }
 
     // Step 1: pending post-pass baseline
     if (this.baselinePending) {
@@ -1136,24 +1267,6 @@ export class PruneWindowTrigger {
       this.baselineReason = null;
       return { fired: false, tier: null, reason: 'baseline' };
     }
-
-    /**
-     * ADR-0129: the option, and the queued tier 2, hold the automatic tier-1
-     * trigger. The step above has just taken the post-pass reading, so the queue
-     * it armed (or kept) is the state of this observation: from here the context
-     * grows to the host compaction point, where the hijack runs the fold as it
-     * does today (ADR-0099).
-     *
-     * The hold is read at the two exits that would fire, not at the top: every
-     * stand-down below keeps its own name and its own reason, and the hold names
-     * itself only where this reading really would have fired. No tier counter
-     * moves and the baseline stays where the pass left it, so nothing has to be
-     * undone when the fold writes its own post-splice baseline. A manual press
-     * does not pass through here: it runs a pass because a person asked for one,
-     * not because a reading crossed a line.
-     */
-    const foldHoldsFire = this.policyStopAutoNearCompaction
-      && (this.t2Queued || this.t3Pending);
 
     // ADR-0121: the baseline is the lowest host-billed point the context reached
     // since the last fire, so a reading under it brings it down and the next fire
@@ -1322,6 +1435,9 @@ export class PruneWindowTrigger {
       // ISSUE-1351: a billed reading is a measured point, so an estimate mark
       // does not survive it.
       this.baselineFromEstimate = false;
+      // ISSUE-1406: the low is a measured reading, not a rebuilt depth, so a
+      // mark that described the baseline it replaced goes with it.
+      this.rebuildBaseline = false;
     }
   }
 
@@ -1338,6 +1454,23 @@ export class PruneWindowTrigger {
     this.t1FiresPending = 0;
     this.baselinePending = true;
     this.baselineReason = 'pass';
+  }
+
+  /**
+   * ADR-0104: the next observation is the baseline and nothing else changes.
+   * ISSUE-1405: the live writers (a drop boundary, the first host reading) name
+   * that one change here. `restore` is the mount's rehydration: its normalisers
+   * read a stored file, and on a live latch the one that releases a hold whose
+   * baseline sits under the soft line spends a queue the pass armed.
+   *
+   * A deferral is not a pass, so no baseline reason is claimed. It ends any
+   * pending fire: the next reading is the baseline, not the point the fire
+   * named, which is the one restore() side effect those writers wanted.
+   */
+  deferBaseline(): void {
+    this.baselinePending = true;
+    this.baselineReason = null;
+    this.t1FiresPending = 0;
   }
 
   /**
@@ -1584,6 +1717,11 @@ export class PruneWindowTrigger {
    * A malformed state is refused by name; a store reads fail-open and never
    * hands garbage here. Only stored facts are read: a carried tier-2 queue and
    * its hold are kept, not judged against a line this process draws (ISSUE-1424).
+   *
+   * ISSUE-1405: this is the mount's rehydration and must not be called during a
+   * step. A live latch that needs the next reading as its baseline calls
+   * {@link deferBaseline}, which names that one change and leaves the stored
+   * facts alone.
    */
   restore(state: PruneWindowTriggerState): void {
     const {

@@ -3,18 +3,28 @@
  *
  * Builds a raw-message fork request directly from `session.deriveEventMessage`
  * (preserving `developer` messages and ids for KV cache reuse) and streams the
- * summary fail-closed: any stream error, abort, truncation, or empty reply
- * returns `{ ok: false }` so early history is never deleted for nothing.
+ * summary fail-closed: any stream error, abort, truncation, empty reply, or a
+ * stream the host never finished returns `{ ok: false }` so early history is
+ * never deleted for nothing.
+ *
+ * The request is built only when every prefix row projects to a model message
+ * (ISSUE-1327): the splice removes the whole planned span, so a request that
+ * silently omitted a row would delete content the model never saw. A
+ * `user/message` payload is itself the message, as the host's surface
+ * projection reads it (`main-wire.ts`, `tiered-cut.ts`); every other row must
+ * project through the host's own `deriveEventMessage`.
  */
 import type { ApiUsage } from '@cremator/core';
 import { summaryInstruction, wrapSummary } from '@cremator/core';
 import type { DshLlmChunk, DshLlmService, DshLlmStreamOptions } from './plugin.js';
 import {
-  DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_DEADLINE_MS, isRecord, messageOf, readFinishFailure,
+  DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_DEADLINE_MS, closeIterator, isRecord, messageOf,
+  readFinishFailure,
 } from './llm-ask.js';
 import { readAssistantUsage } from './usage.js';
 import { prefixToolHistory } from './prefix-tool-history.js';
 import type { PrefixToolHistorySession, ToolDefinitionLike, ToolHistoryShape } from './prefix-tool-history.js';
+import { isRawEmptyContent } from './main-wire.js';
 
 const CREMATOR_ASK_MARK = Symbol.for('racoons.ask');
 
@@ -43,6 +53,7 @@ export type T3SummaryFailureReason =
   | 'timeout'
   | 'invalid-timeout'
   | 'aborted'
+  | 'unfinished-summary'
   | 'empty-summary';
 
 export type T3SummaryResult =
@@ -68,25 +79,91 @@ function usageOfChunk(chunk: Record<string, unknown>): ApiUsage | undefined {
 }
 
 /**
+ * The build outcome. `incomplete-projection` names the prefix rows the host's
+ * own projection could not carry (ISSUE-1327): the splice removes the whole
+ * planned span, so a request missing any of those rows must never be sent.
+ */
+export type T3ForkRequestBuild =
+  | { readonly ok: true; readonly request: T3ForkRequest }
+  | { readonly ok: false; readonly reason: 'no-header' }
+  | { readonly ok: false; readonly reason: 'incomplete-projection';
+      readonly missingSeqs: readonly number[] };
+
+/** The host's raw shape for a row it carries as a model message. */
+function rawHostMessage(event: unknown): { readonly role: string; readonly content: unknown } | null {
+  if (!isRecord(event)) return null;
+  const data = isRecord(event['data']) ? event['data'] : null;
+  if (data === null) return null;
+  if (event['type'] === 'user/message') return { role: 'user', content: data['content'] };
+  const role = event['type'] === 'assistant/message' ? 'assistant'
+    : event['type'] === 'system/message' ? 'system'
+      : event['type'] === 'developer/message' ? 'developer' : null;
+  const message = isRecord(data['message']) ? data['message'] : null;
+  if (role === null || message === null) return null;
+  return { role, content: message['content'] };
+}
+
+/**
+ * A raw-empty `system`, `developer` or `assistant` row is the host's delete
+ * idiom (ISSUE-891): the host itself projects it to no model message, so the
+ * summary needs no projection of it.
+ */
+function isEmptyHostRow(event: unknown): boolean {
+  const raw = rawHostMessage(event);
+  return raw !== null && raw.role !== 'user' && isRawEmptyContent(raw.content);
+}
+
+/**
+ * A `user/message` payload is the message itself (the host's surface projection
+ * reads it that way, `main-wire.ts`), including the fold's replacement row
+ * (`tiered-splice.ts`, appended with that payload). The host's
+ * `deriveEventMessage` returns it too when it is present; this covers a
+ * session whose projection handles only the wrapped `data.message` shape.
+ */
+function rawUserMessage(event: unknown): Record<string, unknown> | null {
+  if (!isRecord(event) || event['type'] !== 'user/message') return null;
+  const data = isRecord(event['data']) ? event['data'] : null;
+  if (data === null) return null;
+  return Array.isArray(data['content']) || isRecord(data['source']) ? data : null;
+}
+
+/**
  * Build a T3 summary fork request over `prefixSeqs`.
- * Returns `null` when the session has no request header; otherwise the request
- * carries the canonical header tools and, when the session has a `toolHistory()`
- * seam, the history projected onto the prefix (omitted when the session has
- * none, exactly like a main request).
+ * Every prefix row must project before the model is asked: through the host's
+ * own `deriveEventMessage`, from a `user/message` payload that is itself the
+ * message, or as a raw-empty host delete row. Otherwise the request carries the
+ * canonical header tools and, when the session has a `toolHistory()` seam, the
+ * history projected onto the prefix (omitted when the session has none, exactly
+ * like a main request).
  */
 export function buildT3ForkRequest(
   session: T3SummarySession,
   prefixSeqs: readonly number[],
   part: number,
   signal?: AbortSignal,
-): T3ForkRequest | null {
+): T3ForkRequestBuild {
   const header = session.requestHeader?.();
-  if (!header) return null;
+  if (!header) return { ok: false, reason: 'no-header' };
 
+  const derive = session.deriveEventMessage;
+  if (typeof derive !== 'function') {
+    return { ok: false, reason: 'incomplete-projection', missingSeqs: [...prefixSeqs] };
+  }
   const prefixMessages: Record<string, unknown>[] = [];
+  const missingSeqs: number[] = [];
   for (const seq of prefixSeqs) {
-    const message = session.deriveEventMessage?.(session.eventAt?.(seq));
-    if (isRecord(message)) prefixMessages.push(message);
+    const event = session.eventAt?.(seq);
+    const derived = derive.call(session, event);
+    const message = isRecord(derived) ? derived : rawUserMessage(event);
+    if (isRecord(message)) {
+      prefixMessages.push(message);
+      continue;
+    }
+    if (isEmptyHostRow(event)) continue;
+    missingSeqs.push(seq);
+  }
+  if (missingSeqs.length > 0) {
+    return { ok: false, reason: 'incomplete-projection', missingSeqs };
   }
 
   const tools = Array.isArray(header.tools) ? header.tools : undefined;
@@ -108,7 +185,7 @@ export function buildT3ForkRequest(
   };
 
   (options as unknown as Record<symbol, unknown>)[CREMATOR_ASK_MARK] = true;
-  return options;
+  return { ok: true, request: options };
 }
 
 /**
@@ -134,7 +211,8 @@ function nextSummaryChunk(iterator: AsyncIterator<DshLlmChunk>,
 
 /**
  * Stream a T3 summary request and wrap non-empty output in `<cremator-summary part="k">`.
- * Fails closed on empty replies, truncation, timeout, abort, or stream errors.
+ * Fails closed on empty replies, truncation, timeout, abort, stream errors, or a
+ * stream that ended without the host's own `stop`.
  * The deadline is the asks' own (ISSUE-895): `timeoutMs` defaults to
  * `DEFAULT_ASK_TIMEOUT_MS`, `0` disables the timer, and the stream's chunks are
  * read against the composed deadline and caller signal. An already-aborted
@@ -178,11 +256,14 @@ export async function runT3Summary(
   // into the refusal (ISSUE-891).
   let finishReason: unknown;
   let usage: ApiUsage | undefined;
+  // ISSUE-1329: the T3 iterator's close is attempted on every exit path — a
+  // finish, an error, an abort — exactly as the ask lane does.
+  let iterator: AsyncIterator<DshLlmChunk> | null = null;
 
   try {
     const streamRequest = (signal === undefined || signal === outer ? request
       : { ...request, signal }) as unknown as DshLlmStreamOptions;
-    const iterator = llm.stream(streamRequest)[Symbol.asyncIterator]();
+    iterator = llm.stream(streamRequest)[Symbol.asyncIterator]();
     for (;;) {
       const step = await nextSummaryChunk(iterator, signal);
       if (step.done === true) break;
@@ -212,6 +293,9 @@ export async function runT3Summary(
     }
     return { ok: false, reason: 'stream-error', message: messageOf(error), ...paid };
   }
+  finally {
+    if (iterator !== null) closeIterator(iterator);
+  }
 
   const paid = usage === undefined ? {} : { usage };
   const failure = readFinishFailure(finishReason);
@@ -232,6 +316,22 @@ export async function runT3Summary(
   }
   if (finish === 'max-tokens') {
     return { ok: false, reason: 'stream-truncated', message: 'the T3 summary hit max-tokens', ...paid };
+  }
+  /**
+   * ISSUE-1338: the reply is a checkpoint only when the host said the stream
+   * ended on its own. A stream that stops without a finish chunk is unfinished,
+   * and a finish that is not `stop` — a content filter, a provider's own end
+   * reason — is not an ending this pass may build a checkpoint from.
+   */
+  if (finish !== 'stop') {
+    return {
+      ok: false,
+      reason: 'unfinished-summary',
+      message: finish === null
+        ? 'the T3 summary stream ended with no finish'
+        : `the T3 summary stream finished with ${finish}`,
+      ...paid,
+    };
   }
 
   const wrapped = wrapSummary(part, text);

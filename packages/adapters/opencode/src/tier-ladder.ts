@@ -4,23 +4,29 @@
  * trigger once, and applies request-time tier 1 only. A crossing returns
  * `fired: true, tier: 't1'` for the mount's prune site; the `prune-threshold`
  * line reports the queued tier 2 in its `tierState` fields, and the trigger
- * snapshot is persisted only on a baseline, a crossing, a tier-line arm or a
- * below-bar excursion's false->true transition.
+ * snapshot is persisted only on a baseline, a crossing, or a below-bar
+ * excursion's false->true transition.
  *
- * T2 folds and T3 summaries are not request-time decisions. ADR-0099 queues
- * tier 2 in the stored trigger state and moves it to the host-compaction
- * hijack point; ADR-0103 answers the OpenCode `compaction` hook with the fold
- * or the summary. Those seams live in `plugin.ts`; core's `observeTier` fires
- * `tier: 't1'` or nothing, so no path in this module can reach a T2 or T3 arm.
+ * T2 folds are not request-time decisions. ADR-0099 queues tier 2 in the
+ * stored trigger state and moves it to the host-compaction hijack point;
+ * ADR-0103 answers the OpenCode `compaction` hook with the fold or the summary.
+ * Those seams live in `plugin.ts`; core's `observeTier` fires `tier: 't1'` or
+ * nothing, so no path in this module can reach a T2 or T3 arm.
  *
- * ADR-0105 adds two non-firing arm paths this module must honour: an at-line
- * stand-down with no queue (the decision carries `t2Armed: 'tier-line'`, which
- * the `prune-threshold` row records beside the reading's own `scale`) and a
- * below-bar excursion that arms the next at-line reading. The armed trigger
- * snapshot is persisted on the boundary that observed either — the queue, the
- * consumed baseline and the excursion mark are durable before the host's
- * compaction hook can answer for them, so a crash between the arm and
- * `consumeT2Queue` restores the queue (ISSUE-1171).
+ * The one T3 this module names is the summary a written fold owes (ISSUE-1355):
+ * core keeps it in `tierThreePending` on the reading that consumes the fold's
+ * post-splice baseline, and the outcome carries it as `owedSummary` for the
+ * mount to buy at this request, before the fire answer below.
+ *
+ * ADR-0129 decision 3 retired ADR-0105 decision 1's at-line arm: only a tier-1
+ * pass result over the line arms the hold, so a bare reading arms nothing. The
+ * decision type keeps `t2Armed?: 'tier-line'` only so a row written before
+ * ADR-0129 still reads; no decision this build answers carries it. The below-bar
+ * excursion still releases the post-pass stand-down, and the trigger snapshot is
+ * persisted on the boundary that observed the baseline or the excursion's
+ * false->true transition — the consumed baseline and the excursion mark are
+ * durable before the host's compaction hook can answer for them, so a crash
+ * between a pass result and `consumeT2Queue` restores the queue (ISSUE-1171).
  *
  * The ladder is inert without a window: the stop lines need one, and no
  * default may stand in for it. Every raw message must carry an id, or the
@@ -93,6 +99,20 @@ export interface TierBoundaryOutcome {
   readonly t1Crossed: boolean;
   readonly spliced: boolean;
   readonly tiers: DurableTierState;
+  /**
+   * ISSUE-1355: the summary a written fold's own reading owes. Core keeps that
+   * fact (`tierThreePending`) on the boundary that consumes the fold's
+   * post-splice baseline, and this outcome names it so the mount buys the
+   * summary at this request, before any fire is answered. Null when no fold's
+   * reading says the rung is due.
+   */
+  readonly owedSummary: TierSummaryReading | null;
+}
+
+/** The measured reading a written fold's owed summary is bought on. */
+export interface TierSummaryReading {
+  readonly reading: number;
+  readonly scale: 'host' | 'local';
 }
 
 /** Sorted-key JSON, so two spellings of the same array digest the same. */
@@ -151,7 +171,9 @@ export function resolveTierReading(input: TierReadingInput): TierReading {
 }
 
 function inert(tiers: DurableTierState): TierBoundaryOutcome {
-  return { fired: false, tier: null, t1Crossed: false, spliced: false, tiers };
+  return {
+    fired: false, tier: null, t1Crossed: false, spliced: false, owedSummary: null, tiers,
+  };
 }
 
 /**
@@ -234,14 +256,13 @@ export async function evaluateAndApplyTierBoundary(
   const t1Crossed = decision.fired && decision.tier === 't1';
   /**
    * The tag names the scale of the baseline the trigger now holds, so it moves
-   * only when this observation sets one: a fire, the consumed pending baseline,
-   * or the at-line arm. A below-bar or no-growth reading leaves the baseline
+   * only when this observation sets one: a fire or the consumed pending
+   * baseline. A below-bar or no-growth reading leaves the baseline
    * where it was and must leave its tag alone (a local excursion after a host
    * baseline does not make that baseline local). The decision rides the same
    * `tiers` object every persist path below writes, not only the fire path.
    */
-  if (decision.fired || decision.reason === 'baseline'
-    || decision.t2Armed === 'tier-line') {
+  if (decision.fired || decision.reason === 'baseline') {
     tiers = { ...tiers, baselineScale: readingScale };
   }
   journal('prune-threshold', {
@@ -264,7 +285,6 @@ export async function evaluateAndApplyTierBoundary(
     tier: decision.tier,
     tierReason: decision.reason,
     crossed: t1Crossed,
-    ...(decision.t2Armed === undefined ? {} : { t2Armed: decision.t2Armed }),
     ...pruneTrigger.tierState,
   });
 
@@ -274,31 +294,48 @@ export async function evaluateAndApplyTierBoundary(
     return next;
   };
 
+  /**
+   * ISSUE-1355: a written fold owes the paid summary at the reading that
+   * consumed its post-splice baseline. Core stores that fact in
+   * `tierThreePending` and spends the fold's own queue into it; until this
+   * boundary read it, nothing ever asked for the summary the fold promised, and
+   * the next host compaction could run it a whole surface late (or never). The
+   * rung is answered here, before the fire answer below: the reading that set
+   * it is the measured one, and a summary whose surface is about to be cut must
+   * not wait behind a tier-1 fire.
+   */
+  if (pruneTrigger.tierThreePending) {
+    return {
+      fired: false,
+      tier: 't3',
+      t1Crossed: false,
+      spliced: false,
+      owedSummary: { reading: resolved.reading, scale: readingScale },
+      tiers: persistTrigger(),
+    };
+  }
+
   // Step 4: the decision's tier.
   if (!decision.fired) {
     /**
      * A consumed post-pass baseline is durable state too (ISSUE-336), so a
-     * restart does not re-open the pass it describes. ADR-0105 decision 3 adds
-     * the second non-fire that writes: the at-line arm. Its snapshot carries
+     * restart does not re-open the pass it describes. Its snapshot carries
      * `t2Queued`, the consumed `lastFireUsage`, `belowSinceFire` and the ratio
      * the baseline was scaled by (`wirePerLocal`), and it is written HERE — on
-     * the boundary that observed the crossing — so the host's compaction hook
+     * the boundary that observed the baseline — so the host's compaction hook
      * finds a queued tier 2 after a crash or a restart, not only in memory.
-     * The arm's own scale rides the `prune-threshold` row above, unchanged.
+     * The baseline's own scale rides the `prune-threshold` row above, unchanged.
      *
-     * ISSUE-1171: ADR-0105 decision 1 also arms on a below-bar excursion, and
-     * decision 3 requires that arm to be durable. The excursion is not a
-     * decision field — core sets `belowSinceFire` on the below-bar observation
-     * itself — so this boundary compares the snapshot taken just before
-     * `observeTier` with the trigger after it and writes only on the
-     * false->true transition. A repeated below-bar reading leaves the stored
-     * mark alone, and a rebuild-baseline reading keeps the mark clear
-     * (ADR-0104), so neither writes. The next at-line observation then reads
-     * the restored mark and arms. Any other non-fire leaves the trigger
-     * untouched.
+     * ISSUE-1171: the below-bar excursion is durable too, so a restart still
+     * fires the next crossing. The excursion is not a decision field — core sets
+     * `belowSinceFire` on the below-bar observation itself — so this boundary
+     * compares the snapshot taken just before `observeTier` with the trigger
+     * after it and writes only on the false->true transition. A repeated
+     * below-bar reading leaves the stored mark alone, and a rebuild-baseline
+     * reading keeps the mark clear (ADR-0104), so neither writes. Any other
+     * non-fire leaves the trigger untouched.
      */
     const durableNonFire = decision.reason === 'baseline'
-      || decision.t2Armed === 'tier-line'
       || (decision.reason === 'below-bar'
         && !belowSinceFireBefore
         && pruneTrigger.snapshot().belowSinceFire);
@@ -309,7 +346,8 @@ export async function evaluateAndApplyTierBoundary(
   // summaries answer the host compaction hook (ADR-0103), never this boundary.
   if (decision.tier === 't1') {
     return {
-      fired: true, tier: 't1', t1Crossed: true, spliced: false, tiers: persistTrigger(),
+      fired: true, tier: 't1', t1Crossed: true, spliced: false, owedSummary: null,
+      tiers: persistTrigger(),
     };
   }
 

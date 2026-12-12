@@ -8,14 +8,33 @@ function usableWindow(windowTokens) {
 function tokensOfPercent(percent, windowTokens) {
   return Math.max(1, Math.round(windowTokens * percent / 100));
 }
+function tierLineFromShare(windowTokens, ratio, crossing) {
+  const share = decimalFractionOf(ratio);
+  const scaled = BigInt(windowTokens) * share.numerator;
+  if (crossing === "over") return Number(scaled / share.denominator) + 1;
+  return Number((scaled + share.denominator - 1n) / share.denominator);
+}
+function decimalFractionOf(value) {
+  const text = String(value);
+  const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/u.exec(text);
+  if (match === null) return { numerator: BigInt(Math.round(value * 100)), denominator: 100n };
+  const whole2 = match[1] ?? "0";
+  const digits = match[2] ?? "";
+  const exponent = Number(match[3] ?? "0");
+  let numerator = BigInt(whole2 + digits);
+  let denominator = 10n ** BigInt(digits.length);
+  if (exponent > 0) numerator *= 10n ** BigInt(exponent);
+  if (exponent < 0) denominator *= 10n ** BigInt(-exponent);
+  return { numerator, denominator };
+}
 function tierLineOf(windowTokens, ratio) {
   const window = usableWindow(windowTokens);
   if (window === null) return null;
-  return Math.ceil(window * ratio);
+  return tierLineFromShare(window, ratio, "at-or-above");
 }
 function t2LineOf(windowTokens, ratio) {
   const window = usableWindow(windowTokens);
-  return window === null ? null : Math.floor(window * ratio) + 1;
+  return window === null ? null : tierLineFromShare(window, ratio, "over");
 }
 function formatTokens(value) {
   const text = String(Math.max(0, Math.floor(value)));
@@ -298,7 +317,14 @@ function passLabel(pass) {
   const source = isObject(pass) ? pass : {};
   const removals = typeof source.removals === "number" && Number.isFinite(source.removals) && source.removals > 0 ? Math.floor(source.removals) : 0;
   const bytes = typeof source.bytes === "number" && Number.isFinite(source.bytes) && source.bytes > 0 ? source.bytes : 0;
-  return `${removals} ${removals === 1 ? "unit" : "units"} · ~${formatBytes(bytes)}`;
+  const keptLines = whole(source.keptLines);
+  const droppedLines = whole(source.droppedLines);
+  const head = `${removals} ${removals === 1 ? "unit" : "units"}`;
+  if (droppedLines > 0) {
+    const bytesPart = bytes > 0 ? ` · ~${formatBytes(bytes)}` : "";
+    return `${head}${bytesPart} · kept ${keptLines} of ${keptLines + droppedLines} lines (${droppedLines} dropped)`;
+  }
+  return `${head} · ~${formatBytes(bytes)}`;
 }
 const REFUSAL_TEXT = Object.freeze({
   "no-rows": "Nothing to cremate.",
@@ -457,7 +483,10 @@ ${reason}`, failure ? "Cremation failed." : refusalText(reason), failure ? "erro
       entry.failed = null;
       entry.last = {
         removals: whole(data.removals),
-        bytes: whole(data.bytes)
+        bytes: whole(data.bytes),
+        // ISSUE-1361: present only when the pass kept part of a unit.
+        keptLines: whole(data.keptLines),
+        droppedLines: whole(data.droppedLines)
       };
       entry.fired = null;
       entry.reason = null;

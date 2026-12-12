@@ -90,6 +90,12 @@ export interface OpencodePolicyView {
   readonly tiered: boolean;
   /** The effective auto-prune switch; false while the ladder is off. */
   readonly autoPrune: boolean;
+  /**
+   * ISSUE-1439 / ADR-0140 decision 5: whose `policy.json` this view read. A
+   * fork that inherits its parent's settings reports `'parent'` and refuses a
+   * session-scoped save; its own record is not in force.
+   */
+  readonly settingsSource?: 'parent' | 'session';
   readonly windowTokens?: number;
   readonly hostPointTokens?: number;
   /** The unclamped T1 bar, in tokens; present when a window and bar exist. */
@@ -206,6 +212,39 @@ export function tokensOfPercent(percent: number, windowTokens: number): number {
   return Math.max(1, Math.round(windowTokens * percent / 100));
 }
 
+/**
+ * The line a stored share names (ISSUE-1339). The share is a decimal, not a
+ * whole percent: 0.67232 of 200,000 is 134,464, while 67% of it is 134,000.
+ * The share's shortest round-tripping decimal is parsed into an integer
+ * fraction and the product is taken in integers, so the crossing's own
+ * rounding is the only rounding.
+ */
+function tierLineFromShare(
+  windowTokens: number,
+  ratio: number,
+  crossing: 'at-or-above' | 'over',
+): number {
+  const share = decimalFractionOf(ratio);
+  const scaled = BigInt(windowTokens) * share.numerator;
+  if (crossing === 'over') return Number(scaled / share.denominator) + 1;
+  return Number((scaled + share.denominator - 1n) / share.denominator);
+}
+
+/** The stored decimal as an exact integer fraction (ISSUE-1339). */
+function decimalFractionOf(value: number): { numerator: bigint; denominator: bigint } {
+  const text = String(value);
+  const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/u.exec(text);
+  if (match === null) return { numerator: BigInt(Math.round(value * 100)), denominator: 100n };
+  const whole = match[1] ?? '0';
+  const digits = match[2] ?? '';
+  const exponent = Number(match[3] ?? '0');
+  let numerator = BigInt(whole + digits);
+  let denominator = 10n ** BigInt(digits.length);
+  if (exponent > 0) numerator *= 10n ** BigInt(exponent);
+  if (exponent < 0) denominator *= 10n ** BigInt(-exponent);
+  return { numerator, denominator };
+}
+
 /** The 70% stop line, rounded up like the trigger's `skipThresholdOf`. */
 export function stopLineOf(windowTokens: number | null): number | null {
   const window = usableWindow(windowTokens);
@@ -252,7 +291,7 @@ export function tierLineOf(
 ): number | null {
   const window = usableWindow(windowTokens);
   if (window === null) return null;
-  return Math.ceil(window * ratio);
+  return tierLineFromShare(window, ratio, 'at-or-above');
 }
 
 /**
@@ -273,7 +312,7 @@ export function t2LineOf(
   ratio: number,
 ): number | null {
   const window = usableWindow(windowTokens);
-  return window === null ? null : Math.floor(window * ratio) + 1;
+  return window === null ? null : tierLineFromShare(window, ratio, 'over');
 }
 
 /**

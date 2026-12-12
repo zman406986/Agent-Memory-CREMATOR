@@ -67,22 +67,24 @@ export interface T1Target {
  * static bar stays the stored threshold; only this value is bounded. The two
  * terms are the baseline plus the bar (or the bar alone when the build has no
  * baseline) and the 70% stop line, `ceil(0.7 × window)` computed below. ADR-0112
- * leaves the tier line out of this target, and ADR-0126 leaves the host
+ * names the tier line this target must clear, and ADR-0126 leaves the host
  * compaction point out of it too: the point triggers the ladder, it never moves
- * the fire. A missing baseline is the cold build, not a missing target. The
+ * the fire. ISSUE-1431 excepts one case: when the growth point lands exactly on
+ * the tier line, the target moves one token over it. A missing baseline is the
+ * cold build, not a missing target. The
  * drawn target is rounded up once when the inputs are fractional (a half-window
  * bar on an odd window), so the line the latch draws is an integer; the stored
  * bar itself is unchanged. Null only when the bar or the window is unusable:
  * without a window there is no stop line and no target the dock can draw.
  */
 export function t1TargetOf(baselineTokens: number | null, thresholdTokens: number | null,
-  windowTokens: number | null): T1Target | null {
+  windowTokens: number | null, tierLineTokens: number | null = null): T1Target | null {
   if (windowTokens === null || !Number.isSafeInteger(windowTokens) || windowTokens <= 0) {
     return null;
   }
   // The drawn line and the trigger's own growth point are one computation
   // (`t1FireTargetOf`, packages/core), so the popover can never name a fire the
   // trigger would not make. Only the window-unusable case is the dock's own.
-  const fire = t1FireTargetOf(baselineTokens, thresholdTokens, windowTokens);
+  const fire = t1FireTargetOf(baselineTokens, thresholdTokens, windowTokens, tierLineTokens);
   return fire === null ? null : { rearmAt: fire.at, capped: fire.capped };
 }

@@ -27,7 +27,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync,
   writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DEFAULT_TIERED_COMPACTION } from '@cremator/core';
+import { DEFAULT_TIERED_COMPACTION, tierLineFromShare } from '@cremator/core';
 import type { TieredCompactionConfig, TriggerPolicyOverrides } from '@cremator/core';
 import { resolveSessionStorage } from './storage.js';
 
@@ -879,7 +879,7 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
    * advisory warnings only.
    */
   const tierLineTokens = windowTokens === null || config.tieredCompaction === null
-    ? null : Math.ceil(windowTokens * tierLineRatio);
+    ? null : tierLineFromShare(windowTokens, tierLineRatio, 'at-or-above');
   // ADR-0112: report the configured share exactly; the token line is rounded
   // up, so dividing it back by the window prints 0.330006… for a named 33%.
   const effectiveTierLineRatio = tierLineRatio;
@@ -919,16 +919,17 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
 
   /**
    * ISSUE-998: the T2 and T3 readouts are the latch's own lines, not rounded
-   * proportions — T2 is the first reading strictly over its ratio
-   * (`floor(ratio × W) + 1`) and T3 is the tier line (`ceil(ratio × W)`), so
-   * the menu and the boundary cannot name different token counts.
+   * proportions — T2 is the first reading strictly over its ratio and T3 is the
+   * tier line. Both come from the stored share's exact decimal product
+   * (ISSUE-1339), so the menu and the boundary cannot name different counts.
    */
   return Object.freeze({
     enabled,
     t1TriggerRatio,
     t1Tokens,
     t2PostPassRatio,
-    t2Tokens: windowTokens === null ? null : Math.floor(windowTokens * t2PostPassRatio) + 1,
+    t2Tokens: windowTokens === null
+      ? null : tierLineFromShare(windowTokens, t2PostPassRatio, 'over'),
     tierLineRatio: effectiveTierLineRatio,
     t3Tokens: tierLineTokens,
     t3MaxPercent,

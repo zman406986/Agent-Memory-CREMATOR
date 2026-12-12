@@ -100,6 +100,18 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ## Changelog
 
+### 0.2.2 (2026-12-12)
+
+- A keep that spans past the row now keeps the whole row; a later miss upgrades a path from unknown.
+- The growth rule stands down on the line and fires at line + 1.
+- A fold receipt is judged by its tombstone shape, not its opening words.
+- Tier lines derive from the stored share, so they land on exact tokens in the panel and in the opencode mirror; the tier-1 target carries the tier line.
+- Tier 3 refuses a prefix it cannot project and a summary the stream never finished; a recall names the fold or summary that covers the unit.
+- A rebuild mark dies with its baseline; a drop boundary defers the next baseline; a single-tier baseline a local estimate set re-bases.
+- dsh: tier-1 rebuild copies are hidden from the transcript; the summary card is priced on the fold card's population and meter.
+- opencode: a cold compaction opens the session and applies its settled removals; a restored baseline re-arms when its scale moved; a saved request is invalidated on cold rewrite or deletion.
+- bench and checks: the removed entry-apply lane is no longer counted; `--kill-ms` refuses a non-integer or non-positive value; `check:worktrees` flags only a link pointing outside its worktree, and bans links to `node_modules`.
+
 ### 0.2.1 (2026-12-11)
 
 Bug fixes

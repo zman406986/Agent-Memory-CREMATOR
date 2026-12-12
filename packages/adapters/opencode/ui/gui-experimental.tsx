@@ -193,7 +193,11 @@ function formatBytes(bytes) {
   return `${Math.round(value)} B`;
 }
 
-/** `1 unit · ~1.5 KB` — one pass's removals and its approximate bytes. */
+/**
+ * `1 unit · ~1.5 KB` — one pass's removals and its approximate bytes — or, when
+ * the pass kept part of a unit, `1 unit · kept 40 of 3000 lines (2960 dropped)`
+ * (ISSUE-1361). Inlined from `status.cjs` for the same bundle reason.
+ */
 function passLabel(pass) {
   const source = isObject(pass) ? pass : {};
   const removals = typeof source.removals === 'number' && Number.isFinite(source.removals) && source.removals > 0
@@ -202,7 +206,14 @@ function passLabel(pass) {
   const bytes = typeof source.bytes === 'number' && Number.isFinite(source.bytes) && source.bytes > 0
     ? source.bytes
     : 0;
-  return `${removals} ${removals === 1 ? 'unit' : 'units'} · ~${formatBytes(bytes)}`;
+  const keptLines = whole(source.keptLines);
+  const droppedLines = whole(source.droppedLines);
+  const head = `${removals} ${removals === 1 ? 'unit' : 'units'}`;
+  if (droppedLines > 0) {
+    const bytesPart = bytes > 0 ? ` · ~${formatBytes(bytes)}` : '';
+    return `${head}${bytesPart} · kept ${keptLines} of ${keptLines + droppedLines} lines (${droppedLines} dropped)`;
+  }
+  return `${head} · ~${formatBytes(bytes)}`;
 }
 
 /**
@@ -398,7 +409,13 @@ function applyEvent(ctx, setStore, server, event) {
     update(setStore, key, (entry) => {
       entry.running = false;
       entry.failed = null;
-      entry.last = { removals: whole(data.removals), bytes: whole(data.bytes) };
+      entry.last = {
+        removals: whole(data.removals),
+        bytes: whole(data.bytes),
+        // ISSUE-1361: present only when the pass kept part of a unit.
+        keptLines: whole(data.keptLines),
+        droppedLines: whole(data.droppedLines),
+      };
       entry.fired = null;
       entry.reason = null;
     });

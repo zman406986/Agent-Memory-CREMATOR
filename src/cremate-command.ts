@@ -140,7 +140,15 @@ export type CrematePassResult =
    * ADR-0122 / ISSUE-1301: the press's fold missed and its tier 3 wrote the
    * early-history summary, exactly as the automatic ladder's miss does.
    */
-  | { readonly status: 'summarized'; readonly postTokens: number; readonly savedTokens: number }
+  | { readonly status: 'summarized'; readonly postTokens: number; readonly savedTokens: number;
+    /** ISSUE-1447: the counter behind `postTokens`, as on the fold card. */
+    readonly countSource: 'host-meter' | 'chars-over-four';
+    /**
+     * ISSUE-1447: no host reading stood before the press, so the card states
+     * that the host's own count arrives with the next turn instead of pricing
+     * the saving off the local estimate.
+     */
+    readonly deferredHostReading: boolean }
   /** A fold that was priced and not written; `text` is the item's whole answer. */
   | { readonly status: 'fold-skipped'; readonly text: string }
   | { readonly status: 'failed'; readonly code: CremateFailureCode; readonly message: string };
@@ -254,13 +262,20 @@ export function cremateCardFor(result: CrematePassResult): DshCommandResult {
   if (result.status === 'summarized') {
     return {
       kind: 'success',
-      // ADR-0132: the same two readings as the fold card, with tier 3's own
-      // replacement in the place the fold text holds there.
+      // ISSUE-1447: the same population and meter as the fold card. The depth
+      // is the whole chat the summary left - the summary text plus everything
+      // kept after it - counted when the summary was written; the saving is the
+      // summary's own price, never the billed row less a local estimate.
       text: `Cremation folded nothing; tier 3 replaced the early history with its summary, `
         + `${String(result.postTokens)} tokens now in the whole chat `
         + `(the summary plus everything kept after it, the preserved tail included), `
-        + `${String(result.savedTokens)} tokens saved by tier 3 `
-        + `(the chat's depth before the summary, less its depth after).`,
+        + `counted by CREMATOR itself when the summary was written`
+        + (result.deferredHostReading
+          ? `, with no host reading standing before the press `
+            + `(the host's own count arrives with the next turn)`
+          : '')
+        + `, ${String(result.savedTokens)} tokens saved by tier 3 `
+        + `(the early history it replaced, less the summary text).`,
     };
   }
   if (result.status === 'fold-skipped') return { kind: 'error', text: result.text };

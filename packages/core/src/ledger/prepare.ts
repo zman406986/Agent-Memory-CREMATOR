@@ -28,6 +28,11 @@ export async function verifyApplication(application: PreparableApplication): Pro
   }
   // Snapshot synchronously before the first await; callers retain mutable arrays.
   const fullHash = snapshotApplicationHash(application);
+  // ISSUE-1331: the metadata JSON is written after the verification awaits, so
+  // it must read the same caller state the hash covered. One snapshot here,
+  // beside the hash and before any await, is that state.
+  const revertMetadata = application.mode === "revert" && application.revert !== undefined
+    ? privateCopyJson(application.revert) : undefined;
   const archives: ArchiveRecord[] = application.archives.map(archive => {
     if (archive.recall.manifest.version !== 1) mismatch("Unsupported manifest version");
     // The CHECK's list is the one owner of the admitted kinds; a kind this
@@ -104,8 +109,7 @@ export async function verifyApplication(application: PreparableApplication): Pro
     // A revert application records the approved plan it carried, so the stored
     // intent is auditable against what the host received (ADR-0004). It is
     // hashed only through `applicationSha256`, never a second digest of its own.
-    ...(application.mode === "revert" && application.revert !== undefined
-      ? { revert: privateCopyJson(application.revert) } : {}),
+    ...(revertMetadata === undefined ? {} : { revert: revertMetadata }),
   });
   const intentHash = await sha256(new TextEncoder().encode(stableJson([
     sessionId, eventId, applicationSha256,

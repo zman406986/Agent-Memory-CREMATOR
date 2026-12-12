@@ -68,6 +68,9 @@ export const CREMATE_RPC_FIELD_REASON = 'reason';
 export const CREMATE_RPC_FIELD_ROWS = 'rows';
 export const CREMATE_RPC_FIELD_REMOVALS = 'removals';
 export const CREMATE_RPC_FIELD_BYTES = 'bytes';
+/** ISSUE-1361: the lines a pass's partial keeps kept and dropped. */
+export const CREMATE_RPC_FIELD_KEPT_LINES = 'keptLines';
+export const CREMATE_RPC_FIELD_DROPPED_LINES = 'droppedLines';
 
 /** The tier policy's field names, shared by both methods and the built GUI. */
 export const CREMATE_RPC_FIELD_TIERED = 'tiered';
@@ -323,6 +326,12 @@ export const CREMATE_RPC_DEFINITION = Object.freeze({
       schema: sessionEvent({
         [CREMATE_RPC_FIELD_REMOVALS]: Object.freeze({ type: 'integer' }),
         [CREMATE_RPC_FIELD_BYTES]: Object.freeze({ type: 'integer' }),
+        /**
+         * ISSUE-1361: present only when the pass kept part of a unit. The card
+         * prints these instead of the partial unit's whole length.
+         */
+        [CREMATE_RPC_FIELD_KEPT_LINES]: wholeNumber(0),
+        [CREMATE_RPC_FIELD_DROPPED_LINES]: wholeNumber(0),
       }, [CREMATE_RPC_FIELD_REMOVALS, CREMATE_RPC_FIELD_BYTES]),
     }),
   }),

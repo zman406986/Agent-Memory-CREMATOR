@@ -283,6 +283,19 @@ export interface DurableTierState {
    */
   readonly baselineScale?: 'host' | 'local' | null;
   /**
+   * ISSUE-1441: the context window the trigger's baseline was measured under,
+   * and the model that declared it. A restart compares them with the window and
+   * model in force at its first boundary and re-arms the latch cold when either
+   * moved, because a baseline measured against another scale cannot judge the
+   * new one. Optional because the pair is newer than the record: an absent field
+   * (an older file) and a value this build cannot use both read as absent, never
+   * as an invented scale. The baseline itself still restores unchanged; only the
+   * pair is missing, so the record is read and kept.
+   */
+  readonly windowTokens?: number;
+  /** The model the window above was resolved for, as the mount's model key. */
+  readonly windowModel?: string;
+  /**
    * ADR-0105 decision 3 / ISSUE-1173: the durable queue was armed by an
    * observation in a way that has not yet been served to a host-compaction
    * hook. A restart keeps it, so the next hook can serve the queue even when
@@ -1085,6 +1098,19 @@ function tierStateOf(value: unknown): DurableTierState | null {
   const rawBaselineScale = value['baselineScale'];
   const baselineScale = rawBaselineScale === 'host' || rawBaselineScale === 'local'
     ? rawBaselineScale : null;
+  /**
+   * ISSUE-1441: the scale a baseline was measured under is a tag beside the
+   * trigger, not a claim replay depends on. An absent field (an older file) and
+   * a value this build cannot use both read as absent; neither refuses the
+   * record, so an old baseline still restores. A zero window is not a window the
+   * mount could have measured, so it is dropped like a string of spaces.
+   */
+  const rawWindowTokens = value['windowTokens'];
+  const windowTokens = isCount(rawWindowTokens) && rawWindowTokens > 0
+    ? rawWindowTokens : undefined;
+  const rawWindowModel = value['windowModel'];
+  const windowModel = typeof rawWindowModel === 'string' && rawWindowModel.trim().length > 0
+    ? rawWindowModel : undefined;
   return {
     version: TIER_STATE_VERSION,
     headAnchor,
@@ -1094,6 +1120,8 @@ function tierStateOf(value: unknown): DurableTierState | null {
     wirePerLocal,
     liveRevision,
     baselineScale,
+    ...(windowTokens === undefined ? {} : { windowTokens }),
+    ...(windowModel === undefined ? {} : { windowModel }),
     ...(t2ArmUnserved === undefined ? {} : { t2ArmUnserved }),
     ...(rawManualT2 === true ? { manualT2: true } : {}),
   };

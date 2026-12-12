@@ -41,7 +41,9 @@ import { createDshCapabilities } from './capabilities.js';
 import { createDshAdapter } from './adapter.js';
 import type { DshAdapter } from './adapter.js';
 import { DSH_TOOL_SPECS, createDshTools } from './tools.js';
-import type { DshToolHost, DshToolRegistration, DshToolSources } from './tools.js';
+import type { DshRecallCovering, DshToolHost, DshToolRegistration, DshToolSources }
+  from './tools.js';
+import { recallCoveringOf } from './recall-coverage.js';
 import { forgetAnswerText } from './forget-tool.js';
 import type { DshForgetScheduled } from './forget-tool.js';
 import { classifyDshTool } from './evidence.js';
@@ -1179,18 +1181,19 @@ export interface RacoonsSessionEntry {
  * no-growth and soft-line screens the excursion bypassed — a false tier-1 fire.
  * Defer the baseline as the ordinary pass path does, so the next reading
  * re-bases instead of judging; `notePassCompleted` is not reused because it
- * names a pass baseline. The restore also ends any pending fire (the latch's
- * `restore` clears `t1FiresPending`); that is intended here: a drop boundary is
- * not a pass, and the queued tier-2 work rides `t1Failed45`/`t2Queued`, so no
- * queue or tier decision moves. A latch whose baseline is local needs no
- * deferral (the local estimate is the same scale), and the first host reading
- * after that local baseline re-bases through `forceBaselineForFirstHostReading`.
+ * names a pass baseline. The deferral also ends any pending fire
+ * (`deferBaseline` clears `t1FiresPending`); that is intended here: a drop
+ * boundary is not a pass, and the queued tier-2 work rides `t1Failed45`/
+ * `t2Queued`, so no queue or tier decision moves. A latch whose baseline is
+ * local needs no deferral (the local estimate is the same scale), and the first
+ * host reading after that local baseline re-bases through
+ * `forceBaselineForFirstHostReading`.
  */
 function markBaselinePendingAfterDrop(entry: RacoonsSessionEntry): void {
   if (entry.latchBaselineScale !== 'host') return;
   const state = entry.pruneTrigger.snapshot();
   if (!state.baselinePending) {
-    entry.pruneTrigger.restore({ ...state, baselinePending: true });
+    entry.pruneTrigger.deferBaseline();
   }
 }
 
@@ -3342,12 +3345,14 @@ export function createRacoonsMount(options: {
     }
   }
   /**
-   * ISSUE-1377 (survey fault 5): a baseline restored from disk names the window
-   * and model it was measured under. This is the one place a boundary rechecks
-   * that pair against the window just resolved: a mismatch (a smaller window, a
-   * model switch while the process was down, or a stamp a pre-1376 file never
-   * wrote) re-arms the latch from the next reading instead of judging an
-   * out-of-scale number against the new lines. The stamp is spent either way.
+   * ISSUE-1377 (survey fault 5): a baseline restored from disk may name the
+   * window and model it was measured under. This is the one place a boundary
+   * rechecks that pair against the window just resolved: a known, different
+   * window or model re-arms the latch from the next reading instead of judging
+   * an out-of-scale number against the new lines. A stamp that names no window
+   * is not a change (a file written before the stamp carries no claim to
+   * judge), so that baseline restores under the rule it was written with. The
+   * stamp is spent either way.
    */
   function revalidateRestoredBaseline(entry: RacoonsSessionEntry): void {
     const stamp = entry.latchWindowStamp;
@@ -4775,6 +4780,15 @@ const hijackLockJournaled = new Map<string, number>();
       // ISSUE-894: the same scale rule the restart seed uses.
       entry.latchBaselineScale = keptForkTrigger.scale
         ?? (keptForkTrigger.lastFireUsage === null ? null : 'host');
+      // ISSUE-1442: an adopted latch arrives with a baseline the fork clear
+      // carried, after the child's window is already in force, so the pair seed
+      // the restart path writes is the only chance the first boundary gets to
+      // judge it. A carried latch with no baseline has no number to judge, so
+      // nothing is stamped and no claim is made.
+      entry.latchWindowStamp = keptForkTrigger.lastFireUsage === null ? null : {
+        windowTokens: keptForkTrigger.windowTokens ?? null,
+        model: keptForkTrigger.windowModel ?? null,
+      };
       keptForkTrigger = null;
     };
     if (entry.retryInstallIdentity !== null) {
@@ -5689,9 +5703,15 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       // ISSUE-1301: a miss runs tier 3, as the automatic ladder's miss does, so
       // the card says what tier 3 left instead of that nothing happened.
       if (report.tier3 === 'written') {
-        const postTokens = Math.max(0, Math.round(outcome.estimate.totalTokens));
-        result = { status: 'summarized', postTokens,
-          savedTokens: Math.max(0, Math.round(reading - postTokens)) };
+        // ISSUE-1447: one press reports one measurement. The depth is the whole
+        // chat the summary left, counted when the summary was written on the
+        // fold card's population and meter; the saving is the summary's own
+        // price. A press with no host reading says so instead of subtracting
+        // the local estimate from the billed row.
+        result = { status: 'summarized', postTokens: report.wholeChatTokens,
+          savedTokens: report.savedTokens,
+          countSource: report.wholeChatTokensSource,
+          deferredHostReading: billed === null };
         return result;
       }
       result = { status: 'fold-skipped', text: manualFoldSkipText(report) };
@@ -6312,7 +6332,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     if (entry.latchBaselineScale !== 'local' || entry.billedPromptTokens === null) return false;
     const state = entry.pruneTrigger.snapshot();
     if (!state.baselinePending) {
-      entry.pruneTrigger.restore({ ...state, baselinePending: true });
+      entry.pruneTrigger.deferBaseline();
     }
     return true;
   }
@@ -6425,7 +6445,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       ? 'documented-defaults' : entry.hostPointSource;
     // ADR-0126: the target is the baseline plus the bar, bounded by the stop
     // line; the point is reported beside it and decides no fire.
-    const target = t1TargetOf(state.lastFireUsage, thresholdTokens, entry.windowTokens);
+    const target = t1TargetOf(state.lastFireUsage, thresholdTokens, entry.windowTokens,
+      entry.pruneTrigger.tierLineTokens);
     /**
      * ADR-0129: the fold the popover reports. The queued tier 2 is the armed
      * state, and the option in force decides the point it runs at: with the
@@ -8395,8 +8416,8 @@ function hostTool(tool: DshToolRegistration): DshHostTool {
     output: {
       // Both payloads are objects; this unconstrained schema accepts them.
       schema: {},
-      render: (_args: unknown, value: unknown): unknown => [{ type: 'text',
-        text: tool.spec.name === 'forget' ? forgetAnswerText(value) : recallBodyText(value) }],
+      render: (_args: unknown, value: unknown): unknown => tool.spec.name === 'forget'
+        ? [{ type: 'text', text: forgetAnswerText(value) }] : recallAnswerBlocks(value),
     },
     execute: async (args: unknown, context?: unknown): Promise<unknown> =>
       tool.execute(args, context),
@@ -8417,6 +8438,44 @@ function recallBodyText(value: unknown): string {
   if (!Array.isArray(parts) || parts.length === 0) return '';
   return JSON.stringify({ recallId: value['recallId'], text: null,
     byteLength: value['byteLength'], parts });
+}
+
+/**
+ * The delimited notice a recall answer adds when a durable fold or summary
+ * proves the unit's span is covered (ISSUE-1315; ADR-0095 decision 7,
+ * ADR-0012 decision 2). It names the covering record and says the bytes are
+ * returned unchanged, so the notice reads as an annotation and never as part
+ * of the restored bytes.
+ */
+function recallCoverageText(covering: DshRecallCovering): string {
+  return '[cremator-coverage v1] the unit this recall id names is inside the span a durable '
+    + `${covering.kind} covers (record ${covering.recordId}). The archived bytes are returned `
+    + 'unchanged; coverage narrows the restorability guarantee, never the recall path.';
+}
+
+/** The one covering record a recall answer names, or null when it names none. */
+function recallCoveringOfValue(value: unknown): DshRecallCovering | null {
+  if (!isRecord(value)) return null;
+  const covering = value['covering'];
+  if (!isRecord(covering)) return null;
+  const kind = covering['kind'];
+  const recordId = covering['recordId'];
+  if (kind !== 'tier-2 fold' && kind !== 'tier-3 summary') return null;
+  if (typeof recordId !== 'string' || recordId.length === 0) return null;
+  return { kind, recordId };
+}
+
+/**
+ * The recall answer's content blocks: the restored body first, then — only when
+ * the answer names a covering record — the coverage notice (ISSUE-1315). An
+ * uncovered recall is the one block it always was, byte-identical.
+ */
+export function recallAnswerBlocks(value: unknown): readonly {
+  readonly type: 'text'; readonly text: string }[] {
+  const body = { type: 'text' as const, text: recallBodyText(value) };
+  const covering = recallCoveringOfValue(value);
+  return covering === null ? [body]
+    : [body, { type: 'text', text: recallCoverageText(covering) }];
 }
 
 /**
@@ -9655,6 +9714,14 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           // before this entry's ledger closes.
           return mount.runToolWork(entry.sessionId,
             () => entry.adapter.recall(id as RecallId));
+        },
+        // ISSUE-1315: the coverage proof is read from the session's own log, the
+        // one store that survives a restart, so a later mount names the same
+        // covering fold or summary the splice wrote. The walker is fail-open and
+        // answers null when it cannot prove coverage.
+        covering: (id, context) => {
+          const entry = resolveLiveEntry(mount, ctx, context, 'recall');
+          return entry.host === null ? null : recallCoveringOf(entry.host, id);
         },
         forget: async (request, context) => {
           const entry = resolveLiveEntry(mount, ctx, context, 'forget');

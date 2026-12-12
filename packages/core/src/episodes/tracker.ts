@@ -75,6 +75,10 @@ function addResult(episode: WorkingEpisode, result: ToolResultNode): void {
       episode.lastNewPathTurn = result.turnOrdinal;
     } else if (path.outcome === "hit" && previous.outcome !== "hit") {
       episode.paths.set(path.pathKey, { ...previous, outcome: "hit" });
+    } else if (path.outcome === "miss" && previous.outcome === "unknown") {
+      // ISSUE-1326: an explicit miss is stronger than unknown, and the seal
+      // copies only miss paths. A miss never overwrites a hit (branch above).
+      episode.paths.set(path.pathKey, { ...previous, outcome: "miss" });
     }
   }
 }

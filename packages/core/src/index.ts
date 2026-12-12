@@ -243,6 +243,7 @@ export { LEVEL1_RULES, planLevel1Prune } from './prune/level1.js';
 export {
   DEFAULT_TIERED_COMPACTION, PruneWindowTrigger, effectiveTierLineOf, postPassStopThresholdOf,
   resolveContextWindowTokens, resolvePruneThresholdTokens, skipThresholdOf, t1FireTargetOf, t1StoodDownOf,
+  tierLineFromShare,
 } from './prune/window-trigger.js';
 export type {
   BaselineReason, PruneWindowTriggerState, T1FireTarget, Tier, TierDecision,

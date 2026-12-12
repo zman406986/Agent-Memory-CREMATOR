@@ -27,9 +27,10 @@
  * last shadowed seq, the log length at entry, the removed units' edits with
  * their recall ids and judged facts, and each planned row with its origin seq
  * and a digest. The finish row carries the landed seqs, each with its origin
- * seq joined from the begin row by index. A finish row whose last landed seq
- * is past the end of the log is read as open (`readRebuildRows`), so the
- * repair runs instead of trusting the row.
+ * seq joined from the begin row by index. A finish row closes the row whatever
+ * the log's length (`readRebuildRows`): a lost log cannot be rebuilt from, and
+ * a row that read open forever would stand the pass down on every step
+ * (ADR-0085 decision 9).
  *
  * No plan id or round is minted anywhere in the lane, so the row carries the
  * ledger intent id (the block's own deterministic identity) in their place.

@@ -190,6 +190,24 @@ export function readFinishFailure(reason: unknown): FinishFailure {
 }
 
 /**
+ * ISSUE-1329: attempt the upstream iterator's close, so a stream suspended at
+ * a `yield` can run its own `finally` instead of being left open. One `return`
+ * is one attempt, not a promise that the generator's `finally` ran: a
+ * generator parked in a pending `next()` queues the close, and its cleanup
+ * cannot run until that step settles (the cancellation cases pin this).
+ * Never awaited: an iterator parked on a promise it never settles cannot hold
+ * the ask past its deadline, and a `return` that throws or rejects is the
+ * stream's failure, not the ask's answer.
+ */
+export function closeIterator(iterator: AsyncIterator<DshLlmChunk>): void {
+  try {
+    void Promise.resolve(iterator.return?.()).catch(() => {});
+  } catch {
+    // A synchronous throw from `return` leaves the outcome already decided.
+  }
+}
+
+/**
  * The ask's cost, read off one `{type:'usage'}` chunk by the ONE arithmetic the
  * package already ships for host usage (`readAssistantUsage`, `./usage.ts`).
  *
@@ -406,6 +424,9 @@ async function askRequest(llm: DshLlmService, fields: {
   // `{type:'usage', usage: TokenUsage}` and arrives before `finish`; it used to
   // be discarded here (ISSUE-056 C6a), which left every ask's cost estimated.
   let usage: ApiUsage | undefined;
+  // ISSUE-1329: the upstream iterator is closed on every exit path — a finish,
+  // an error, an abort — not only when the stream drains on its own.
+  let iterator: AsyncIterator<DshLlmChunk> | null = null;
   try {
     const request: DshLlmStreamOptions = {
       provider, model,
@@ -425,7 +446,7 @@ async function askRequest(llm: DshLlmService, fields: {
       signal,
     };
     (request as unknown as Record<symbol, unknown>)[CREMATOR_ASK_MARK] = true;
-    const iterator = llm.stream(request)[Symbol.asyncIterator]();
+    iterator = llm.stream(request)[Symbol.asyncIterator]();
     for (;;) {
       const step = await nextWithin(iterator, signal);
       if (step.done === true) break;
@@ -460,6 +481,9 @@ async function askRequest(llm: DshLlmService, fields: {
     }
     if (signal.aborted) return { ...refuse('aborted', 'the ask stream was aborted'), ...paid };
     return { ...refuse('stream-error', messageOf(error)), ...paid };
+  }
+  finally {
+    if (iterator !== null) closeIterator(iterator);
   }
   const paid = usage === undefined ? {} : { usage };
   // ISSUE-1083: a stream can answer the deadline with its own finish chunk

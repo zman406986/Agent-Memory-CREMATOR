@@ -184,7 +184,13 @@ export default {
     unsubscribe.push(context.data.on(EVENTS.applied, (event) => {
       const data = payload(event);
       const expected = entryOf(store, data.sessionID).expectApplied === true;
-      const last = { removals: whole(data.removals), bytes: whole(data.bytes) };
+      const last = {
+        removals: whole(data.removals),
+        bytes: whole(data.bytes),
+        // ISSUE-1361: present only when the pass kept part of a unit.
+        keptLines: whole(data.keptLines),
+        droppedLines: whole(data.droppedLines),
+      };
       update(setStore, data.sessionID, (entry) => {
         entry.last = last;
         entry.expectApplied = false;

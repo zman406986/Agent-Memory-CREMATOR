@@ -308,6 +308,9 @@ export const CREMATOR_JOURNAL_KINDS = [
   'model-switch',
   // tiered compaction (ADR-0095): T2 deterministic fold and T3 checkpoint
   // summary applied or skipped, plus T3 ask cost accounting for token-alarm.
+  // ISSUE-1327: a `t3-summary-skipped` row with `reason`
+  // `incomplete-projection` names the prefix `missingSeqs` the host could not
+  // project, so no summary is asked and no span is spliced.
   // ADR-0099: `tier-hijack` records the prepended pre-step's prediction of the
   // host's own compaction (`source` names the host meter or the mount's
   // fallback reading, `reading`/`threshold` the numbers, `postFoldTokens` the

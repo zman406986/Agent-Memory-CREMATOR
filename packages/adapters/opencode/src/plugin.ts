@@ -223,6 +223,7 @@ import {
 import {
   CREMATE_RPC_DEFINITION, CREMATE_RPC_EVENT_APPLIED, CREMATE_RPC_EVENT_ENDED,
   CREMATE_RPC_EVENT_FAILED, CREMATE_RPC_EVENT_STARTED, CREMATE_RPC_FIELD_BYTES,
+  CREMATE_RPC_FIELD_DROPPED_LINES, CREMATE_RPC_FIELD_KEPT_LINES,
   CREMATE_RPC_FIELD_FIRED, CREMATE_RPC_FIELD_REASON, CREMATE_RPC_FIELD_REMOVALS,
   CREMATE_RPC_FIELD_ROWS, CREMATE_RPC_FIELD_SESSION_ID, CREMATE_RPC_FIELD_TRIGGER,
   CREMATE_RPC_METHOD_POLICY_GET, CREMATE_RPC_METHOD_POLICY_SET,
@@ -339,6 +340,10 @@ export type OpencodeJournalKind =
   | 'idle-hook'
   | 'prune-threshold'
   | 'prune-plan'
+  // ISSUE-1441: the first boundary after a restart found the window or model
+  // its restored baseline was measured under had moved, so the latch was
+  // re-armed cold. The line names both scales.
+  | 'baseline-window-changed'
   // ISSUE-431: a depth crossing held no tableable unit, so no ask was sent and
   // none was suppressed — a named outcome distinct from a fire and from a
   // build failure.
@@ -387,8 +392,13 @@ export type OpencodeJournalKind =
   // The durable ledger file decided fresh install vs restart, and a durable
   // state that holds no event for this session is named `fork: 'unidentified'`.
   // The line is identity evidence only: no result is excluded because it
-  // predates the mount (ADR-0069).
+  // predates the mount (ADR-0069). ISSUE-922: the line is written after the
+  // durable identity persists; a failed write is this row's sibling below.
   | 'install'
+  // ISSUE-922: the durable install write failed, so no `install` row claims an
+  // identity the file does not hold. The row names the boundary and generation
+  // it tried, and the retry every later open makes.
+  | 'install-persist-error'
   // ISSUE-521 item 3: a banked removal that kept lines was not re-applied as a
   // whole-unit removal, because that would remove the lines the request kept.
   | 'forget-banked-partial'
@@ -1024,6 +1034,13 @@ export interface OpencodeSessionEntry {
    */
   tiers: DurableTierState;
   /**
+   * ISSUE-1441: the window and model the restored baseline was measured under,
+   * taken from the durable record at open and spent at the first boundary. Null
+   * for a fresh mount, a record written before the pair existed, or a record
+   * whose pair this build cannot use; nothing is re-armed then.
+   */
+  restoredBaselineStamp: OpencodeBaselineWindowStamp | null;
+  /**
    * ISSUE-1170: the dock counter's raw carrier for this session. Read at open
    * after the fork and native-compaction clears (zeros when absent or another
    * session's block), then advanced by `addCrematedBytes` after each landed
@@ -1581,7 +1598,21 @@ export interface OpencodeAskApplyInput {
    * changes the apply's outcome.
    */
   readonly onApplied?: (applied: {
-    readonly removals: number; readonly bytes: number;
+    readonly removals: number;
+    /**
+     * The engine's removed bytes: every new judged removal counted by its whole
+     * unit length (ISSUE-1170's reading). It is not the card's figure.
+     */
+    readonly bytes: number;
+    /**
+     * ISSUE-1361: the byte length of this apply's whole-unit removals alone, and
+     * the lines its partial keeps kept and dropped. All three are absent when
+     * every removal was whole; the card prints a partial unit's share in lines
+     * instead of its size.
+     */
+    readonly wholeBytes?: number;
+    readonly keptLines?: number;
+    readonly droppedLines?: number;
   }) => void;
   /**
    * ADR-0088 (ISSUE-719): the judged scope verdicts this pass withheld, read
@@ -1671,6 +1702,32 @@ export function releaseCancelledUnits(
  * committed a visible rewrite. A replayed id answers with a prior receipt and
  * commits nothing, so it journals `applied: false`.
  */
+/**
+ * The lines one judged partial removal kept and dropped (ISSUE-1361), or null
+ * when the unit carries no readable line range. The spans are 1-based and
+ * inclusive in the unit's own line space, which is the body's line space: this
+ * adapter mints every unit as its node's whole result.
+ */
+function partialLineShare(
+  unit: ProcessingUnit | undefined,
+  removal: Extract<PruneRemoval, { readonly origin: 'l2' }>,
+): { readonly kept: number; readonly dropped: number } | null {
+  if (unit === undefined || removal.action === 'forgetall') return null;
+  const range = unit.span.lineRange;
+  if (range === null) return null;
+  const total = range.endLineInclusive - range.startLine + 1;
+  let named = 0;
+  for (const span of removal.ranges) {
+    if (!Number.isSafeInteger(span.from) || !Number.isSafeInteger(span.to)) return null;
+    if (span.to < span.from) return null;
+    named += span.to - span.from + 1;
+  }
+  if (named > total) return null;
+  return removal.action === 'keeplines'
+    ? { kept: named, dropped: total - named }
+    : { kept: total - named, dropped: named };
+}
+
 export async function applyOpencodeAskVerdicts(
   input: OpencodeAskApplyInput,
 ): Promise<boolean> {
@@ -2034,14 +2091,39 @@ export async function applyOpencodeAskVerdicts(
   if (applied && input.onApplied !== undefined) {
     let removals = 0;
     let bytes = 0;
+    let wholeBytes = 0;
+    let keptLines = 0;
+    let droppedLines = 0;
+    let partials = 0;
     for (const removal of document.removals) {
       if (removal.origin !== 'l2' || bankedUnitIds.has(removal.unitId)) continue;
       removals += 1;
-      bytes += unitBy.get(removal.unitId)?.byteLength ?? 0;
+      const unit = unitBy.get(removal.unitId);
+      const length = unit?.byteLength ?? 0;
+      bytes += length;
+      if (removal.action === 'forgetall') {
+        wholeBytes += length;
+        continue;
+      }
+      /**
+       * ISSUE-1361: a partial keep gives up the lines it drops, not the unit's
+       * size. Its length stays out of the byte figure the card prints, and its
+       * line share is counted here instead. A removal whose range cannot be read
+       * goes into neither figure, so the byte figure keeps covering whole units
+       * alone.
+       */
+      const share = partialLineShare(unit, removal);
+      if (share === null) continue;
+      partials += 1;
+      keptLines += share.kept;
+      droppedLines += share.dropped;
     }
     if (removals > 0) {
       try {
-        input.onApplied({ removals, bytes });
+        input.onApplied({
+          removals, bytes,
+          ...(partials === 0 ? {} : { wholeBytes, keptLines, droppedLines }),
+        });
       } catch { /* a lifecycle sink must never change an apply outcome */ }
     }
   }
@@ -2726,8 +2808,10 @@ export interface OpencodeMount {
    * movement. The `compaction` kind claims the record the mount asked for
    * first and sets `result` for that one record, always (ADR-0089 decisions 3
    * and 4); every other compaction's `result` is never set. A request for a
-   * session this mount has not seen, or one that arrives while another lane
-   * holds the shared port, is journalled and skipped whole.
+   * session this mount has not seen opens that session first (ISSUE-934), so
+   * the removals its durable state already settled still apply; a request that
+   * arrives while another lane holds the shared port is journalled and skipped
+   * whole.
    */
   requestOnly(
     kind: OpencodeRequestOnlyKind, input: OpencodeSessionContext,
@@ -3276,6 +3360,56 @@ function sameModelRef(left: OpencodeModelRef, right: OpencodeModelRef): boolean 
 function modelKeyOf(ref: OpencodeModelRef | null): string | null {
   if (ref === null || (ref.provider === null && ref.model === null)) return null;
   return `${ref.provider ?? ''}|${ref.model ?? ''}|${ref.variant ?? ''}`;
+}
+
+/**
+ * ISSUE-1441: the scale a durable baseline was measured under. The window is
+ * required; the model is the key observed at that time, or null when the hook
+ * named none (a missing model cannot make a window change look smaller).
+ */
+export interface OpencodeBaselineWindowStamp {
+  readonly windowTokens: number;
+  readonly model: string | null;
+}
+
+/** The stamp a restored record carries, or null when it carries no usable window. */
+function baselineWindowStampOf(tiers: DurableTierState): OpencodeBaselineWindowStamp | null {
+  return tiers.windowTokens === undefined
+    ? null
+    : { windowTokens: tiers.windowTokens, model: tiers.windowModel ?? null };
+}
+
+/**
+ * ISSUE-1441: whether the scale in force now differs from the stamp's. A moved
+ * window always counts; a model mismatch counts only when the stamp named one,
+ * so an old record with no model is judged on its window alone.
+ */
+function baselineWindowMoved(
+  stamp: OpencodeBaselineWindowStamp, windowTokens: number, model: string | null,
+): boolean {
+  if (stamp.windowTokens !== windowTokens) return true;
+  return stamp.model !== null && stamp.model !== model;
+}
+
+/**
+ * ISSUE-1441: the durable tier block as this mount should write it. Before the
+ * restored stamp is spent it keeps the scale the restored baseline belongs to;
+ * after that it names the live window and observed model. The pair is omitted
+ * when no window is known, so an old record keeps its shape instead of gaining
+ * an invented scale.
+ */
+function durableTierStateOf(entry: OpencodeSessionEntry): DurableTierState {
+  const stamp = entry.restoredBaselineStamp
+    ?? (entry.windowTokens === null
+      ? null
+      : { windowTokens: entry.windowTokens, model: modelKeyOf(entry.observedModel) });
+  const next: { -readonly [K in keyof DurableTierState]: DurableTierState[K] } = { ...entry.tiers };
+  delete next.windowTokens;
+  delete next.windowModel;
+  if (stamp === null) return next;
+  next.windowTokens = stamp.windowTokens;
+  if (stamp.model !== null) next.windowModel = stamp.model;
+  return next;
 }
 
 /**
@@ -3929,15 +4063,25 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const installGeneration = installRefused
       ? (priorInstall?.generation ?? null) : forked || priorInstall === null
         ? 1 : priorInstall.generation + 1;
-    journal('install', { sessionId, state: installState,
-      generation: installGeneration ?? 1, mountedAtMs: clock.nowMs(),
-      ...(forkFrom === null ? {} : { fork: 'identified', parentSessionId: forkFrom }),
-      ...(forkUnidentified
-        ? { fork: 'unidentified',
-          reason: 'the durable ledger holds no events for this session; a fork/clone cannot be '
-            + 'told apart from a reopen, so the adapter names the unidentified state and claims '
-            + 'no boundary' }
-        : {}) });
+    /**
+     * ISSUE-922: the `install` row names an identity the durable file holds, so
+     * it is written only after `writeDurableInstall` persists (or for a memory
+     * target, which has no durable identity). Written here, before the write, a
+     * failed write left a journal claiming an install the next open would not
+     * find.
+     */
+    const installMountedAtMs = clock.nowMs();
+    const journalInstall = (): void => {
+      journal('install', { sessionId, state: installState,
+        generation: installGeneration ?? 1, mountedAtMs: installMountedAtMs,
+        ...(forkFrom === null ? {} : { fork: 'identified', parentSessionId: forkFrom }),
+        ...(forkUnidentified
+          ? { fork: 'unidentified',
+            reason: 'the durable ledger holds no events for this session; a fork/clone cannot be '
+              + 'told apart from a reopen, so the adapter names the unidentified state and claims '
+              + 'no boundary' }
+          : {}) });
+    };
     /**
      * A restart loses the port's in-process applied-plan index, so the durable
      * ledger is read once here: an `applied` row joined to its prepared event's
@@ -4380,10 +4524,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           sessionId,
         });
         if (!written.ok) {
-          journal('mount-state-error', { sessionId, fact: 'install',
+          // ISSUE-922: the identity is not on disk, so the failure is named as a
+          // write refusal instead of as a `mount-state-error` read refusal. The
+          // retry is the next open's unconditional install write; no state is
+          // invented to carry it.
+          journal('install-persist-error', { sessionId, state: installState,
+            generation: installGeneration ?? 1, retry: 'next-open',
             message: written.message ?? 'unknown write failure' });
+        } else {
+          journalInstall();
         }
       }
+    } else if (target.kind !== 'durable') {
+      // A memory target has no durable identity to wait for.
+      journalInstall();
     }
     // ISSUE-889: the record the open-time compaction check already read; a
     // detected host compaction drops it whole.
@@ -4407,16 +4561,28 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const pruneTrigger = tiered === null
       ? new PruneWindowTrigger(contextWindowTokens, pruneThresholdTokens)
       : new PruneWindowTrigger(contextWindowTokens, pruneThresholdTokens, tiered);
+    let restoredTriggerOk = false;
     if (restoredTiers !== null) {
       // A malformed snapshot starts the latch fresh and is named, never thrown
       // into the open (design §2).
       try {
         pruneTrigger.restore(restoredTiers.trigger);
+        restoredTriggerOk = true;
       } catch (error) {
         journal('mount-state-error', { sessionId, fact: 'trigger',
           message: error instanceof Error ? error.message : String(error) });
       }
     }
+    // ISSUE-1441: the scale this baseline was measured under, spent at the first
+    // boundary. A record without the pair reads as null and re-arms nothing.
+    // The gate is the restored trigger: a refused snapshot leaves a fresh
+    // latch, and a stamp describing the refused baseline would re-arm (and
+    // journal) a boundary that baseline never governed. The durable reader
+    // validates the same trigger shape `restore()` enforces, so the refusal is
+    // not reachable through a record this build can read; the gate is the
+    // cheap guard for that invariant, and the test injects the throw.
+    const restoredBaselineStamp = restoredTriggerOk && restoredTiers !== null
+      ? baselineWindowStampOf(restoredTiers) : null;
     /**
      * ADR-0106 decision 2: the host point is derived from the current window and
      * the host config, never restored with the snapshot, so the first observation
@@ -4434,6 +4600,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       windowUnresolvedJournalled: false,
       tierBarUnreachableJournalled: false,
       tiers: initialTiers,
+      restoredBaselineStamp,
       cremated: initialCremated,
       t3InFlight: null,
       lastShippedRevision: null,
@@ -4513,7 +4680,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             windowLanded: [...entry.windowLanded],
             windowPending: [...entry.windowPending]
               .filter(unit => !entry.askVerdicts.has(unit.unitId)),
-          } satisfies DurableAskState, entry.tiers);
+          } satisfies DurableAskState, durableTierStateOf(entry));
         if (!written.ok) {
           journal('mount-state-error', { sessionId, fact: 'ask',
             message: written.message ?? 'unknown write failure' });
@@ -4523,7 +4690,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         // ISSUE-928: the latch is durable state in every mode, so a single-tier
         // restart restores it too. Only a memory target has nowhere to write.
         if (target.kind !== 'durable') return;
-        const written = writeDurableTierState(target, entry.tiers);
+        const written = writeDurableTierState(target, durableTierStateOf(entry));
         if (!written.ok) {
           journal('mount-state-error', { sessionId, fact: 'tiers',
             message: written.message ?? 'unknown write failure' });
@@ -4900,35 +5067,56 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   }
 
   /**
-   * Drops the held request after a history rewrite (ISSUE-924). A native
-   * compaction or a committed revert rewrites the host's surface, so the array
-   * this mount held and the save beside the ledger describe bytes the host no
-   * longer serves. Both are cleared: a manual `/cremate` answers `no-array`
-   * until the next transform re-stamps them, instead of paying an ask over a
-   * pre-compaction or pre-revert array. A save that cannot be removed is named
-   * and changes nothing else.
+   * Drops the held request after a history rewrite (ISSUE-924) or a deletion
+   * (ISSUE-1319). A native compaction, a committed revert, or a deletion makes
+   * the array this mount held and the save beside the ledger describe bytes the
+   * host has replaced or removed. Both are cleared when this mount holds them;
+   * the save is dropped from the session id alone when it does not. A manual
+   * `/cremate` answers `no-array` on an open session and `no-session` on a cold
+   * one until the next transform re-stamps them, instead of paying an ask over
+   * a pre-compaction or pre-revert array. A save that cannot be removed is
+   * named and changes nothing else.
    */
-  function dropHeldRequest(entry: OpencodeSessionEntry, sessionId: string): void {
-    const dropped = entry.lastMessages?.length ?? 0;
-    entry.lastMessages = null;
-    entry.savedRequestRevision = null;
-    if (entry.requestPath === null) {
+  function dropHeldRequest(
+    entry: OpencodeSessionEntry | undefined, sessionId: string,
+  ): void {
+    const dropped = entry?.lastMessages?.length ?? 0;
+    if (entry !== undefined) {
+      entry.lastMessages = null;
+      entry.savedRequestRevision = null;
+    }
+    /**
+     * ISSUE-1319: a cold rewrite or deletion carries no open entry, so the save
+     * is named from the session id alone. The id storage refuses owns no save
+     * this mount can name; a memory target has no sidecar.
+     */
+    let path: string | null;
+    if (entry !== undefined) {
+      path = entry.requestPath;
+    } else {
+      try {
+        path = requestSnapshotPath(sessionStorage(selection, sessionId));
+      } catch {
+        path = null;
+      }
+    }
+    if (path === null) {
       journal('request-dropped', { sessionId, messages: dropped, path: null, removed: false });
       return;
     }
     let removed = false;
     try {
-      unlinkSync(entry.requestPath);
+      unlinkSync(path);
       removed = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        journal('request-save-error', { sessionId, path: entry.requestPath,
+        journal('request-save-error', { sessionId, path,
           message: 'the stale saved request could not be removed: '
             + (error instanceof Error ? error.message : String(error)) });
       }
     }
     journal('request-dropped', { sessionId, messages: dropped,
-      path: entry.requestPath, removed });
+      path, removed });
   }
 
   /**
@@ -4994,15 +5182,33 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       }
     }
     const reading = unpaired ?? measured?.inputTokens ?? local;
+    /**
+     * ADR-0121 decision 2 (ISSUE-1356): only a host-billed reading may lower
+     * the baseline. A local estimate is another scale; observed as billed
+     * (core's default) it lowered a billed baseline to the estimate, and this
+     * single-tier path has no re-base. The reading's source decides the flag,
+     * exactly as dsh's single-tier mount passes it.
+     */
+    const billed = unpaired !== null || measured !== null;
     // The latch as it stands BEFORE this reading (ADR-0050, owner ruling
     // 2026-11-30): with the two stop lines it lets a journal show which
     // condition, if any, stood the pass down — the second one reads the
     // baseline the last pass left.
     const latch = entry.pruneTrigger.snapshot();
-    const crossed = entry.pruneTrigger.observe(reading);
+    const decision = entry.pruneTrigger.observeTier(reading, { billed });
+    const crossed = decision.fired;
+    /**
+     * ISSUE-1356: the first host-billed reading after an estimate baseline is a
+     * baseline step, not an observation. Name it on the row, as dsh's journal
+     * does: `latch` then carries the estimate this reading replaced, so a
+     * re-base can be told apart from a below-bar reading with no new baseline.
+     */
+    const firstHostReading = billed && latch.baselineFromEstimate === true
+      && decision.reason === 'baseline';
     journal('prune-threshold', {
       sessionId: entry.sessionId, estimatedTokens: reading,
       barReading: measured === null && unpaired === null ? 'local-estimate' : 'host-meter',
+      ...(firstHostReading ? { firstHostReading: true } : {}),
       /**
        * The fallback is the WHOLE request before the first host usage row: the
        * request's own system + tool prefix plus every live transcript node
@@ -5238,6 +5444,35 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         : (hostWindow === null ? 'no-host-window-declared' : 'window-not-re-derived'),
       hostSeam: options.resolveModelWindow === undefined ? 'absent' : 'model-catalog',
       ...(hostWindow === null ? {} : { hostWindow }),
+    });
+  }
+
+  /**
+   * ISSUE-1441: a restored baseline belongs to the window and model it was
+   * measured under. The first boundary in this process compares that stamp
+   * with the scale now in force; a moved scale re-arms the latch cold, the
+   * same reset a model switch gets (ISSUE-928), so the reading that follows
+   * fills a new baseline instead of firing on the old scale's arithmetic. The
+   * line names both sides. The stamp is spent either way, so this judgment
+   * happens once per restored baseline.
+   */
+  function revalidateRestoredBaseline(entry: OpencodeSessionEntry): void {
+    const stamp = entry.restoredBaselineStamp;
+    // A boundary with no window in force cannot judge the stamp, so the stamp
+    // waits for the first one that can (dsh's revalidate does the same).
+    if (stamp === null || entry.windowTokens === null) return;
+    entry.restoredBaselineStamp = null;
+    const model = modelKeyOf(entry.observedModel);
+    if (!baselineWindowMoved(stamp, entry.windowTokens, model)) return;
+    entry.pruneTrigger.noteColdBoundary();
+    // Keep the in-memory record with the live latch; the next durable write
+    // carries the re-armed snapshot and the scale now in force.
+    entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+    journal('baseline-window-changed', {
+      sessionId: entry.sessionId,
+      fromWindow: stamp.windowTokens, toWindow: entry.windowTokens,
+      fromModel: stamp.model, toModel: model,
+      reason: 'restart-scale-changed',
     });
   }
 
@@ -5525,6 +5760,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       journal('transform-error', { sessionId,
         message: error instanceof Error ? error.message : String(error) });
     }
+    // ISSUE-1441: this is the first boundary in this process, so the restored
+    // baseline is judged against the window and model now in force before it
+    // prices anything.
+    revalidateRestoredBaseline(entry);
     /**
      * A host whose transient `session.generate` request re-enters this hook
      * must not run an at-rest or prune pass over the generate request's array:
@@ -5712,6 +5951,18 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
             }
           }
         }
+      }
+      /**
+       * ISSUE-1355: a written fold's own reading owes the paid summary, and this
+       * request is where it is bought. The boundary above read
+       * `tierThreePending` off the observation that consumed the fold's
+       * post-splice baseline and named the reading; the summary is spliced
+       * before the at-rest pass, so every later step of this transform and the
+       * array that ships see the surface the trigger priced.
+       */
+      if (tierOutcome !== null && tierOutcome.owedSummary !== null) {
+        await summarizeOwedAtRequest(entry, messages as OpencodeMessage[],
+          tierOutcome.owedSummary);
       }
       let observed = observeRequest(messages);
       // The event id names the request's content and how many times that content
@@ -6018,14 +6269,20 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               // ADR-0073: the applied removals are published from inside the
               // apply, so a menu part hears about them exactly when the engine
               // landed them, and only for removals new to this apply.
-              onApplied: ({ removals, bytes }) => {
+              onApplied: ({ removals, bytes, wholeBytes, keptLines, droppedLines }) => {
                 // ISSUE-1170: the pass's engine removed bytes are tier 1's raw
                 // contribution; generated bytes have no carrier component.
                 entry.addCrematedBytes(t1CrematedDelta(bytes));
                 emitRpcEvent(CREMATE_RPC_EVENT_APPLIED, {
                   [CREMATE_RPC_FIELD_SESSION_ID]: sessionId,
                   [CREMATE_RPC_FIELD_REMOVALS]: removals,
-                  [CREMATE_RPC_FIELD_BYTES]: bytes,
+                  // ISSUE-1361: the card's byte figure covers whole-unit
+                  // removals only; a partial keep's share rides the line counts.
+                  [CREMATE_RPC_FIELD_BYTES]: wholeBytes ?? bytes,
+                  ...(keptLines === undefined || droppedLines === undefined ? {} : {
+                    [CREMATE_RPC_FIELD_KEPT_LINES]: keptLines,
+                    [CREMATE_RPC_FIELD_DROPPED_LINES]: droppedLines,
+                  }),
                 });
               },
             });
@@ -6559,26 +6816,33 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   }
 
   /**
-   * The tier-3 step at the compaction hijack (ADR-0099 decision 3, ADR-0103
- * decision 4): when the dry fold misses the T2 line (or the planner refuses it), the
-   * summary runs at once on the untouched surface. The fork's request prefix is
-   * the post-removal `messages` array up to the first message the summary keeps
-   * (ISSUE-1003), never `entry.lastMessages`: a prefix built from the last
-   * shipped main would bring T1-removed content back into the summary. The
-   * provider's prefix cache hit on the old prefix is given up. The summary is
-   * recorded exactly as the request-time T3 records one; the hook is answered
-   * with the wrapped text and the first kept host id, and never with
-   * `native.messages`.
+   * One tier-3 summary over `messages` (ADR-0099 decision 3, ADR-0103 decision
+   * 4). The fork's request prefix is the `messages` array up to the first
+   * message the summary keeps (ISSUE-1003), never `entry.lastMessages`: a
+   * prefix built from the last shipped main would bring T1-removed content back
+   * into the summary. The provider's prefix cache hit on the old prefix is given
+   * up. The record and the trigger's post-splice baseline are written here;
+   * `commit` is the caller's one surface step, and `requestKind` names the seam
+   * the call was bought at on every row.
    *
    * Every refusal (no generate seam, no last array, an unconfirmed prefix, a
    * planner refusal, a stream error, an empty or truncated reply, no shrink, a
-   * stale generation) leaves the surface untouched: no result, one named skip
-   * line, and the host compacts as today. Fail closed.
+   * stale generation) leaves the surface untouched: no commit, one named skip
+   * line. Fail closed.
    */
-  async function summarizeAtHijack(
-    entry: OpencodeSessionEntry, input: OpencodeSessionContext,
+  async function runTierThreeSummary(
+    entry: OpencodeSessionEntry,
     messages: readonly OpencodeMessage[],
     startedHostCompactionGeneration: number,
+    requestKind: 'compaction' | 'request',
+    commit: (landed: {
+      readonly text: string;
+      readonly replacement: OpencodeMessage;
+      readonly cutStart: number;
+      readonly cutMsgIdx: number;
+      readonly keepID: string;
+    }) => void,
+    extra: Record<string, unknown> = {},
   ): Promise<boolean> {
     if (tiered === null) return false;
     const sessionId = entry.sessionId;
@@ -6591,7 +6855,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     entry.pruneTrigger.noteT3HijackAttempted();
     const skip = (reason: string, extra: Record<string, unknown> = {}): false => {
       journal('t3-summary-skipped', {
-        sessionId, requestKind: 'compaction', tier: 't3', reason, ...extra,
+        sessionId, requestKind, tier: 't3', reason, ...extra,
         ...entry.pruneTrigger.tierState,
       });
       return false;
@@ -6611,10 +6875,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (keepID === null) return skip('anchor-failed');
     /**
      * ISSUE-1003: the summary must be requested over the post-removal array.
-     * `entry.lastMessages` is the last main request the host shipped, before
-     * any T1 removal; a prefix built from it would bring removed content back
-     * into the summary. The provider cache hit on the old prefix is lost, and
-     * that cost is accepted.
+     * `messages` is the live array this pass holds, after T1 removals; a prefix
+     * built from `entry.lastMessages` (the last main request the host shipped,
+     * before any removal) would bring removed content back into the summary.
+     * The provider cache hit on the old prefix is lost, and that cost is
+     * accepted.
      */
     const prefix = buildT3PrefixFromLastMessages(messages, cutEndId);
     if (!prefix.ok) return skip(prefix.reason);
@@ -6677,18 +6942,73 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     entry.completedThroughTurnOrdinal = null;
     entry.port.clearCompletedTurnFact?.();
     journal('t3-summarized', {
-      sessionId, requestKind: 'compaction', part,
+      sessionId, requestKind, part,
       startMsgIdx: cut.startMsgIdx, cutMsgIdx: cut.cutMsgIdx,
       shadowedMessages: cut.cutMsgIdx - cut.startMsgIdx,
       cutBasis: cut.cutBasis, keptTurns: cut.keptTurns,
       shadowedTokenCount, replacementTokenCount, afterLocal, afterScaled,
-      keepID, ...entry.pruneTrigger.tierState,
+      keepID, ...extra, ...entry.pruneTrigger.tierState,
     });
-    (input as { result?: unknown }).result = {
-      summary: summary.text,
-      metadata: { keepID, racoonsTier: 'summarized' },
-    };
+    commit({
+      text: summary.text,
+      replacement,
+      cutStart: cut.startMsgIdx,
+      cutMsgIdx: cut.cutMsgIdx,
+      keepID,
+    });
     return true;
+  }
+
+  /**
+   * The tier-3 step at the compaction hijack (ADR-0099 decision 3, ADR-0103
+   * decision 4): a planner or record refusal leaves the surface untouched and
+   * the summary runs at once on it, so the host still has a checkpoint to keep.
+   * The hook is answered with the wrapped text and the first kept host id, and
+   * never with `native.messages`.
+   */
+  async function summarizeAtHijack(
+    entry: OpencodeSessionEntry, input: OpencodeSessionContext,
+    messages: readonly OpencodeMessage[],
+    startedHostCompactionGeneration: number,
+  ): Promise<boolean> {
+    return await runTierThreeSummary(
+      entry, messages, startedHostCompactionGeneration, 'compaction', landed => {
+        (input as { result?: unknown }).result = {
+          summary: landed.text,
+          metadata: { keepID: landed.keepID, racoonsTier: 'summarized' },
+        };
+      });
+  }
+
+  /**
+   * ISSUE-1355: the summary a written fold owes is bought HERE, at the request
+   * boundary that consumed the fold's post-splice baseline, not at the next
+   * host compaction (which may never come). `measured` is the reading the
+   * boundary named, journalled with the summary so the bought rung names its
+   * price. The landed record is spliced into the outgoing array exactly as a
+   * replay of it would be, so the surface the model sees is the one the trigger
+   * priced. The attempt is spent on disk either way: a failed call does not owe
+   * the same summary twice.
+   */
+  async function summarizeOwedAtRequest(
+    entry: OpencodeSessionEntry, messages: OpencodeMessage[],
+    measured: { readonly reading: number; readonly scale: 'host' | 'local' },
+  ): Promise<void> {
+    const started = entry.hostCompactionGeneration;
+    try {
+      await runTierThreeSummary(
+        entry, messages, started, 'request', landed => {
+          messages.splice(landed.cutStart, landed.cutMsgIdx - landed.cutStart,
+            landed.replacement);
+        }, {
+          measuredReading: measured.reading, measuredScale: measured.scale,
+        });
+    } finally {
+      // The spend is durable before anything else observes: `tierThreePending`
+      // is cleared by the attempt itself, so the file must not keep owing it.
+      entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+      entry.persistTierState();
+    }
   }
 
   /**
@@ -7364,29 +7684,23 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
      * ADR-0112 decision 2 / ISSUE-1271: the ladder reads each share at its own
      * rung on this host too. `softLine` is the core's `t2SoftLine`, the line the
      * total after the tier-1 pass answers to; `t3SoftLine` is the core's tier-3
-     * line, the line the total after the tier-2 fold answers to. On the
-     * automatic ladder the fold is written only when the total it leaves is
-     * under both; a fold that reaches the tier-2 line but leaves a total over
-     * the tier-3 share is abandoned for tier 3 at once, exactly as dsh's
-     * `runHijackPoint` decides it (`src/tiered-compaction.ts:851-866`): the
-     * fold would only put its text inside the span the summary replaces.
+     * line, the line the total after the tier-2 fold answers to. Both are row
+     * facts here: the priced projection describes the surface the fold leaves,
+     * not a reason to refuse a fold that can be written.
      */
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
-    const reachesT2 = postFoldTokens < softLine;
-    const escalation: 't3-line' | null = reachesT2 && t3SoftLine !== null
-      && postFoldTokens >= t3SoftLine ? 't3-line' : null;
     /*
-     * ADR-0132: the tier-2 line is the automatic caller's reason to fold. A
-     * press folds whatever the fold can fold, whatever the line and the tier-3
-     * share say; a written fold starts no tier 3, whose rung is read off the
-     * reading measured after the fold.
+     * ISSUE-1352 / ADR-0129 decision 4: the fold is written whenever the quote
+     * can fold it. The tier-2 and tier-3 lines are read off the measured
+     * reading the fold leaves, so a priced projection over either line decides
+     * nothing here: the projection is an estimate, and refusing the fold on it
+     * abandoned a fold the next surface could pay for. ADR-0132's press is the
+     * same rule with the caller's own reason to fold.
      */
-    const write = manualFold || (reachesT2 && escalation === null);
     journal('tier-hijack', {
       sessionId, requestKind: 'compaction',
-      decision: write ? 'write-t2' : 'run-t3',
-      ...(escalation === null ? {} : { escalation }),
-      ...(manualFold && write && t3SoftLine !== null
+      decision: 'write-t2',
+      ...(manualFold && t3SoftLine !== null
         && postFoldTokens >= t3SoftLine ? { nextDecision: 'measured-reading' } : {}),
       reading: postPassReading, prePassReading: reading,
       scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
@@ -7398,25 +7712,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         ...(foldOnlyReason === null ? {} : { call: foldOnlyCall, reason: foldOnlyReason }),
       }),
     });
-    if (!write) {
-      // ADR-0099 decision 3 / ADR-0103 decision 4: on the automatic ladder no
-      // tier-2 row is written; tier 3 runs at once on the untouched surface.
-      journal('t2-fold-skipped', {
-        sessionId, requestKind: 'compaction', tier: 't2',
-        // ISSUE-1271: a fold the tier-3 share escalates names the escalation,
-        // the reason dsh journals; only a fold under the tier-2 line itself is
-        // the dry miss ADR-0103 R3 names.
-        reason: escalation ?? 'dry-miss-45', postFoldTokens, softLine, t3SoftLine,
-        shadowedTokenCount, replacementTokenCount,
-        ...(foldOnlyReason === null ? {} : { t1Sufficient: true, foldBlockedBy: foldOnlyReason }),
-      });
-      return afterFallthrough(
-        await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
-    }
     const nextTiers = recordT2Fold(messages, entry.tiers, cut.cutMsgIdx, text, cut.startMsgIdx);
     if (nextTiers === null) {
-      // The record refused the span; nothing was spliced, so the fold is
-      // abandoned exactly like a dry miss and tier 3 runs at once.
+      // The record refused the span, so no fold can be written for it and the
+      // surface is untouched; tier 3 runs at once on it, fail closed.
       skip('anchor-failed');
       return afterFallthrough(
         await summarizeAtHijack(entry, input, messages, startedHostCompactionGeneration));
@@ -7458,10 +7757,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   ): Promise<{ readonly settled: boolean; readonly waitedMs: number; readonly boundMs: number }> {
     const startedAtMs = clock.nowMs();
     const askDeadlineAtMs = entry.askInFlight ? entry.askWaitDeadlineAtMs : null;
-    const boundMs = askDeadlineAtMs === null
+    let boundMs = askDeadlineAtMs === null
       ? OPENCODE_ASK_TIMEOUT_MS
       : Math.max(0, askDeadlineAtMs - startedAtMs);
-    const deadlineAtMs = startedAtMs + boundMs;
+    let deadlineAtMs = startedAtMs + boundMs;
     /** Sleeps without holding the process open when the wait wins the race. */
     const sleepFor = (ms: number): Promise<void> => new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, Math.max(0, Math.floor(ms)));
@@ -7471,18 +7770,35 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       promise.then(() => true),
       sleepFor(deadlineAtMs - clock.nowMs()).then(() => false),
     ]);
+    /**
+     * ISSUE-1446: the ask's lane republishes a later end when its correction turn
+     * starts, at most `askTimeoutMs` after that turn began and so at most twice
+     * the configured deadline after the ask left. A point that began waiting
+     * inside the first race holds the first end as its bound; when that bound
+     * runs out while the ask is still in flight, the lane's real end is still
+     * ahead, so the wait moves to the republished end instead of expiring a
+     * healthy lane. The publication is the only writer of that end, which keeps
+     * the extension finite.
+     */
+    const extendWaitToRepublishedEnd = (): boolean => {
+      const end = entry.askInFlight ? entry.askWaitDeadlineAtMs : null;
+      if (end === null || end <= deadlineAtMs) return false;
+      deadlineAtMs = end;
+      boundMs = end - startedAtMs;
+      return true;
+    };
     if (entry.askInFlight) {
       while (entry.askInFlight) {
         const ask = entry.askSettled;
         if (ask === null) {
           // A flag with no published promise (a seeded entry): poll a macrotask
           // at a time, still inside the same bound.
-          if (clock.nowMs() >= deadlineAtMs) break;
+          if (clock.nowMs() >= deadlineAtMs && !extendWaitToRepublishedEnd()) break;
           await sleepFor(1);
           continue;
         }
         if (await waitWithin(ask)) break;
-        if (clock.nowMs() >= deadlineAtMs) break;
+        if (clock.nowMs() >= deadlineAtMs && !extendWaitToRepublishedEnd()) break;
       }
       if (entry.askInFlight) {
         return { settled: false, waitedMs: clock.nowMs() - startedAtMs, boundMs };
@@ -7532,7 +7848,23 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         requestKind: kind, applied: false, reason, ...extra });
     };
     if (sessionId.length === 0) { skip('no-session'); return; }
-    const entry = sessions.get(sessionId);
+    let entry = sessions.get(sessionId);
+    if (entry === undefined) {
+      /**
+       * ISSUE-934: this request arrived before any `context` firing opened the
+       * session, as a compaction the host rebuilds from its raw rows after a
+       * restart does. The mount opens the session the way that first firing
+       * would, so the open's fork and host-compaction guards run (ADR-0095),
+       * the durable ask verdicts, banked ledger rows and window units are
+       * restored, and the ordinary lane below replays the restored tiers and
+       * then applies the removals this session already settled. Only a request
+       * this mount cannot open — a released id (ISSUE-407), a refused storage
+       * target, or a mount that is closing — keeps the read-only branch under
+       * this open.
+       */
+      const opened = await sessionFor(sessionId);
+      if (opened !== null) entry = opened;
+    }
     if (entry === undefined) {
       /**
        * ADR-0095 (design §3, §5): a compaction after a restart rebuilds the
@@ -8465,6 +8797,17 @@ type OpencodeAskOrigin = 'step' | 'idle' | 'command' | 'compaction';
     let text = '';
     let usage: OpencodeUsageRow | null = null;
     try {
+      /**
+       * ISSUE-1446 / ADR-0141 decision 3: this turn starts a SECOND full
+       * `askTimeoutMs` race inside the same `askInFlight`, so the lane's real
+       * end moved when the first race ended. Republishing the end here keeps the
+       * deadline a compaction point reads honest for a point that arrives
+       * mid-correction: the lane now ends at most 2x the configured deadline
+       * after the ask left, still finite, and only a genuine lane end expires
+       * the wait.
+       */
+      entry.askWaitDeadlineAtMs = clock.nowMs()
+        + (askTimeoutMs > 0 ? askTimeoutMs : OPENCODE_ASK_TIMEOUT_MS);
       const call = generate({ sessionID: entry.sessionId, prompt });
       let interruptReason = '';
       let signalInterrupt: () => void = () => {};
@@ -9016,6 +9359,8 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
     let buildThrew = false;
     let standdown: OpencodeAskStanddownReason | null = null;
     try {
+      // ISSUE-1441: an idle boundary can be the first one after a restart too.
+      revalidateRestoredBaseline(entry);
       idleSnapshot = entry.port.observe(entry.lastMessages);
       /**
        * ADR-0095 (design §4): in tiered mode the idle lane does not observe the
@@ -9302,14 +9647,16 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
             entry.persistAskState();
           }
         }
-        /**
-         * ISSUE-924: a committed revert rewrote the history, so the array this
-         * mount held and its save no longer describe the host's surface. Drop
-         * both; the next transform re-stamps them. A manual `/cremate` between
-         * the two answers `no-array` instead of tabling pre-revert bytes.
-         */
-        if (type === 'session.revert.committed') dropHeldRequest(entry, sessionId);
       }
+      /**
+       * ISSUE-924 / ISSUE-1319: a committed revert rewrote the history, so the
+       * array this mount held and its save no longer describe the host's
+       * surface. Drop both; a cold mount has no entry, so the save is named
+       * from the session id. The next transform re-stamps them: a manual
+       * `/cremate` answers `no-array` on an open session or `no-session` cold,
+       * instead of tabling pre-revert bytes.
+       */
+      if (type === 'session.revert.committed') dropHeldRequest(entry, sessionId);
       journal('reverted', { sessionId, phase: type.slice('session.revert.'.length),
         ...(entry === undefined ? {} : { generation: entry.compactionGeneration }),
         reason: 'the host rewrote its history without a compaction; the idle turn fact may '
@@ -9474,24 +9821,32 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
         else entry.hostCompactionGeneration += 1;
       }
       /**
-       * ISSUE-924: a compaction end rewrote the surface — ours or the host's —
-       * so the array this mount held and its save no longer describe the host's
-       * request. Drop both; the next transform re-stamps them. A manual
-       * `/cremate` between the two answers `no-array` instead of tabling
-       * pre-compaction bytes for a paid ask.
+       * ISSUE-924 / ISSUE-1319: a compaction end rewrote the surface — ours or
+       * the host's — so the array this mount held and its save no longer
+       * describe the host's request. Drop both; a cold mount has no entry, so
+       * the save is named from the session id. The next transform re-stamps
+       * them: a manual `/cremate` answers `no-array` on an open session or
+       * `no-session` cold, instead of tabling pre-compaction bytes for a paid
+       * ask.
        * ISSUE-928: the last host usage row measured the pre-compaction request,
        * so the single-tier depth reading drops it too; a fresh row clears the
        * flag in `feedStepRow`.
        */
-      if (entry !== undefined && phase === 'ended') {
-        entry.meterRowStale = true;
-        dropHeldRequest(entry, sessionId);
+      if (phase === 'ended') {
+        if (entry !== undefined) {
+          entry.meterRowStale = true;
+          /**
+           * ISSUE-1417: any `ended` says the compaction that closed is done, and
+           * the host has written its record for the fold it carried. Only a
+           * `failed` can leave a fold standing with no record behind it.
+           */
+          entry.foldAwaitingHostRecord = false;
+        }
         /**
-         * ISSUE-1417: any `ended` says the compaction that closed is done, and
-         * the host has written its record for the fold it carried. Only a
-         * `failed` can leave a fold standing with no record behind it.
+         * ISSUE-1319: the ended event can arrive on a mount that has not opened
+         * this session, so the save is dropped from the session id alone.
          */
-        entry.foldAwaitingHostRecord = false;
+        dropHeldRequest(entry, sessionId);
       }
       if (!recordSettled) {
         /**
@@ -9796,39 +10151,69 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
   };
   const policyTarget = (sessionId: string): StorageTarget =>
     sessionPolicyTarget(sessionStorage(selection, sessionId), sessionId);
+  /**
+   * ISSUE-1439: the one resolver for the record a session's ladder runs. It
+   * mirrors `applyPolicy` exactly: the parent answers only when both model
+   * settings are on and that parent is open; otherwise the session's own
+   * record is the one in force. `policyViewOf` and `policySetOf` both read this
+   * answer, so the menu cannot show one file while a save writes another.
+   */
+  const policySourceOf = (sessionId: string): {
+    readonly source: 'parent' | 'session';
+    readonly sourceEntry: OpencodeSessionEntry | undefined;
+    readonly record: OpencodeSessionPolicy;
+  } => {
+    const entry = sessions.get(sessionId);
+    const settings = options.modelSettings ?? null;
+    const parent = entry !== undefined && settings !== null
+      && settings.differentiateModels && settings.subagentsInheritParent
+      && entry.parentSessionId !== null
+      ? sessions.get(entry.parentSessionId) : undefined;
+    const sourceEntry = parent ?? entry;
+    return {
+      source: parent === undefined ? 'session' : 'parent',
+      sourceEntry,
+      record: policies.read(policyTarget(sourceEntry?.sessionId ?? sessionId)),
+    };
+  };
   const policyViewOf = (sessionId: string): OpencodePolicyView => {
     const entry = sessions.get(sessionId);
+    const source = policySourceOf(sessionId);
     const windowTokens = entry?.windowTokens ?? contextWindowTokens;
     const trigger = entry === undefined || tiered === null
       ? null : entry.pruneTrigger.snapshot();
-    return policyView({
-      mount: policyMount(),
-      policy: policies.read(policyTarget(sessionId)),
-      defaults: policyDefaults.read(selection),
-      windowTokens,
-      hostPointTokens: hostPointForWindow(windowTokens),
-      lastFireUsage: trigger === null ? null : trigger.lastFireUsage ?? null,
-      // ADR-0129: the queued tier 2 is the fold the menu reports. The view
-      // names the point from the option in force, so the line and the ladder
-      // cannot disagree. ISSUE-1407 finding 6: a person's order is the same
-      // fold, and the hook serves it without the automatic queue.
-      foldArmed: trigger !== null
-        && (trigger.t2Queued === true || entry?.tiers.manualT2 === true),
-      // ISSUE-1407 finding 3 / ADR-0135: the stand-down is the trigger's own
-      // verdict, read through the one function that decides it, so the menu
-      // never draws a fire the trigger has stopped. ISSUE-1419: the trigger
-      // fires and holds on `t1Held`, not `t1StoodDown`; the hold also lifts on
-      // a below-bar dip, after which the next crossing does fire. The dsh route
-      // reads the same getter (`src/plugin.ts:6415`, `:6432`).
-      stoodDown: entry !== undefined && entry.pruneTrigger.t1Held,
-    });
+    return {
+        ...policyView({
+          mount: policyMount(),
+          policy: source.record,
+          defaults: policyDefaults.read(selection),
+          windowTokens,
+          hostPointTokens: hostPointForWindow(windowTokens),
+          lastFireUsage: trigger === null ? null : trigger.lastFireUsage ?? null,
+          // ADR-0129: the queued tier 2 is the fold the menu reports. The view
+          // names the point from the option in force, so the line and the ladder
+          // cannot disagree. ISSUE-1407 finding 6: a person's order is the same
+          // fold, and the hook serves it without the automatic queue.
+          foldArmed: trigger !== null
+            && (trigger.t2Queued === true || entry?.tiers.manualT2 === true),
+          // ISSUE-1407 finding 3 / ADR-0135: the stand-down is the trigger's own
+          // verdict, read through the one function that decides it, so the menu
+          // never draws a fire the trigger has stopped. ISSUE-1419: the trigger
+          // fires and holds on `t1Held`, not `t1StoodDown`; the hold also lifts on
+          // a below-bar dip, after which the next crossing does fire. The dsh route
+          // reads the same getter (`src/plugin.ts:6415`, `:6432`).
+          stoodDown: entry !== undefined && entry.pruneTrigger.t1Held,
+      }),
+      settingsSource: source.source,
+    };
   };
   /** Sessions whose refused model size was already named (ISSUE-1375). */
   const applyPolicyRefused = new Set<string>();
   const applyPolicy = (entry: OpencodeSessionEntry): void => {
     if (tiered === null) return;
     const defaults = policyDefaults.read(selection);
-    let sourceRecord = policies.read(policyTarget(entry.sessionId));
+    const source = policySourceOf(entry.sessionId);
+    let sourceRecord = source.record;
     let effective = withDefaults(sourceRecord, defaults);
     let modelEntry: OpencodeModelSettingsEntry | null = null;
     let modelKey: string | null = null;
@@ -9841,17 +10226,10 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
      */
     const settings = options.modelSettings ?? null;
     if (settings !== null && settings.differentiateModels) {
-      const parent = settings.subagentsInheritParent && entry.parentSessionId !== null
-        ? sessions.get(entry.parentSessionId) ?? null : null;
-      const source = parent ?? entry;
-      const ref = source.observedModel;
+      const ref = (source.sourceEntry ?? entry).observedModel;
       modelKey = ref !== null && ref.provider !== null && ref.model !== null
         ? `${ref.provider}/${ref.model}` : null;
       modelEntry = modelKey === null ? null : settings.models[modelKey] ?? null;
-      if (parent !== null) {
-        sourceRecord = policies.read(policyTarget(parent.sessionId));
-        effective = withDefaults(sourceRecord, defaults);
-      }
       if (modelEntry !== null) {
         const sized = modelEntry.t1Percent !== undefined || modelEntry.t1Tokens !== undefined;
         effective = {
@@ -9887,6 +10265,14 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
     entry.pruneTrigger.applySessionPolicy(overrides);
   };
   const policySetOf = (sessionId: string, draft: unknown): OpencodePolicyView => {
+    const source = policySourceOf(sessionId);
+    if (source.source === 'parent') {
+      return {
+        ...policyViewOf(sessionId),
+        ok: false,
+        reason: "this session inherits the parent session's settings; its own settings are read-only",
+      };
+    }
     const target = policyTarget(sessionId);
     const entry = sessions.get(sessionId);
     const record = isRecord(draft) ? draft : {};
@@ -10056,7 +10442,14 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
         if (pending.length === 0) {
           // Nothing to drain: the release is the eviction, and the event call
           // still lands it before it resolves (ISSUE-379).
-          if (await releaseSession(sessionId)) {
+          const evicted = await releaseSession(sessionId);
+          /**
+           * ISSUE-1319: a deletion invalidates the durable request even when
+           * this mount never opened the session, so `/cremate` cannot restore a
+           * deleted session through its obsolete save.
+           */
+          dropHeldRequest(entry, sessionId);
+          if (evicted) {
             journal('session-evicted', { sessionId, reason: 'session.deleted' });
           }
           return;
@@ -10070,7 +10463,10 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
          */
         const eviction = (async (): Promise<void> => {
           await drainSessionInFlight(sessionId, work);
-          if (await releaseSession(sessionId)) {
+          const evicted = await releaseSession(sessionId);
+          // ISSUE-1319: the save goes with the eviction, cold or open.
+          dropHeldRequest(entry, sessionId);
+          if (evicted) {
             journal('session-evicted', { sessionId, reason: 'session.deleted' });
           }
         })();

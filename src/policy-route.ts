@@ -356,7 +356,11 @@ function coldTriggerViewOf(host: PolicyRouteHost, policy: SessionPolicy,
   // A null bar is the stored-ratio case (the client shows that ratio verbatim);
   // the fallback keeps every other configured/default bar as before.
   const thresholdTokens = bar ?? t1BarTokensOf(policy, windowTokens, host.config, defaultsInForce);
-  const target = t1TargetOf(null, thresholdTokens, windowTokens);
+  // ISSUE-1438: the cold target names the same tier line the latch would hold,
+  // so an exact-on-line growth point moves one token over here as it does live.
+  const tierLineTokens = effectiveSessionPolicy(policy, windowTokens, host.config,
+    defaultsInForce).t3Tokens;
+  const target = t1TargetOf(null, thresholdTokens, windowTokens, tierLineTokens);
   return {
     rebuildBaseline: false,
     baselineTokens: null,

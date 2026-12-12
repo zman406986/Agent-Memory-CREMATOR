@@ -134,6 +134,14 @@ export interface DshToolHost {
  */
 export interface DshToolSources {
   readonly recall: (id: RecallId, context?: unknown) => Promise<RecallRecord>;
+  /**
+   * The durable record that proves this id's span is covered, or null when no
+   * record does (ISSUE-1315, ADR-0095 decision 7). Read after the recall
+   * resolved, and fail-open: a source that cannot answer leaves the recall
+   * answer as it always was, because a coverage annotation must never turn a
+   * stored copy into the one `no stored copy` line.
+   */
+  readonly covering?: (id: RecallId, context?: unknown) => DshRecallCovering | null;
   readonly forget?: (request: ForgetRequest, context?: unknown) => Promise<DshForgetValue>;
 }
 
@@ -162,12 +170,32 @@ export type DshRecallEncoding = 'utf-8' | 'base64';
  * body when the record has exactly one part that is UTF-8 text and is `null`
  * otherwise, so nothing returned ever claims bytes no single part held
  * (ADR-0003), and no decoding ever spends a stored copy (ISSUE-1240).
+ * `covering` names the durable fold or summary that has since shadowed the
+ * unit's span (ISSUE-1315). It is absent when no record proves coverage, so an
+ * uncovered answer is the same object it always was, and it is an annotation
+ * beside the bytes, never a replacement for them.
  */
 export interface DshRecallOutput {
   readonly recallId: RecallId;
   readonly text: string | null;
   readonly byteLength: number;
   readonly parts: readonly DshRecallPart[];
+  readonly covering?: DshRecallCovering;
+}
+
+/**
+ * The durable record that proves a recalled unit's span is covered, or the
+ * answer that no record does (ADR-0095 decision 7). The kind names which rung
+ * of the ladder shadowed the span, and `recordId` is the id the covering record
+ * itself carries: a tier-2 fold's compaction id, or the part of the
+ * `cremator-summary` replacement a tier-3 summary wrote. A covered recall still
+ * answers its archived bytes byte-exact; coverage only narrows the
+ * restorability guarantee, so the notice is an annotation and never replaces
+ * the bytes (ADR-0012 decision 2).
+ */
+export interface DshRecallCovering {
+  readonly kind: 'tier-2 fold' | 'tier-3 summary';
+  readonly recordId: string;
 }
 
 /** The one strict UTF-8 reader: it throws instead of substituting a character. */
@@ -196,8 +224,14 @@ function restoredText(bytes: Uint8Array): { readonly encoding: DshRecallEncoding
  * UTF-8 is read strictly and any other bytes are carried as base64, so a model
  * never reads a replacement character and never loses a stored copy
  * (ISSUE-1240).
+ *
+ * `covering` is the caller's durable proof, or null for an uncovered recall
+ * (ISSUE-1315, ADR-0095 decision 7). It rides the answer as a field and never
+ * changes the restored bytes or their encoding, and a null proof adds no field
+ * at all, so an uncovered recall answers exactly what it answered before.
  */
-export function recallText(record: RecallRecord, expected: RecallId): DshRecallOutput {
+export function recallText(record: RecallRecord, expected: RecallId,
+  covering: DshRecallCovering | null = null): DshRecallOutput {
   const manifestSha = sha256Sync(canonicalManifestBytes(record.manifest));
   if (record.id !== expected || record.id !== `recall:sha256:${manifestSha}`
     || record.manifestSha256 !== manifestSha) {
@@ -211,7 +245,8 @@ export function recallText(record: RecallRecord, expected: RecallId): DshRecallO
   const single = parts.length === 1 ? parts[0] : undefined;
   const only = single !== undefined && single.encoding === 'utf-8' ? single.text : undefined;
   return { recallId: record.id, text: only ?? null,
-    byteLength: parts.reduce((sum, part) => sum + part.byteLength, 0), parts };
+    byteLength: parts.reduce((sum, part) => sum + part.byteLength, 0), parts,
+    ...(covering === null ? {} : { covering }) };
 }
 
 /**
@@ -253,7 +288,17 @@ export function createDshRecallTool(sources: DshToolSources): DshToolRegistratio
     execute: async (args, context) => {
       try {
         const id = recallIdArg(args);
-        return recallText(await sources.recall(id, context), id);
+        const record = await sources.recall(id, context);
+        // ISSUE-1315: coverage is an annotation, so its read is fail-open. A
+        // source that throws or names no record leaves the answer exactly as it
+        // was before this leg existed (ADR-0095 decision 7).
+        let covering: DshRecallCovering | null = null;
+        try {
+          covering = sources.covering?.(id, context) ?? null;
+        } catch {
+          covering = null;
+        }
+        return recallText(record, id, covering);
       } catch {
         // ADR-0084 decision 4: every failure of the read — an invalid id, an
         // unknown id, a missing blob, a missing ledger directory, a failed

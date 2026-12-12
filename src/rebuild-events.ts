@@ -152,6 +152,7 @@ export type RebuildRow =
       readonly step: number;
       readonly message: RebuildMessage;
       readonly stream: readonly [];
+      readonly crematorCopy: true;
     };
     readonly surfaceOp: 'append';
     readonly sourceEventSeqs: readonly [];
@@ -168,6 +169,7 @@ export type RebuildRow =
       readonly callId: string;
       readonly name: string;
       readonly arguments: string;
+      readonly crematorCopy: true;
     };
     readonly surfaceOp: null;
     readonly sourceEventSeqs: readonly [];
@@ -184,6 +186,7 @@ export type RebuildRow =
       readonly message: RebuildMessage;
       readonly error?: unknown;
       readonly meta?: unknown;
+      readonly crematorCopy: true;
     };
     readonly surfaceOp: 'append';
     readonly sourceEventSeqs: readonly [];
@@ -210,6 +213,7 @@ export type RebuildRow =
       readonly message: RebuildMessage;
       /** The developer copy keeps its own `headerSeq`. */
       readonly headerSeq?: number;
+      readonly crematorCopy: true;
     };
     readonly surfaceOp: 'append';
     readonly sourceEventSeqs: readonly [];
@@ -360,7 +364,7 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
       };
       rows.push({
         kind: 'assistant-copy', type: 'assistant/message',
-        data: { turn: input.turn, step: input.step, message, stream: [] },
+        data: { turn: input.turn, step: input.step, message, stream: [], crematorCopy: true },
         surfaceOp: 'append', sourceEventSeqs: [], ownSources: [],
       });
       for (const block of message.content) {
@@ -380,7 +384,8 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
         kind: 'call-copy', type: 'tool/call',
         // Equal to its block: the row repeats the name and arguments the copied
         // message advertises, marker included.
-        data: { turn: input.turn, step: input.step, callId: copy.callId, ...callFactsOf(block) },
+        data: { turn: input.turn, step: input.step, callId: copy.callId,
+          ...callFactsOf(block), crematorCopy: true },
         surfaceOp: null, sourceEventSeqs: [], ownSources: [],
       });
       rowByCallId.set(copy.callId, rows.length - 1);
@@ -402,6 +407,7 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
           message: { ...origin.message, id: input.newMessageId() },
           ...(origin.error === undefined ? {} : { error: origin.error }),
           ...(origin.meta === undefined ? {} : { meta: origin.meta }),
+          crematorCopy: true,
         },
         surfaceOp: 'append', sourceEventSeqs: [], ownSources: [callRow],
       });
@@ -418,7 +424,7 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
       // `{ message }` wrapper.
       rows.push({
         kind: 'message-copy', type: 'user/message',
-        data: message,
+        data: { ...message, source: { ...message.source, crematorCopy: true } },
         surfaceOp: 'append', sourceEventSeqs: [], ownSources: [],
       });
       continue;
@@ -429,6 +435,7 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
         turn: input.turn, step: input.step, message,
         ...(origin.type === 'developer/message' && origin.headerSeq !== undefined
           ? { headerSeq: origin.headerSeq } : {}),
+        crematorCopy: true,
       },
       surfaceOp: 'append', sourceEventSeqs: [], ownSources: [],
     });

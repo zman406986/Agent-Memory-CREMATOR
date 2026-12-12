@@ -9,6 +9,7 @@
 import { renderFoldedContext } from '@cremator/core';
 import type { FoldItem } from '@cremator/core';
 import { resolvedOriginSeq } from './rebuild-plan.js';
+import { isReceiptShapeText } from './receipt-shape.js';
 import type { TieredCutSession } from './tiered-cut.js';
 
 export interface TieredFoldSession extends TieredCutSession {
@@ -203,13 +204,22 @@ function callIdOfToolResult(
   return null;
 }
 
-function isPrunedReceiptText(text: string): boolean {
-  const trimmed = text.trim();
-  return (
-    trimmed.startsWith('[not retained]')
-    || trimmed.startsWith('[racoons] kept 0 of ')
-    || trimmed.startsWith('[cremator')
-  );
+/**
+ * Whether a result event's whole visible text is the product's receipt rather
+ * than content the model wrote (ADR-0101 decision 4; ISSUE-1323).
+ *
+ * The tombstone text decides: the whole text must be one receipt line
+ * (`./receipt-shape.ts`). A body that merely opens with `[not retained]` is the
+ * owner's file and is carried like any other, and a partial keep is the kept
+ * lines plus the marker, which never matches this shape.
+ *
+ * The event's `surfaceOp` is not read. The host states an append as the string
+ * `'append'` and a replacement as an object, so a check on it would decide
+ * nothing the text does not: a receipt the host appended is still the product's
+ * tombstone, and a replacement that carries content is still content.
+ */
+function isReceiptResultText(text: string): boolean {
+  return isReceiptShapeText(text);
 }
 
 function sourceKindOfUser(
@@ -246,13 +256,17 @@ export function foldItemsOf(
   keptNodeIds?: ReadonlySet<string>,
 ): FoldItem[] {
   const toolResultTextByCallId = new Map<string, string>();
+  // The calls whose live result is the product's receipt, not content.
+  const receiptedCallIds = new Set<string>();
   for (const seq of shadowedSeqs) {
     const ev = session.eventAt?.(seq);
     if (!isRecord(ev) || ev['type'] !== 'tool/result') continue;
     const message = messageOfEvent(session, ev);
     const callId = callIdOfToolResult(ev, message);
     if (callId !== null) {
-      toolResultTextByCallId.set(callId, textOfContent(message?.['content']));
+      const text = textOfContent(message?.['content']);
+      toolResultTextByCallId.set(callId, text);
+      if (isReceiptResultText(text)) receiptedCallIds.add(callId);
     }
   }
 
@@ -362,7 +376,7 @@ export function foldItemsOf(
   function keptResultTextOf(callId: string): string | null {
     if (!isKept('result', callId)) return null;
     const text = toolResultTextByCallId.get(callId) ?? '';
-    return text.trim() !== '' && !isPrunedReceiptText(text) ? text : null;
+    return text.trim() !== '' && !receiptedCallIds.has(callId) ? text : null;
   }
 
   const items: FoldItem[] = [];
@@ -405,7 +419,7 @@ export function foldItemsOf(
             if (
               resultText !== undefined
               && resultText.trim() !== ''
-              && !isPrunedReceiptText(resultText)
+              && !receiptedCallIds.has(callId)
             ) {
               const skillName = (recoveredArgs !== null
                 ? stringField(recoveredArgs, 'name', 'skill')

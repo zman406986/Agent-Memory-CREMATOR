@@ -43,6 +43,14 @@ export type TieredApplyResult =
        * folded chat; null when the caller named no line to count against.
        */
       readonly foldCount: FoldCountRow | null;
+      /**
+       * ISSUE-1447: the depth of the whole chat the splice left, counted on the
+       * counter that priced it - the replacement text plus every row the cut
+       * kept after it. A tier-3 summary takes it on the surface the splice left,
+       * so its card reports the fold card's population and meter. Null on a fold:
+       * its depth is the quote's own chatCount, counted before the write.
+       */
+      readonly chatCount: FoldedChatCount | null;
     }
   | { readonly applied: false };
 
@@ -561,6 +569,7 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     replacementTokenCount: splice.replacementTokenCount,
     racoonsBytes: splice.racoonsBytes,
     foldCount,
+    chatCount: null,
   };
 }
 
@@ -594,20 +603,23 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     return { applied: false };
   }
 
-  const request = buildT3ForkRequest(session as T3SummarySession, cut.prefixSeqs, part, signal);
-  if (request === null) {
+  const built = buildT3ForkRequest(session as T3SummarySession, cut.prefixSeqs, part, signal);
+  if (!built.ok) {
     journal('t3-summary-skipped', {
       sessionId,
       turn,
       step,
       tier: 't3',
       part,
-      reason: 'no-fork-request',
+      reason: built.reason === 'no-header' ? 'no-fork-request' : built.reason,
+      ...(built.reason === 'incomplete-projection'
+        ? { missingSeqs: built.missingSeqs }
+        : {}),
     });
     return { applied: false };
   }
 
-  const result = await runT3Summary(llm, request, part, input.timeoutMs);
+  const result = await runT3Summary(llm, built.request, part, input.timeoutMs);
   journal('t3-compact-ask', {
     sessionId,
     turn,
@@ -677,12 +689,25 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     return { applied: false };
   }
 
+  // ISSUE-1447: the summary card reports the depth of the whole chat the splice
+  // left, on the fold card's population and meter: the summary text the splice
+  // priced, plus every row the cut kept after it, counted on the surface the
+  // splice left. The leading system row and prior summaries stay outside it.
+  const chatCount = countFoldedChat({
+    session,
+    estimateMessage,
+    foldTokens: splice.replacementTokenCount,
+    keptSeqs: cut.tailSeqs,
+  });
+
   journal('t3-summarized', {
     sessionId,
     turn,
     step,
     tier: 't3',
     part,
+    wholeChatTokens: chatCount.tokens,
+    wholeChatTokensSource: chatCount.source,
     priceSeq: splice.priceSeq,
     replacementSeq: splice.replacementSeq,
     lastSeqBeforeBlock: splice.lastSeqBeforeBlock,
@@ -704,6 +729,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     racoonsBytes: splice.racoonsBytes,
     // A tier-3 summary is never the fold whose chat was counted.
     foldCount: null,
+    chatCount,
   };
 }
 
@@ -740,17 +766,17 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
   // baseline (and its scale) untouched. Recorded before this function's round
   // writes, so the persisted marker describes the state it rides with.
   //
-  // ADR-0105 decision 1: the at-line stand-down consumes the reading as its
-  // baseline, so the arm sets the baseline's scale too. Without the tag the arm
-  // a local estimate made would be compared to the first host-billed reading
-  // (test/tiered-compaction.test.ts:448 observed exactly that), which ISSUE-894
-  // forbids: the first host reading re-bases the consumed local baseline
-  // (`forceBaselineForFirstHostReading`) instead of being judged by it.
+  // ADR-0129 decision 3 retired ADR-0105 decision 1's at-line arm, so only a
+  // fire and the baseline step set the baseline's scale. The tag matters because
+  // the baseline a local estimate made would otherwise be compared to the first
+  // host-billed reading (test/tiered-compaction.test.ts:448 observed exactly
+  // that), which ISSUE-894 forbids: the first host reading re-bases the
+  // consumed local baseline (`forceBaselineForFirstHostReading`) instead of
+  // being judged by it.
   // ADR-0108: a probe-supplied reading keeps its own scale here.
   if (reading !== null) {
     if (readingScale === 'host') entry.hostReadingSeen = true;
-    if (decision.fired || decision.reason === 'baseline'
-      || decision.t2Armed === 'tier-line') entry.latchBaselineScale = readingScale;
+    if (decision.fired || decision.reason === 'baseline') entry.latchBaselineScale = readingScale;
   }
 
   // ADR-0104 decision 3: the effective target is the rebuild baseline plus the
@@ -759,7 +785,7 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
   // row below reports it beside the target and the target does not read it.
   const hostPointTokens = input.hostPointTokens ?? null;
   const effectiveTarget = t1TargetOf(latch.lastFireUsage, entry.pruneTrigger.threshold,
-    entry.windowTokens);
+    entry.windowTokens, entry.pruneTrigger.tierLineTokens);
   journal('prune-threshold', {
     sessionId: entry.sessionId,
     estimatedTokens: reading ?? estimate.totalTokens,
@@ -793,9 +819,6 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
     t2Count: tierState.t2Count,
     t1Failed45: tierState.t1Failed45,
     t2Queued: tierState.t2Queued,
-    // ADR-0105 decision 3: the arm is named on the row that carries it; every
-    // other decision leaves the key absent, not false.
-    ...(decision.t2Armed === undefined ? {} : { t2Armed: decision.t2Armed }),
     ...(reading === null ? { deferred: 'awaiting-host-reading' } : {}),
     ...(input.firstHostReading === true ? { firstHostReading: true } : {}),
   });
@@ -811,12 +834,12 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
     // the write a restart restores the pre-excursion snapshot and the next
     // above-bar reading is judged as no-growth instead of a crossing.
     const setsExcursion = decision.reason === 'below-bar' && !latch.belowSinceFire;
-    // ADR-0105 decision 3: the arm is durable before the hijack gate in the
-    // same step. A crash between this write and `consumeT2Queue` restores the
+    // ADR-0105 decision 3's persist-before-the-hijack rule stands: the baseline
+    // and the excursion mark are durable before the hijack gate in the same
+    // step, so a crash between this write and `consumeT2Queue` restores the
     // queue; the stored trigger carries the consumed `lastFireUsage`,
     // `belowSinceFire`, the queue flag and the baseline's scale.
-    const armed = decision.t2Armed === 'tier-line';
-    if ((decision.reason === 'baseline' || setsExcursion || armed) && target !== undefined) {
+    if ((decision.reason === 'baseline' || setsExcursion) && target !== undefined) {
       writePruneRound(
         target,
         entry.pruneRounds,
@@ -1276,8 +1299,17 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     if (applied.applied) {
       const postEstimate = await finishHijackSplice(input, applied, 't3',
         t3Reading, t3Scale);
+      // ISSUE-1447: one press reports one measurement. The card's depth is the
+      // whole chat the summary left, counted on the fold card's population and
+      // meter; its saving is the summary splice's own price. The report's
+      // quote numbers describe a fold that was never written.
+      const summary = written === null || applied.chatCount === null ? written
+        : { ...written,
+            wholeChatTokens: applied.chatCount.tokens,
+            wholeChatTokensSource: applied.chatCount.source,
+            savedTokens: applied.shadowedTokenCount - applied.replacementTokenCount };
       return { tier: 't3', spliced: true, estimate: postEstimate,
-        ...(written === null ? {} : { manual: written }) };
+        ...(summary === null ? {} : { manual: summary }) };
     }
     if (target !== undefined) {
       writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));

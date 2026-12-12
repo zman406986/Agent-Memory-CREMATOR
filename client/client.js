@@ -3505,10 +3505,51 @@
       }
     }
 
+    // ISSUE-1449: a tier-1 rebuild appends a copy of every survivor after the
+    // shadowed boundary, and the chat transcript draws every append-origin
+    // event as a new message. The writer marks each copy; this Definition
+    // claims a marked event exclusively on the chat target and publishes no
+    // node, so the originals stay on screen and the copies do not. It matches
+    // nothing when the marker is absent, and a host without the conversation
+    // service registers nothing.
+    function isCrematorCopy(event) {
+      var data = event && event.data;
+      if (!data || typeof data !== 'object') return false;
+      if (data.crematorCopy === true) return true;
+      var source = data.source;
+      return !!(source && typeof source === 'object' && source.crematorCopy === true);
+    }
+
+    function crematorCopyDefinition() {
+      return {
+        kind: 'cremator-copy',
+        target: 'chat',
+        match: function (event) {
+          if (!isCrematorCopy(event)) return null;
+          return { id: 'cremator-copy', role: 'start', exclusive: true };
+        },
+        start: function () { return null; },
+        update: function (context) { return context.state; },
+        buildViewNode: function () { return null; }
+      };
+    }
+
+    function installCopyHide(ctx) {
+      var conversation = ctx && ctx.uiConversation;
+      if (!conversation || !conversation.events
+        || typeof conversation.events.register !== 'function') return;
+      try {
+        conversation.events.register(crematorCopyDefinition());
+      } catch (error) {
+        warnOnce(error);
+      }
+    }
+
     function apply(ctx) {
       try {
         // ISSUE-1302: one context variable, shared with the dock that reads it.
         pluginCtx = ctx;
+        installCopyHide(ctx);
         var hasSlots = !!(ctx && ctx.slots);
         try {
           if (typeof console !== 'undefined' && console && typeof console.info === 'function') {
@@ -3555,7 +3596,7 @@
       }
     }
 
-    return { inject: ['slots', 'remote.commands'], apply: apply };
+    return { inject: ['slots', 'remote.commands', 'uiConversation'], apply: apply };
   }
 
   try {

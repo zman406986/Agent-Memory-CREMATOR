@@ -15,7 +15,9 @@
  *
  * The byte figure a pass reports is the sum of whole-unit lengths, so a removal
  * that drops only part of a unit overstates the bytes it freed. The label
- * therefore prints the byte figure as approximate (`~`), never exact.
+ * therefore prints the byte figure as approximate (`~`), and a pass that kept
+ * part of a unit prints that unit's kept and dropped line counts instead of its
+ * size (ISSUE-1361).
  */
 
 'use strict';
@@ -118,19 +120,27 @@ function formatBytes(bytes) {
 }
 
 /**
- * `1 unit · ~1.5 KB` — the units a pass removed and its approximate byte size.
- * The tilde is deliberate: the reported bytes sum whole-unit lengths, so a
- * partial removal overstates what actually left the prompt.
+ * `1 unit · ~1.5 KB` — the units a pass removed and its approximate byte size —
+ * or, when the pass kept part of a unit, `1 unit · kept 40 of 3000 lines (2960
+ * dropped)`. The tilde is deliberate: the reported bytes sum whole-unit lengths,
+ * so the line counts, not the unit's size, say what a partial keep let go
+ * (ISSUE-1361).
  */
 function passLabel(pass) {
   const source = isObject(pass) ? pass : {};
   const removals = typeof source.removals === 'number' && Number.isFinite(source.removals) && source.removals > 0
     ? Math.floor(source.removals)
     : 0;
-  const bytes = typeof source.bytes === 'number' && Number.isFinite(source.bytes) && source.bytes > 0
-    ? source.bytes
-    : 0;
-  return `${removals} ${removals === 1 ? 'unit' : 'units'} · ~${formatBytes(bytes)}`;
+  const bytes = count(source.bytes);
+  const keptLines = Math.floor(count(source.keptLines));
+  const droppedLines = Math.floor(count(source.droppedLines));
+  const head = `${removals} ${removals === 1 ? 'unit' : 'units'}`;
+  if (droppedLines > 0) {
+    const bytesPart = bytes > 0 ? ` · ~${formatBytes(bytes)}` : '';
+    const linesPart = `kept ${keptLines} of ${keptLines + droppedLines} lines (${droppedLines} dropped)`;
+    return `${head}${bytesPart} · ${linesPart}`;
+  }
+  return `${head} · ~${formatBytes(bytes)}`;
 }
 
 /**

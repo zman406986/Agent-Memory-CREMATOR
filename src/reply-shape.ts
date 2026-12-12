@@ -66,10 +66,13 @@ export function replyShapeOf(text: string): ReplyShapeFields {
     // The probe reads the reader's own line units (ISSUE-803): blanks dropped,
     // the one trailing anchor echo skipped, and a line holding several joined
     // objects split into its objects — a reply the reader reads names itself
-    // `jsonl`, never `unparsable`. `replyLines` above stays the raw non-blank
+    // `jsonl`, never `unparsable`. A reply that echoes only the anchor leaves
+    // zero units: `every` over none would be vacuously true, so the empty read
+    // names itself `unparsable` — the same text the reader refuses
+    // `answer-unreadable` (V-01). `replyLines` above stays the raw non-blank
     // count the journal always recorded.
     const read = jsonl20AnswerLinesOf(text).map(line => parsesAsObjectLine(line));
-    shape = read.every(entry => entry) ? 'jsonl'
+    shape = read.length > 0 && read.every(entry => entry) ? 'jsonl'
       : read.some(entry => entry) ? 'prose-mixed'
       : 'unparsable';
   }
