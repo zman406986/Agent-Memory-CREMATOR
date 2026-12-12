@@ -30,6 +30,7 @@
  */
 import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   EffectiveSessionPolicy, ModelSettings, SessionDefaults, SessionPolicy, SessionPolicyConfigView,
   SettingsLayer, SettingsLayers, StoredSessionDefaults,
@@ -144,6 +145,14 @@ export interface PolicyRouteHost {
    */
   resolveWindowTokens?(sessionId: string): Promise<number | null>;
   readPolicy(sessionId: string): SessionPolicy;
+  /**
+   * ISSUE-1379 / S-4: the session's own settings as the window in force allows
+   * them. An invalid value resets alone; absent means the host offers no repair
+   * and `readPolicy` answers as stored.
+   */
+  readPolicyForWindow?(sessionId: string, windowTokens: number | null): SessionPolicy;
+  /** Reset words waiting for this session; consumed by the popover's open. */
+  settingsResets?(sessionId: string, consume: boolean): readonly string[];
   /** `null` removes `policy.json`. */
   savePolicy(sessionId: string, policy: SessionPolicy | null): void;
   /**
@@ -165,6 +174,12 @@ export interface PolicyRouteHost {
    * object is the cleared record: no field is a default (ISSUE-1260).
    */
   saveDefaults?(defaults: StoredSessionDefaults): Promise<void>;
+  /**
+   * ISSUE-1381: reset the row's invalid fields before the page draws them, and
+   * answer the plain words for what was reset. Absent means the host takes no
+   * such write; the page then names the refused field without resetting it.
+   */
+  repairDefaults?(): Promise<readonly string[]>;
   /**
    * ISSUE-1375 / ADR-0140: the per-model record in force. The mount reads its
    * config row's live `modelSettings` reference, so a save made one moment ago
@@ -207,6 +222,23 @@ function errorResponse(message: string, status = 400): Response {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * ISSUE-1395 / ISSUE-1400: a write that changes the rules a live session reads
+ * applies them now, not at the next boundary. A session-scoped write re-applies
+ * that one session; a record every session reads (the all-sessions defaults,
+ * the per-model record) re-applies every live session, because any of them may
+ * resolve a field from it. The latch keeps its counters and baseline: only the
+ * rules are replaced. Absent when no entry is live (a stub host).
+ */
+function applyRulesToLive(host: PolicyRouteHost, sessionId: string | null): void {
+  if (host.applyPolicyNow === undefined) return;
+  if (sessionId !== null) {
+    host.applyPolicyNow(sessionId);
+    return;
+  }
+  for (const id of host.sessions.keys()) host.applyPolicyNow(id);
 }
 
 function sessionIdOf(request: Request): string | null {
@@ -386,10 +418,15 @@ function inheritedParentOf(host: PolicyRouteHost, sessionId: string,
 
 async function policyView(host: PolicyRouteHost, sessionId: string,
   listModels = false): Promise<unknown> {
-  const policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
+  let policy = host.storageRoot === null ? {} : host.readPolicy(sessionId);
   const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
   const entry = host.sessions.get(sessionId);
   const windowTokens = await windowOf(host, sessionId);
+  // The window is known now, so the session's own file can be read against it:
+  // a value that no longer fits resets alone, before any layer reads it.
+  if (host.readPolicyForWindow !== undefined && host.storageRoot !== null) {
+    policy = host.readPolicyForWindow(sessionId, windowTokens);
+  }
   const record = host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS;
   const modelKey = modelKeyOf(entry);
   // ISSUE-1375 / ADR-0140 decision 6: with the override on and a parent named,
@@ -478,6 +515,9 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     settingsSource: source,
     settingsLayer: layers.layer,
     settingsStatus: settingsStatusOf(source, layers, sizeRefused),
+    // ISSUE-1379 / S-4: what a load reset, in plain words. The first open after
+    // a reset is the read that consumes them (the host clears the queue then).
+    resets: host.settingsResets?.(sessionId, listModels) ?? [],
   };
 }
 
@@ -564,6 +604,10 @@ export function settingsStatusOf(source: 'session' | 'parent',
  * rather than a percentage no session would run at.
  */
 async function defaultsView(host: PolicyRouteHost, listModels = false): Promise<unknown> {
+  // ISSUE-1381: a value hand-edited out of range is reset to its default before
+  // the page reads the row, so the page and the next boundary agree. Only the
+  // invalid field is removed; every valid default stays.
+  const resets = host.repairDefaults === undefined ? [] : await host.repairDefaults();
   const defaultsInForce = host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS;
   const windowTokens = host.configWindowTokens;
   return {
@@ -578,6 +622,7 @@ async function defaultsView(host: PolicyRouteHost, listModels = false): Promise<
     // copy.
     modelSettings: host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS,
     modelKeys: await modelKeysOf(host, listModels),
+    resets,
   };
 }
 
@@ -680,11 +725,15 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     if (clear === undefined) {
       return errorResponse('this host cannot store the all-sessions defaults');
     }
+    const beforeDefaults = storedDefaultsOf(host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS);
     try {
       await clear({});
     } catch (error) {
       return errorResponse(messageOf(error));
     }
+    // ISSUE-1395 / ISSUE-1400: a live session that read a field from the record
+    // that just went away resolves it again now, not at the next boundary.
+    if (Object.keys(beforeDefaults).length > 0) applyRulesToLive(host, null);
     return jsonResponse(await defaultsView(host));
   }
   /**
@@ -702,6 +751,7 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     }
     const save = host.saveModelSettings;
     if (save === undefined) return errorResponse('this host cannot store the per-model settings');
+    const beforeModelSettings = host.readModelSettings?.() ?? EMPTY_MODEL_SETTINGS;
     const dropped: string[] = [];
     const record = readModelSettings(body['modelSettings'], field => dropped.push(field));
     if (dropped.length > 0) {
@@ -712,6 +762,10 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
     } catch (error) {
       return errorResponse(messageOf(error));
     }
+    // ISSUE-1395 / ISSUE-1400: the record applies to a model, not a session, so
+    // every live session re-resolves its rules from it at the save. An
+    // unchanged record is left alone: nothing is re-read and nothing re-arms.
+    if (!isDeepStrictEqual(beforeModelSettings, record)) applyRulesToLive(host, null);
     // The answer is the GET view, so the page repaints the record it just
     // wrote and re-asks the host's model list (ADR-0140 decision 8's save
     // moment). A session named answers that session's view, the shape the
@@ -741,9 +795,16 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
       if (Object.keys(body).length !== 1) {
         return errorResponse('reset cannot be combined with other fields');
       }
-      const refused = await writeUnderSessionLock(storageRoot, sessionId,
-        () => { host.savePolicy(sessionId, null); });
+      let beforePolicy: SessionPolicy = {};
+      const refused = await writeUnderSessionLock(storageRoot, sessionId, () => {
+        beforePolicy = host.readPolicy(sessionId);
+        host.savePolicy(sessionId, null);
+      });
       if (refused !== null) return refused;
+      // ISSUE-1395 / ISSUE-1400: the popover's Reset changes the rules a live
+      // latch reads, so the latch takes the cleared record now. An already
+      // empty record is not a change and is not re-applied.
+      if (!isEmptySessionPolicy(beforePolicy)) applyRulesToLive(host, sessionId);
       return jsonResponse(await policyView(host, sessionId));
     }
     // ISSUE-1201: copy this session's effective numbers into the plugin's own
@@ -761,6 +822,7 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
       if (save === undefined) {
         return errorResponse('this host cannot store the all-sessions defaults');
       }
+      const beforeDefaults = storedDefaultsOf(host.readDefaults?.() ?? EMPTY_SESSION_DEFAULTS);
       const current = await policyView(host, sessionId) as { effective: EffectiveSessionPolicy };
       const values = sessionDefaultsFromEffective(current.effective);
       try {
@@ -770,6 +832,10 @@ export async function handlePolicyRequest(host: PolicyRouteHost,
         // here is the host's reason alone; two prefixes read as one stutter.
         return errorResponse(messageOf(error));
       }
+      // ISSUE-1395 / ISSUE-1400: every session with no saved field of its own
+      // reads the record this item just wrote, so every live latch takes it now.
+      // A copy that changed nothing leaves every latch exactly as it was.
+      if (!isDeepStrictEqual(beforeDefaults, values)) applyRulesToLive(host, null);
       const view = await policyView(host, sessionId) as Record<string, unknown>;
       return jsonResponse({ ...view, savedAsDefault: values });
     }

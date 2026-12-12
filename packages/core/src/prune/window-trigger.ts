@@ -222,6 +222,11 @@ export interface TierDecision {
     | 'invalid-reading'
     | 'baseline'
     | 'below-bar'
+    /**
+     * ISSUE-1358: a stop that stands no queue. A reading the armed hold meets
+     * at a stop answers `queued-tier-2` instead, so the row cannot hide the
+     * pending fold behind a bare stand-down.
+     */
     | 'stood-down'
     | 'no-growth'
     | 't1'
@@ -229,7 +234,8 @@ export interface TierDecision {
     /**
      * ADR-0129: the option is on and the queued tier 2 stands, so this reading
      * fires no automatic tier 1. The context rolls to the host compaction
-     * point, where the hijack runs the fold.
+     * point, where the hijack runs the fold. ISSUE-1358: every stop a held
+     * reading meets answers this name, not `stood-down`.
      */
     | 'queued-tier-2';
   /**
@@ -600,8 +606,8 @@ export class PruneWindowTrigger {
   /**
    * ADR-0129: the option in force for this session — "stop auto trigger if
    * nearing compaction". On by default. The mount reports it, and the trigger
-   * reads it at one place: an observation that would fire tier 1 while a queued
-   * tier 2 stands answers `queued-tier-2` instead.
+   * reads it at one place: an observation the hold meets at a fire or stand-down
+   * point answers `queued-tier-2` instead.
    */
   get stopAutoTriggerNearCompaction(): boolean {
     return this.policyStopAutoNearCompaction;
@@ -993,9 +999,32 @@ export class PruneWindowTrigger {
     const billed = options.billed ?? true;
     const armable = billed || options.armFromEstimate !== false;
     if (!validReading(reading)) return { fired: false, tier: null, reason: 'invalid-reading' };
+    /**
+     * ADR-0129: the option, and the queued tier 2, hold the automatic tier-1
+     * trigger. The hold is read at every exit that would otherwise stand the
+     * reading down: with the queue armed the row names the hold, so a reader can
+     * tell it from the stops that stand no queue; with no queue the stop keeps
+     * its own name. No tier counter moves and the baseline stays where the pass
+     * left it, so nothing has to be undone when the fold writes its own
+     * post-splice baseline. A manual press does not pass through here: it runs a
+     * pass because a person asked for one, not because a reading crossed a line.
+     * ISSUE-1358: near the compaction point the truth is both that tier 1 stands
+     * down and that the fold is pending; `queued-tier-2` is the row's name for
+     * that state.
+     */
+    const foldHoldsFire = this.policyStopAutoNearCompaction
+      && (this.t2Queued || this.t3Pending);
     // A session policy can stop automatic passes without touching the latch:
     // no observation is recorded, so re-enabling resumes from the same baseline.
-    if (!this.policyEnabled) return { fired: false, tier: null, reason: 'stood-down' };
+    // ISSUE-1358: a stored queue still names the fold; only its absence keeps
+    // the bare stand-down.
+    if (!this.policyEnabled) {
+      return {
+        fired: false,
+        tier: null,
+        reason: foldHoldsFire ? 'queued-tier-2' : 'stood-down',
+      };
+    }
     // ADR-0130: with no window, the configured fallback bar measures the growth
     // fire; a known window or an explicit bar is unchanged.
     const configuredBar = this.effectiveBar;
@@ -1102,18 +1131,6 @@ export class PruneWindowTrigger {
      */
     const bar = configuredBar;
 
-    /**
-     * ADR-0129: the option, and the queued tier 2, hold the automatic tier-1
-     * trigger. The hold is read at every exit that would fire, not at the top:
-     * every stand-down below keeps its own name and its own reason, and the hold
-     * names itself only where this reading really would have fired. No tier
-     * counter moves and the baseline stays where the pass left it, so nothing has
-     * to be undone when the fold writes its own post-splice baseline. A manual
-     * press does not pass through here: it runs a pass because a person asked
-     * for one, not because a reading crossed a line.
-     */
-    const foldHoldsFire = this.policyStopAutoNearCompaction
-      && (this.t2Queued || this.t3Pending);
     /**
      * Owner ruling 2026-12-12: the skip line stands a reading down only while a
      * known host point is still ahead of it. A mount that names no point cannot
@@ -1326,7 +1343,12 @@ export class PruneWindowTrigger {
         // must take.
         && (stopLine === null || reading < stopLine || this.hostPointReached(reading, billed));
       if (!latchGrowth && this.lastFireUsage !== null) {
-        return { fired: false, tier: null, reason: 'stood-down' };
+        // ISSUE-1358: the row names the armed hold, not the stop it met.
+        return {
+          fired: false,
+          tier: null,
+          reason: foldHoldsFire ? 'queued-tier-2' : 'stood-down',
+        };
       }
     }
 
@@ -1352,7 +1374,8 @@ export class PruneWindowTrigger {
     // before a baseline exists. Every later boundary measures growth from one.
     if (stopLine !== null && reading >= stopLine
       && (this.lastFireUsage === null || !this.hostPointReached(reading, billed))) {
-      return { fired: false, tier: null, reason: 'stood-down' };
+      // ISSUE-1358: the skip line's row names the armed hold.
+      return { fired: false, tier: null, reason: foldHoldsFire ? 'queued-tier-2' : 'stood-down' };
     }
     /*
      * The post-pass stop reads the ARM the pass result stamped, not the live
@@ -1368,7 +1391,9 @@ export class PruneWindowTrigger {
      * against a 100,001 line, target 172,507, stood down from 17:18:43 on).
      */
     if (this.t1Held) {
-      return { fired: false, tier: null, reason: 'stood-down' };
+      // ISSUE-1358: the post-pass stop is the hold's own cause, so the row
+      // names the hold rather than the bare stand-down while the queue is armed.
+      return { fired: false, tier: null, reason: foldHoldsFire ? 'queued-tier-2' : 'stood-down' };
     }
     // ISSUE-1436: at or over the skip line the capped target sits below the last
     // fire, so it cannot measure growth. The uncapped bar does: after a fire at

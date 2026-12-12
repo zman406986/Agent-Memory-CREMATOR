@@ -116,6 +116,13 @@ export const CREMATOR_JOURNAL_KINDS = [
   'rebuild-applied', 'rebuild-withheld', 'rebuild-refused', 'rebuild-skipped',
   'rebuild-no-plan', 'rebuild-repaired', 'rebuild-abandoned', 'rebuild-hook-missing',
   'rebuild-request-failed',
+  // ISSUE-1376: a fold that landed spent the batch the forced tier-1 pass of the
+  // same boundary left in the hand-off. The fold's one replacement covers the
+  // span those verdicts stood in, so the block they planned would replace the
+  // fold's own row and copy every row after it back as a new node. One line per
+  // fold that had a batch to spend, naming `verdicts` and `removedUnits`; the
+  // map entry and the durable fact both go, so a reopen cannot re-arm it.
+  'rebuild-fold-spent',
   // the open's backfill of the engine's `prepared` row (ISSUE-817). A block
   // that landed before ISSUE-812 left its applied intent with the ledger's bare
   // row only, and every later pass stood down as `recovery-pending`.

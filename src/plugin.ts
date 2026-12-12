@@ -96,10 +96,11 @@ import { PruneWindowTrigger, resolveContextWindowTokens,
 import { applyPrunePass } from './prune-apply.js';
 import { EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, MODEL_SETTINGS_CONFIG_KEY,
   SESSION_DEFAULTS_CONFIG_KEY, SessionPolicyStore, SessionPolicyUnavailable,
-  boundarySettingsOf, modelEntryOf, readModelSettings, readSessionDefaults,
-  settingsLayerOf } from './session-policy.js';
+  boundarySettingsOf, isEmptySessionPolicy, modelEntryOf, readModelSettings,
+  readSessionDefaults, repairSessionDefaults, repairSessionPolicyForWindow, settingsLayerOf
+  } from './session-policy.js';
 import { racoonsConfigSchema } from './config-schema.js';
-import type { ModelSettings, SessionDefaults, SessionPolicy, StoredSessionDefaults }
+import type { ModelSettings, PolicyReset, SessionDefaults, SessionPolicy, StoredSessionDefaults }
   from './session-policy.js';
 import {
   STORAGE_OPEN_ATTEMPTS, defaultStorageRoot, normalizeMountRoot, openLedger,
@@ -1281,6 +1282,13 @@ export interface RacoonsMount {
    * "no location".
    */
   readSessionPolicy(sessionId: string): SessionPolicy;
+  /**
+   * ISSUE-1379 / S-4: the same read, with a value that no longer fits the window
+   * reset to its default first. Only the invalid field is removed.
+   */
+  readSessionPolicyForWindow(sessionId: string, windowTokens: number | null): SessionPolicy;
+  /** Reset words waiting for this session; `consume` clears them. */
+  settingsResetsFor(sessionId: string, consume: boolean): readonly string[];
   /**
    * Persist one session's overrides atomically, or remove `policy.json` when
    * `null` is passed. A memory-only mount throws `SessionPolicyUnavailable`.
@@ -3277,6 +3285,54 @@ export function createRacoonsMount(options: {
     else policyStore.write(storage.root, sessionId, policy);
   }
   /**
+   * ISSUE-1379 / ISSUE-1381 / S-4 owner ruling: a stored setting that is no
+   * longer valid for the window in force is reset to its default, alone. The
+   * reset is written back so the next read agrees, and the plain words wait for
+   * the first popover open (the route consumes them there). A valid value is
+   * never touched.
+   */
+  const pendingSettingsResets = new Map<string, string[]>();
+  function noteSettingsReset(sessionId: string, resets: readonly PolicyReset[]): void {
+    if (resets.length === 0) return;
+    let queued = pendingSettingsResets.get(sessionId);
+    if (queued === undefined) {
+      queued = [];
+      pendingSettingsResets.set(sessionId, queued);
+    }
+    for (const reset of resets) {
+      if (!queued.includes(reset.message)) queued.push(reset.message);
+    }
+  }
+  function settingsResetsFor(sessionId: string, consume: boolean): readonly string[] {
+    const queued = pendingSettingsResets.get(sessionId) ?? [];
+    if (consume && queued.length > 0) pendingSettingsResets.delete(sessionId);
+    return [...queued];
+  }
+  /**
+   * Read one session's overrides as the window in force allows them. A stale
+   * share below 10% or a bar above/below the window is reset on its own; every
+   * other value in the same file stays in force (ISSUE-1379, S-4). A read-only
+   * failure keeps the stored policy rather than inventing a reset.
+   */
+  function readSessionPolicyForWindow(sessionId: string,
+    windowTokens: number | null): SessionPolicy {
+    if (storage.root === undefined) throw new SessionPolicyUnavailable();
+    const stored = policyStore.readDetailed(storage.root, sessionId);
+    const repaired = repairSessionPolicyForWindow(stored.policy, windowTokens);
+    const resets = [...stored.resets, ...repaired.resets];
+    if (resets.length === 0) return repaired.policy;
+    noteSettingsReset(sessionId, resets);
+    try {
+      if (isEmptySessionPolicy(repaired.policy)) writeSessionPolicy(sessionId, null);
+      else writeSessionPolicy(sessionId, repaired.policy);
+    } catch (error) {
+      // The reset still answers this boundary; a file that cannot be rewritten
+      // is named and retried at the next read, never turned into a crash.
+      safeWarn(`could not write reset settings for ${sessionId}: ${messageOf(error)}`);
+    }
+    return repaired.policy;
+  }
+  /**
    * Apply one session's stored overrides to the latch for the boundary that is
    * about to run (ISSUE-886). Called AFTER the window refresh, so a ratio is
    * computed against the window in force and a model switch moves the bar
@@ -3325,7 +3381,7 @@ export function createRacoonsMount(options: {
         policy: readSessionPolicy(parentId), modelKey: modelKeyOf(parentId) };
       entry.pruneTrigger.applySessionPolicy(boundarySettingsOf({
         session: {
-          policy: readSessionPolicy(entry.sessionId),
+          policy: readSessionPolicyForWindow(entry.sessionId, entry.windowTokens),
           modelKey: entry.windowProvider !== null && entry.windowModel !== null
             ? `${entry.windowProvider}/${entry.windowModel}` : null,
         },
@@ -5617,6 +5673,33 @@ const hijackLockJournaled = new Map<string, number>();
   }
 
 /**
+ * ISSUE-1376 (owner ruling, 2026-12-09): a fold lands as one replacement
+ * message, not a reprint of every rebuilt row.
+ *
+ * The forced tier-1 pass a fold runs first (ADR-0100, ISSUE-1301) leaves its
+ * judged verdicts in the hand-off, and the `agent/request` listener writes the
+ * block those verdicts plan at the very request this fold's step then sends —
+ * against the surface the fold has just replaced. Its receipt would span the
+ * fold's own row and every copy after it would print again as a new node. The
+ * fold's one replacement already covers the whole span those units stood in,
+ * so the batch is spent here: gone from the map, and cleared from the durable
+ * fact with the same unit ids so a reopen cannot re-arm it (ISSUE-771).
+ */
+function spendFoldedHandoff(sessionId: string,
+  target: ResolvedRacoonsStorage | undefined): void {
+  const pending = options.rebuildHandoffs?.get(sessionId);
+  if (pending === undefined) return;
+  options.rebuildHandoffs?.delete(sessionId);
+  if (target !== undefined) {
+    clearRebuildHandoff(target, sessionId,
+      [...pending.verdicts.map(verdict => verdict.unitId), ...pending.removedUnits.keys()],
+      journal);
+  }
+  journal('rebuild-fold-spent', { sessionId,
+    verdicts: pending.verdicts.length, removedUnits: pending.removedUnits.size });
+}
+
+/**
  * ADR-0122 / ISSUE-1301: one tier-2 fold for the popover's `T2 cremate now`
  * item. The command's marker turn is the open turn the splice needs, so the
  * fold runs here exactly as the hijack's does, and since the owner's
@@ -5691,6 +5774,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const report = outcome.manual;
       if (report === undefined) return result;
       if (report.written) {
+        // ISSUE-1376: the fold's one replacement is the whole write this step
+        // makes; the batch the forced pass judged is spent with it.
+        spendFoldedHandoff(entry.sessionId, targets.get(entry.sessionId));
         // ISSUE-1310 (owner ruling, 2026-12-09): the depth of the whole chat
         // is counted when the fold is priced — the fold text plus the kept
         // tail, on the counter that priced the fold — so the card waits for
@@ -7097,6 +7183,10 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
             ...(signal === undefined ? {} : { signal }),
           });
           if (outcome.spliced) {
+            // ISSUE-1376: a spliced span is one replacement message, and the
+            // batch the forced pass judged stands inside it; spending it here
+            // keeps the request this step sends from reprinting the rows.
+            spendFoldedHandoff(entry.sessionId, targets.get(entry.sessionId));
             tieredSplicedSteps.set(session.id, stepKey);
             estimate = outcome.estimate;
           }
@@ -7816,7 +7906,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     // never a value copied when a caller registered its route.
     get configWindowTokens(): number | null { return config.contextWindowTokens; },
     syncTranscript, observe, requestPrune,
-    readSessionPolicy, writeSessionPolicy, readDefaults, readModelSettings: readModelSettingsRecord,
+    readSessionPolicy, readSessionPolicyForWindow, writeSessionPolicy, settingsResetsFor,
+    readDefaults, readModelSettings: readModelSettingsRecord,
     modelWindows, storedWindowOf, storedCompletionDefaultOf,
     applySessionPolicyNow: (sessionId: string) => {
       const entry = sessions.get(sessionId);
@@ -8541,14 +8632,40 @@ const activePluginMounts = new Map<string, ActivePluginMount>();
  * The identity "same durable root" means for the registry (ADR-0066 decisions 1
  * and 3, ISSUE-498): the resolved storage root, normalized to the one directory
  * it names. No configuration option that leaves the ledger path alone splits
- * the key. `null` for a memory apply, which is never registered.
+ * the key; the profile does, because its config row and its sessions are its
+ * own (ISSUE-1378). `null` for a memory apply, which is never registered.
  */
-function pluginApplyKey(storage: { databasePath: string; root?: string }): string | null {
+function pluginApplyKey(storage: { databasePath: string; root?: string },
+  profile: string | null): string | null {
   if (storage.databasePath === ':memory:') return null;
   // A host-supplied durable plan with no root keys on its own template path;
   // `resolveStorage` derives that template from the root, so one root still
   // yields one key.
-  return storage.root === undefined ? storage.databasePath : normalizeMountRoot(storage.root);
+  const root = storage.root === undefined ? storage.databasePath : normalizeMountRoot(storage.root);
+  // ISSUE-1378: the storage root is shared across profiles while the config row
+  // is per profile (ADR-0114), so two profiles over one root must not join one
+  // mount and answer from the first profile's row. A host that names no profile
+  // keeps the root-only key.
+  return profile === null ? root : `${root}\u0000profile:${profile}`;
+}
+
+/**
+ * The profile this apply runs in, when the host names one (ISSUE-1378). dsh
+ * provides `profileContext` on every profile-launched tree: `dir` is that
+ * profile's own directory, so two profiles sharing a storage root stay two
+ * mounts even inside one process. Absent on a stub host, which keeps one mount
+ * per root.
+ */
+function pluginProfileKey(ctx: DshMountContext): string | null {
+  try {
+    const info = ctx.get?.('profileContext');
+    if (!isRecord(info)) return null;
+    for (const field of ['dir', 'name'] as const) {
+      const value = info[field];
+      if (typeof value === 'string' && value !== '') return value;
+    }
+  } catch { /* a host without the seam keys on the root alone */ }
+  return null;
 }
 
 /**
@@ -9328,6 +9445,24 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         }));
       };
       /**
+       * ISSUE-1381 owner ruling: before the defaults page reads the row, reset
+       * only the fields that cannot be defaults and keep every valid one. The
+       * write is the page's own save path, so the row that answers next agrees.
+       */
+      const repairDefaults = async (): Promise<readonly string[]> => {
+        const repaired = repairSessionDefaults(rawDefaults);
+        if (repaired.resets.length === 0) return [];
+        try {
+          await saveSessionDefaults(repaired.stored);
+        } catch (error) {
+          // A profile with no config editor cannot reset the row. The page then
+          // keeps the old refused-field wording instead of failing the read.
+          warn(`could not reset the session defaults: ${messageOf(error)}`);
+          return [];
+        }
+        return repaired.resets.map(reset => reset.message);
+      };
+      /**
        * ISSUE-1375 / ADR-0140: the per-model record. Declared volatile beside
        * `sessionDefaults`, so a save applies in place; the reader names a
        * refused field once and keeps the rest answering.
@@ -9406,8 +9541,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
        * apply JOINS the live mount instead of being refused (ADR-0075 decision
        * 2: never refuse or block). The host's fiber unload releases this
        * holder, and the last release closes the mount.
+       * ISSUE-1378: a profile is part of the key, so two profiles over one
+       * storage root never join: each answers from its own config row.
        */
-      const registryKey = pluginApplyKey(storage);
+      const registryKey = pluginApplyKey(storage, pluginProfileKey(ctx));
       const joined = registryKey === null ? undefined : activePluginMounts.get(registryKey);
       // A host-supplied ledger wins; otherwise the default plan is durable
       // (ADR-0013) and `':memory:'` only appears when a test asks for it.
@@ -9561,6 +9698,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                   createExistingSessionWindowResolver(ctx, llm, mount.modelWindows,
                     (provider, model) => mount.storedWindowOf(provider, model)),
                 readPolicy: sessionId => mount.readSessionPolicy(sessionId),
+                readPolicyForWindow: (sessionId, windowTokens) =>
+                  mount.readSessionPolicyForWindow(sessionId, windowTokens),
+                settingsResets: (sessionId, consume) =>
+                  mount.settingsResetsFor(sessionId, consume),
                 savePolicy: (sessionId, policy) => mount.writeSessionPolicy(sessionId, policy),
                 readDefaults: () => mount.readDefaults(),
                 readModelSettings: () => mount.readModelSettings(),
@@ -9574,6 +9715,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                 // live latch now, not at the next boundary.
                 applyPolicyNow: sessionId => mount.applySessionPolicyNow(sessionId),
                 saveDefaults: saveSessionDefaults,
+                repairDefaults,
               }, {
                 warn,
                 journal: fields => mount.emitJournal('route-registration-error', fields),

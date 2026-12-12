@@ -350,6 +350,10 @@
         // size (ADR-0140 decisions 5 and 6).
         settingsSource: settingsSource,
         settingsStatus: typeof payload.settingsStatus === 'string' ? payload.settingsStatus : null,
+        // ISSUE-1379 / S-4: the values a load reset, in the route's plain words.
+        // The first open after a reset is the read that carries them.
+        resets: Array.isArray(payload.resets)
+          ? payload.resets.filter(function (line) { return typeof line === 'string'; }) : [],
         // ISSUE-1421 (fault 4): the name the mount writes and the payload type
         // declares. The old `autoTriggerOff` was carried by no payload.
         automaticTriggerOff: trigger.automaticTriggerOff === true
@@ -407,7 +411,10 @@
         modelSettings: payload.modelSettings && typeof payload.modelSettings === 'object'
           && !Array.isArray(payload.modelSettings) ? payload.modelSettings : null,
         modelKeys: Array.isArray(payload.modelKeys)
-          ? payload.modelKeys.filter(function (key) { return typeof key === 'string'; }) : []
+          ? payload.modelKeys.filter(function (key) { return typeof key === 'string'; }) : [],
+        // ISSUE-1381: what the read reset before it answered.
+        resets: Array.isArray(payload.resets)
+          ? payload.resets.filter(function (line) { return typeof line === 'string'; }) : []
       };
     } catch (error) {
       return null;
@@ -925,6 +932,10 @@
       var reloadState = React.useState(0);
       var reloadCount = reloadState[0];
       var setReloadCount = reloadState[1];
+      // ISSUE-1379: the route spends the reset words on the first open, and the
+      // open panel polls. Keep the words it answered so a later poll cannot
+      // erase the lane; closing or changing session clears them.
+      var shownResets = React.useRef([]);
 
       // ADR-0122: the two manual items, one state object. `busy` keeps a
       // second click from starting a second command; `note` is the one plain
@@ -1029,6 +1040,9 @@
         // after a save, a session switch or a close never names itself an open.
         var openedNow = openRead.current === true;
         openRead.current = false;
+        // Only the first read of this open names itself the open: a poll of the
+        // same panel asks for no model list and spends no reset words.
+        var needOpen = openedNow;
         function dropStale() {
           // Only a session identity change drops the confirmed view: a
           // same-session close keeps it, so a save that lands while the
@@ -1047,6 +1061,7 @@
           if (!open || typeof sessionId !== 'string' || sessionId.length === 0) {
             setPolicy(null);
             setDraft(null);
+            shownResets.current = [];
             // The draft is gone; a refusal answered while the popover is shut
             // must not re-send a toggle the panel no longer shows (ISSUE-1135).
             draftRef.current = null;
@@ -1059,6 +1074,7 @@
           // must not be shown, or written, under the new session (ISSUE-938).
           setPolicy(null);
           setDraft(null);
+          shownResets.current = [];
           draftRef.current = null;
           setSaveError('');
           refused.current = null;
@@ -1078,7 +1094,8 @@
             var intent = seqOf(intentSeq, sessionId);
             var init = { headers: { accept: 'application/json' }, cache: 'no-store' };
             if (controller) init.signal = controller.signal;
-            fetch(POLICY_ROUTE + encodeURIComponent(sessionId) + (openedNow ? '&open=1' : ''), init)
+            var askOpen = needOpen;
+            fetch(POLICY_ROUTE + encodeURIComponent(sessionId) + (askOpen ? '&open=1' : ''), init)
               .then(function (response) {
                 return response && response.ok ? response.json() : null;
               })
@@ -1087,6 +1104,14 @@
                 if ((confirmed.current ? confirmed.current.saves : 0) !== saves) return;
                 var view = readPolicyPayload(payload);
                 if (!view) return;
+                if (askOpen) needOpen = false;
+                // The window this read answers; only a poll whose window moved
+                // rebuilds the draft, so a drag that is not yet queued is kept.
+                var previous = confirmed.current && confirmed.current.session === sessionId
+                  ? confirmed.current.view : null;
+                var freshResets = view.resets.length > 0;
+                if (freshResets) shownResets.current = view.resets;
+                else if (shownResets.current.length > 0) view.resets = shownResets.current;
                 confirmed.current = { session: sessionId, view: view, saves: saves };
                 setPolicy(view);
                 setSaveError('');
@@ -1106,7 +1131,10 @@
                     // write will store. Only a write its own answer cannot
                     // settle needs this: the load's adoption is otherwise the
                     // last word on the field (ISSUE-1123, ISSUE-1131).
-                    setDraft(adoptedDraft(view, sessionId, true));
+                    if (previous === null || previous.windowTokens !== view.windowTokens
+                      || freshResets || !draftRef.current) {
+                      setDraft(adoptedDraft(view, sessionId, true));
+                    }
                   }
                 }
               })
@@ -1116,9 +1144,25 @@
           } catch (error) { /* silent */ }
         }
         load();
+        // ISSUE-1379: a window or model can change while the panel stays open.
+        // Poll the same read so the rows follow the window it runs under; the
+        // route resets an invalid stored value and answers the new one. The
+        // first read alone names itself an open, so only it spends the words.
+        var poll = 0;
+        try {
+          if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+            poll = window.setInterval(function () {
+              try {
+                if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+              } catch (ignored) { /* a missing document is a poll */ }
+              load();
+            }, INTERVAL_MS);
+          }
+        } catch (ignored) { poll = 0; }
         return function () {
           stopped = true;
           try { if (controller) controller.abort(); } catch (ignored) {}
+          try { if (poll) window.clearInterval(poll); } catch (ignored) { /* shut */ }
         };
       }, [open, sessionId, reloadCount]);
 
@@ -2595,6 +2639,17 @@
               }
             }, copies.barAboveWindow + ' (' + groupedTokens(policy.t1BarTokens) + ' > window '
               + groupedTokens(policy.windowTokens) + ')') : null,
+            // ISSUE-1379 / S-4: a setting that no longer fit the window was reset
+            // to its default, alone. The route keeps the words until the first
+            // open after the reset, so this is the lane they land in.
+            Array.isArray(policy.resets) && policy.resets.length > 0 ? h('div', {
+              key: 'settings-reset',
+              role: 'status',
+              style: {
+                margin: '8px 0 0',
+                color: 'var(--dsw-alias-label-secondary, GrayText)'
+              }
+            }, policy.resets.join(' ')) : null,
             nextFire,
             foldRow,
             saveError ? h('div', {
@@ -2930,6 +2985,12 @@
         // The route's answer, or null until it arrives.
         var served = defaultsRead && defaultsRead.values ? defaultsRead.values : null;
         var servedFailed = !!(defaultsRead && defaultsRead.failed);
+        // ISSUE-1381: the read reset every stored field it could not use before
+        // it answered, so the page draws the reset answer, not the stale row the
+        // host handed over. Only an invalid field was touched.
+        var resetNow = !!(served && Array.isArray(served.resets) && served.resets.length > 0);
+        var resetNote = resetNow ? served.resets.join(' ') : '';
+        if (resetNow) nodeRefused = false;
         // ISSUE-1264 / ADR-0114 decision 6: an answer taken because a defaults
         // write landed is the record's own state, so it is the one shown. The
         // row the page was handed is then a copy that the host may repaint
@@ -2949,8 +3010,10 @@
         // defaults layer — and with nothing stored the route's own resolution
         // names the shipped one, rather than this page reading "off" for a
         // session that starts on.
+        var enabledReset = resetNow && enabledHas && !enabledValid;
         var enabledChecked = enabledValid ? enabledHeld
-          : enabledHas ? false : served ? served.enabled : false;
+          : enabledReset ? served.enabled
+            : enabledHas ? false : served ? served.enabled : false;
 
         // ADR-0129: the option as a default, treated exactly like the Auto
         // cremate switch above: a stored boolean is the default, a stored
@@ -2959,8 +3022,10 @@
         var stopNearHeld = stored.stopAutoTriggerNearCompaction;
         var stopNearHas = stopNearHeld !== undefined && stopNearHeld !== null;
         var stopNearValid = typeof stopNearHeld === 'boolean';
+        var stopNearReset = resetNow && stopNearHas && !stopNearValid;
         var stopNearChecked = stopNearValid ? stopNearHeld
-          : stopNearHas ? false : served ? served.stopNear : false;
+          : stopNearReset ? served.stopNear
+            : stopNearHas ? false : served ? served.stopNear : false;
 
         function write(ops) {
           try {
@@ -3244,12 +3309,16 @@
           // says so instead of showing a number no session would run at.
           var resolved = served && typeof served[short] === 'number' ? served[short] : null;
           var shown = valid ? held : resolved !== null ? resolved : fallback;
+          // A refused field this read reset is no longer a stored value: the
+          // route removed it, so the row draws the resolved default like an
+          // unset field (ISSUE-1381).
+          var cleared = resetNow && has && !valid;
           // ISSUE-1274: the sentence names the count at the bar it shows, the way
           // the popover's row does (ISSUE-1198). A value the record refuses is
           // no bar, so it keeps the percent alone.
           var reported = served && served.tokens && shown === resolved
             ? served.tokens[short] : null;
-          var shownTokens = !has || valid
+          var shownTokens = !has || valid || cleared
             ? tokensLabel(served ? served.windowTokens : null, shown, short, reported) : '';
           var unsetText = served && resolved === null
             ? 'not set: effective value unknown here' : 'not set';
@@ -3262,20 +3331,20 @@
             }, copy.prefix),
             h('span', {
               style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 }
-            }, (has && !valid ? String(held) + '%' : String(shown) + '%'
+            }, (has && !valid && !cleared ? String(held) + '%' : String(shown) + '%'
               + (shownTokens ? ' (' + shownTokens + ')' : ''))),
             h('span', {
               style: { color: 'var(--dsw-alias-label-secondary, GrayText)' }
             }, copy.suffix),
-            !has ? h('span', {
+            !has || cleared ? h('span', {
               key: 'unset',
               style: { fontSize: '10px', opacity: '0.7' }
-            }, unsetText) : valid ? null : h('span', {
+            }, !has ? unsetText : 'not set') : valid ? null : h('span', {
               key: 'refused',
               style: { fontSize: '10px', color: 'var(--dsw-alias-label-error, #b3261e)' }
             }, 'not a default: whole percents ' + SLIDER_MIN + ' to ' + SLIDER_MAX
               + ', step 1 - move the slider or clear it'),
-            has ? h('button', {
+            has && !cleared ? h('button', {
               key: 'clear',
               type: 'button',
               onClick: function () { onClear(key); },
@@ -3326,16 +3395,17 @@
         });
         var modelRecordView = h('div', { key: 'model-settings', style: { margin: '14px 0 0' } },
           modelChildren);
-        var statusLine = work && work.note
+        var statusText = work && work.note ? work.note : resetNote;
+        var statusLine = statusText
           ? h('div', {
             role: 'status',
             style: {
               margin: '10px 0 0',
-              color: /^Not (?:saved|reset)/.test(String(work.note))
+              color: /^Not (?:saved|reset)/.test(String(statusText))
                 ? 'var(--dsw-alias-label-error, #b3261e)'
                 : 'var(--dsw-alias-label-secondary, GrayText)'
             }
-          }, work.note)
+          }, statusText)
           : null;
 
         if (status === 'loading') {
@@ -3356,7 +3426,7 @@
           + ' reads "not set". "Reset to default" below replaces it.') : null;
         // The switch gets the same treatment as a percent row: a hand edit that
         // is not a boolean is named, and one click replaces it with a boolean.
-        var enabledHint = enabledHas && !enabledValid
+        var enabledHint = enabledHas && !enabledValid && !enabledReset
           ? h('span', {
             key: 'enabled-refused',
             style: { fontSize: '10px', color: 'var(--dsw-alias-label-error, #b3261e)' }
@@ -3365,7 +3435,7 @@
         // ISSUE-1259: "not set" says the row holds no value of its own, so the
         // operator is looking at what a new session starts from, not at a
         // choice they made. Until the route answers, the row says which it is.
-        var enabledUnset = !enabledHas
+        var enabledUnset = !enabledHas || enabledReset
           ? h('span', {
             key: 'enabled-unset',
             style: { marginLeft: '6px', fontSize: '10px', opacity: '0.7' }
@@ -3373,7 +3443,7 @@
             : servedFailed ? 'not set: effective value unreadable here'
               : 'not set: reading the effective value')
           : null;
-        var enabledClear = enabledHas
+        var enabledClear = enabledHas && !enabledReset
           ? h('button', {
             key: 'enabled-clear',
             type: 'button',
@@ -3393,13 +3463,13 @@
           : null;
         // ADR-0129: the option's default gets the same three marks the switch
         // has — refused, not set, clear — so a hand edit cannot hide.
-        var stopNearHint = stopNearHas && !stopNearValid
+        var stopNearHint = stopNearHas && !stopNearValid && !stopNearReset
           ? h('span', {
             key: 'stop-near-refused',
             style: { fontSize: '10px', color: 'var(--dsw-alias-label-error, #b3261e)' }
           }, 'not a default: true or false - tick or clear it')
           : null;
-        var stopNearUnset = !stopNearHas
+        var stopNearUnset = !stopNearHas || stopNearReset
           ? h('span', {
             key: 'stop-near-unset',
             style: { marginLeft: '6px', fontSize: '10px', opacity: '0.7' }
@@ -3407,7 +3477,7 @@
             : servedFailed ? 'not set: effective value unreadable here'
               : 'not set: reading the effective value')
           : null;
-        var stopNearClear = stopNearHas
+        var stopNearClear = stopNearHas && !stopNearReset
           ? h('button', {
             key: 'stop-near-clear',
             type: 'button',

@@ -100,6 +100,15 @@ Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 
 ## Changelog
 
+### 0.2.3 (2026-12-12)
+
+- A held tier-2 stop now names a queued tier 2 on the status row, not stood-down.
+- A landed fold writes one replacement message and no longer reprints the rows it replaced.
+- Two profiles on one root keep their own saved numbers.
+- Reset, save-as-default and the per-model record apply to the running session at the save.
+- A load or a window change resets only the settings the window makes invalid; the status line names each.
+- The test fixture carries the tool schema the wire carries, so exact fold counts are no longer 29 tokens low.
+
 ### 0.2.2 (2026-12-12)
 
 - A keep that spans past the row now keeps the whole row; a later miss upgrades a path from unknown.

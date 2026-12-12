@@ -230,8 +230,10 @@ function isNotFound(error: unknown): boolean {
 
 /**
  * ADR-0111: every percent seam accepts whole percents 10-99. A stored ratio is
- * a share, so 10% is the floor; a stale file below it is clamped to the floor
- * by {@link salvageRatio} and a PUT below it is refused here.
+ * a share, so 10% is the floor; a stale file below it is dropped by
+ * {@link salvageRatio} and a PUT below it is refused here. ISSUE-1379: the
+ * dropped field is reset to its default, never clamped into a value nobody
+ * chose.
  */
 const RATIO_MIN = 0.1;
 
@@ -241,15 +243,11 @@ function isRatio(value: unknown): value is number {
 }
 
 /**
- * A stored ratio salvaged from disk. A stale share below 10% clamps up to the
- * floor instead of firing near every request; a non-numeric, zero or >= 1 value
- * is still dropped to the configured default.
+ * A stored ratio salvaged from disk. A stale share below 10%, a non-numeric,
+ * zero or >= 1 value is dropped to the configured default, never clamped.
  */
 function salvageRatio(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 1) {
-    return null;
-  }
-  return Math.max(RATIO_MIN, value);
+  return isRatio(value) ? value : null;
 }
 
 function isBar(value: unknown): value is number {
@@ -656,6 +654,41 @@ export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaul
   return Object.freeze(stored);
 }
 
+/** The plain words for one all-sessions field that is not a setting. */
+export function sessionDefaultsResetWords(field: string): string {
+  if (field === SESSION_DEFAULTS_CONFIG_KEY) {
+    return 'Reset every all-sessions default: the stored value is not a set of fields.';
+  }
+  if (field === 'enabled') {
+    return 'Reset the automatic switch to the default: the stored value is not true or false.';
+  }
+  if (field === 'stopAutoTriggerNearCompaction') {
+    return 'Reset the near-compaction stop to the default: the stored value is not true or false.';
+  }
+  const label = field === 't1Percent' ? 'T1' : field === 't2Percent' ? 'T2' : 'T3';
+  return `Reset ${label} to the default: the stored value is not a whole percent from 10 to 99.`;
+}
+
+/**
+ * ISSUE-1381: the all-sessions row as a defaults record, with every field that
+ * cannot be a default removed and named. A valid field is left exactly as it
+ * was stored, and the caller saves this record so the page and the next
+ * boundary read the same reset values.
+ */
+export function repairSessionDefaults(value: unknown): {
+  readonly stored: StoredSessionDefaults;
+  readonly resets: readonly PolicyReset[];
+} {
+  const dropped: string[] = [];
+  const defaults = readSessionDefaults(value, (field) => { dropped.push(field); });
+  const resets: PolicyReset[] = [];
+  for (const field of dropped) {
+    if (resets.some(reset => reset.field === field)) continue;
+    resets.push({ field, message: sessionDefaultsResetWords(field) });
+  }
+  return { stored: storedDefaultsOf(defaults), resets };
+}
+
 /**
  * A partial PUT is merged over the stored overrides; absent fields are kept.
  * ISSUE-1032: `t1TriggerRatio` and `pruneThresholdTokens` are two spellings of
@@ -683,12 +716,38 @@ export function isEmptySessionPolicy(policy: SessionPolicy): boolean {
   return Object.keys(policy).length === 0;
 }
 
+/** One stored value that could not be a setting, and the plain words for it. */
+export interface PolicyReset {
+  readonly field: string;
+  readonly message: string;
+}
+
+const RATIO_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  t1TriggerRatio: 'T1',
+  t2PostPassRatio: 'T2',
+  tierLineRatio: 'T3',
+});
+
+function percentWords(value: number): string {
+  return `${String(Math.round(value * 1000) / 10)}%`;
+}
+
+function ratioReset(field: string, value: unknown): PolicyReset {
+  const label = RATIO_LABELS[field] ?? field;
+  const message = typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1
+    ? `Reset ${label} to the default: ${percentWords(value)} is below 10%.`
+    : `Reset ${label} to the default: the stored value is not a whole percent from 10 to 99.`;
+  return { field, message };
+}
+
 /**
  * Turn a stored JSON object into a policy one field at a time: a hand-edited
- * file with one bad number still keeps its other, valid overrides. A file that
- * is not an object (or does not parse) is `{}` — the configured behavior.
+ * file with one bad number still keeps its other, valid overrides. A value that
+ * cannot be a setting is named in `resets` and dropped, so a reader can reset
+ * only that field to its default (ISSUE-1379). A file that is not an object (or
+ * does not parse) is `{}` — the configured behavior.
  */
-function salvageSessionPolicy(parsed: unknown): SessionPolicy {
+function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): SessionPolicy {
   if (!isRecord(parsed)) return EMPTY_POLICY;
   const policy: {
     enabled?: boolean;
@@ -699,24 +758,38 @@ function salvageSessionPolicy(parsed: unknown): SessionPolicy {
     stopAutoTriggerNearCompaction?: boolean;
   } = {};
   if (typeof parsed['enabled'] === 'boolean') policy.enabled = parsed['enabled'];
+  else if ('enabled' in parsed) {
+    resets.push({ field: 'enabled',
+      message: 'Reset the automatic switch to the default: the stored value is not true or false.' });
+  }
   if (typeof parsed['stopAutoTriggerNearCompaction'] === 'boolean') {
     policy.stopAutoTriggerNearCompaction = parsed['stopAutoTriggerNearCompaction'];
+  } else if ('stopAutoTriggerNearCompaction' in parsed) {
+    resets.push({ field: 'stopAutoTriggerNearCompaction',
+      message: 'Reset the near-compaction stop to the default: the stored value is not true or false.' });
   }
   const t1TriggerRatio = salvageRatio(parsed['t1TriggerRatio']);
   if (t1TriggerRatio !== null) policy.t1TriggerRatio = t1TriggerRatio;
+  else if ('t1TriggerRatio' in parsed) resets.push(ratioReset('t1TriggerRatio', parsed['t1TriggerRatio']));
   if (isBar(parsed['pruneThresholdTokens'])) {
     policy.pruneThresholdTokens = parsed['pruneThresholdTokens'];
+  } else if ('pruneThresholdTokens' in parsed) {
+    resets.push({ field: 'pruneThresholdTokens',
+      message: 'Reset the T1 bar to the default: the stored value is not a positive whole number.' });
   }
   const t2PostPassRatio = salvageRatio(parsed['t2PostPassRatio']);
   if (t2PostPassRatio !== null) policy.t2PostPassRatio = t2PostPassRatio;
+  else if ('t2PostPassRatio' in parsed) resets.push(ratioReset('t2PostPassRatio', parsed['t2PostPassRatio']));
   const tierLineRatio = salvageRatio(parsed['tierLineRatio']);
   if (tierLineRatio !== null) policy.tierLineRatio = tierLineRatio;
+  else if ('tierLineRatio' in parsed) resets.push(ratioReset('tierLineRatio', parsed['tierLineRatio']));
   return Object.freeze(policy);
 }
 
 type PolicyFileState =
   | { readonly kind: 'missing' }
-  | { readonly kind: 'readable'; readonly policy: SessionPolicy }
+  | { readonly kind: 'readable'; readonly policy: SessionPolicy;
+      readonly resets: readonly PolicyReset[] }
   | { readonly kind: 'unreadable'; readonly reason: string };
 
 function fileErrorOf(error: unknown): string {
@@ -738,12 +811,61 @@ function readPolicyFileState(path: string): PolicyFileState {
   } catch (error) {
     return { kind: 'unreadable', reason: `the file is not valid JSON (${fileErrorOf(error)})` };
   }
-  return { kind: 'readable', policy: salvageSessionPolicy(parsed) };
+  const resets: PolicyReset[] = [];
+  const policy = salvageSessionPolicy(parsed, resets);
+  return { kind: 'readable', policy, resets };
 }
 
 function unreadableAsidePath(path: string): string {
   const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
   return `${path}.unreadable-${stamp}`;
+}
+
+/**
+ * ISSUE-1379 owner ruling: a stored setting survives a window or model change
+ * while it is valid; one that is smaller than 10% or larger than the window
+ * allows is reset to its default, alone. The returned policy drops only those
+ * fields, so every valid value stays exactly as stored.
+ */
+export function repairSessionPolicyForWindow(policy: SessionPolicy,
+  windowTokens: number | null): { readonly policy: SessionPolicy;
+    readonly resets: readonly PolicyReset[] } {
+  const repaired: {
+    enabled?: boolean;
+    t1TriggerRatio?: number;
+    pruneThresholdTokens?: number;
+    t2PostPassRatio?: number;
+    tierLineRatio?: number;
+    stopAutoTriggerNearCompaction?: boolean;
+  } = { ...policy };
+  const resets: PolicyReset[] = [];
+  for (const field of ['t1TriggerRatio', 't2PostPassRatio', 'tierLineRatio'] as const) {
+    const value = repaired[field];
+    if (value === undefined) continue;
+    if (!isRatio(value)) {
+      delete repaired[field];
+      resets.push(ratioReset(field, value));
+    }
+  }
+  const bar = repaired.pruneThresholdTokens;
+  if (bar !== undefined) {
+    if (!isBar(bar)) {
+      delete repaired.pruneThresholdTokens;
+      resets.push({ field: 'pruneThresholdTokens',
+        message: 'Reset the T1 bar to the default: the stored value is not a positive whole number.' });
+    } else if (windowTokens !== null && bar > windowTokens) {
+      delete repaired.pruneThresholdTokens;
+      resets.push({ field: 'pruneThresholdTokens',
+        message: `Reset the T1 bar to the default: ${String(bar)} tokens is above the context `
+          + `window ${String(windowTokens)}.` });
+    } else if (windowTokens !== null && bar < windowTokens * RATIO_MIN) {
+      delete repaired.pruneThresholdTokens;
+      resets.push({ field: 'pruneThresholdTokens',
+        message: `Reset the T1 bar to the default: ${String(bar)} tokens is below 10% of the `
+          + `context window ${String(windowTokens)}.` });
+    }
+  }
+  return { policy: resets.length === 0 ? policy : Object.freeze(repaired), resets };
 }
 
 /**
@@ -770,24 +892,34 @@ function keepUnreadableCopy(path: string): string {
  * through this store drops the entry, so the next read sees its own change.
  */
 export class SessionPolicyStore {
-  private readonly cache = new Map<string, { readonly mtimeMs: number; readonly policy: SessionPolicy }>();
+  private readonly cache = new Map<string, { readonly mtimeMs: number;
+    readonly policy: SessionPolicy; readonly resets: readonly PolicyReset[] }>();
 
-  /** Read one session's overrides; never parses an unchanged file twice. */
-  read(root: string, sessionId: string): SessionPolicy {
+  /** Read one session's overrides and the fields a reset dropped. */
+  readDetailed(root: string, sessionId: string): { readonly policy: SessionPolicy;
+    readonly resets: readonly PolicyReset[] } {
     const path = sessionPolicyPath(root, sessionId);
     let mtimeMs: number;
     try {
       mtimeMs = statSync(path).mtimeMs;
     } catch {
       this.cache.delete(path);
-      return EMPTY_POLICY;
+      return { policy: EMPTY_POLICY, resets: [] };
     }
     const cached = this.cache.get(path);
-    if (cached !== undefined && cached.mtimeMs === mtimeMs) return cached.policy;
+    if (cached !== undefined && cached.mtimeMs === mtimeMs) {
+      return { policy: cached.policy, resets: cached.resets };
+    }
     const state = readPolicyFileState(path);
     const policy = state.kind === 'readable' ? state.policy : EMPTY_POLICY;
-    this.cache.set(path, { mtimeMs, policy });
-    return policy;
+    const resets = state.kind === 'readable' ? state.resets : [];
+    this.cache.set(path, { mtimeMs, policy, resets });
+    return { policy, resets };
+  }
+
+  /** Read one session's overrides; never parses an unchanged file twice. */
+  read(root: string, sessionId: string): SessionPolicy {
+    return this.readDetailed(root, sessionId).policy;
   }
 
   /**
