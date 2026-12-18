@@ -85,6 +85,8 @@
   var WARNING_ABOVE = 40;
   var T2_WARNING = 'Setting T2 bar too high means T1 will do more work near the harness\' native compaction point, good for maximizing context window but bad for cost savings.';
   var T3_WARNING = 'T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
+  var PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
+  var PREFETCH_NEEDS_AUTO = 'Turn on Auto cremate to use this';
 
   function clampPercent(value, max) {
     var number = typeof value === 'number' && isFinite(value) ? Math.round(value) : SLIDER_MIN;
@@ -170,6 +172,7 @@
         windowKnown: windowKnown,
         tiered: tiered,
         enabled: effective.enabled !== false,
+        prefetch: effective.prunePrefetch === true,
         t1: storedT1Percent !== null ? clampPercent(storedT1Percent, SLIDER_MAX)
           : t1BarPercent !== null ? t1BarPercent
             : percentOfRatio(effective.t1TriggerRatio, 25, SLIDER_MAX),
@@ -184,13 +187,14 @@
           t3: countOf(effective.t3Tokens)
         },
         stored: settingsSource === 'parent' ? {
-          auto: false, t1: false, t2: false, t3: false, stopNear: false
+          auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false
         } : {
           auto: stored.enabled !== undefined,
           t1: stored.t1TriggerRatio !== undefined || stored.pruneThresholdTokens !== undefined,
           t2: stored.t2PostPassRatio !== undefined,
           t3: stored.tierLineRatio !== undefined,
-          stopNear: stored.stopAutoTriggerNearCompaction !== undefined
+          stopNear: stored.stopAutoTriggerNearCompaction !== undefined,
+          prefetch: stored.prunePrefetch !== undefined
         },
         storedPercent: settingsSource === 'parent' ? {
           t1: null, t2: null, t3: null
@@ -246,6 +250,7 @@
       var windowTokens = count(payload.windowTokens);
       return {
         enabled: effective.enabled,
+        prefetch: effective.prunePrefetch === true,
         t1: percent(effective.t1TriggerRatio),
         t2: percent(effective.t2PostPassRatio),
         t3: percent(effective.tierLineRatio),
@@ -704,6 +709,7 @@
         var keys = [];
         if (typeof body.enabled === 'boolean') keys.push('enabled');
         if (typeof body.stopAutoTriggerNearCompaction === 'boolean') keys.push('stopNear');
+        if (typeof body.prunePrefetch === 'boolean') keys.push('prefetch');
         if (typeof body.t1TriggerRatio === 'number') keys.push('t1');
         if (typeof body.t2PostPassRatio === 'number') keys.push('t2');
         if (typeof body.tierLineRatio === 'number') keys.push('t3');
@@ -884,9 +890,10 @@
       function adoptedDraft(view, owner, barred) {
         var next = {
           enabled: view.enabled, t1: view.t1, t2: view.t2, t3: view.t3,
-          stopNear: view.stopNear !== false
+          stopNear: view.stopNear !== false,
+          prefetch: view.prefetch === true
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (!queuedField(owner, key, barred)) continue;
@@ -901,9 +908,10 @@
         if (!current) return current;
         var next = {
           enabled: current.enabled, t1: current.t1, t2: current.t2, t3: current.t3,
-          stopNear: current.stopNear
+          stopNear: current.stopNear,
+          prefetch: current.prefetch
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (dragWaiting(entry.session, key)) continue;
@@ -913,7 +921,7 @@
             if (pending !== null) next[key] = pending;
             continue;
           }
-          next[key] = key === 'stopNear' ? view.stopNear !== false : view[key];
+          next[key] = key === 'prefetch' ? view.prefetch === true : key === 'stopNear' ? view.stopNear !== false : view[key];
         }
         return next;
       }
@@ -1106,6 +1114,10 @@
             }
             continue;
           }
+          if (field === 'prefetch') {
+            if (typeof body.prunePrefetch === 'boolean') value = body.prunePrefetch;
+            continue;
+          }
           var ratio = field === 't1' ? body.t1TriggerRatio
             : field === 't2' ? body.t2PostPassRatio
               : field === 't3' ? body.tierLineRatio : undefined;
@@ -1141,6 +1153,13 @@
               body.stopAutoTriggerNearCompaction = nextDraft.stopNear === true;
             }
           }
+          else if (key === 'prefetch') {
+            var storedPrefetch = projected('prefetch');
+            if (storedPrefetch === null || storedPrefetch !== nextDraft.prefetch) {
+              if (body === null) body = {};
+              body.prunePrefetch = nextDraft.prefetch === true;
+            }
+          }
           else if (key === 't1') include('t1', 't1TriggerRatio', nextDraft.t1 / 100);
           else if (key === 't2' && policy && policy.tiered) {
             include('t2', 't2PostPassRatio', nextDraft.t2 / 100);
@@ -1162,6 +1181,7 @@
           if (typeof failed.enabled === 'boolean') keys.push('enabled');
           if (typeof failed.stopAutoTriggerNearCompaction === 'boolean'
             && moved.indexOf('stopNear') < 0) keys.push('stopNear');
+          if (typeof failed.prunePrefetch === 'boolean' && moved.indexOf('prefetch') < 0) keys.push('prefetch');
           if (typeof failed.t1TriggerRatio === 'number' && moved.indexOf('t1') < 0) keys.push('t1');
           if (typeof failed.t2PostPassRatio === 'number' && moved.indexOf('t2') < 0) keys.push('t2');
           if (typeof failed.tierLineRatio === 'number' && moved.indexOf('t3') < 0) keys.push('t3');
@@ -1236,7 +1256,7 @@
           markFields(['enabled'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: !draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear
+            stopNear: draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('enabled');
@@ -1252,12 +1272,29 @@
           markFields(['stopNear'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: !draft.stopNear
+            stopNear: !draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('stopNear');
           if (stored === null || next.stopNear !== stored) {
             persist({ stopAutoTriggerNearCompaction: next.stopNear });
+          }
+        } catch (error) {  }
+      }
+
+      function onTogglePrefetch() {
+        try {
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
+          if (!draft.enabled) return;
+          markFields(['prefetch'], nextSeq(intentSeq, sessionId));
+          var next = {
+            enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
+            stopNear: draft.stopNear, prefetch: !draft.prefetch
+          };
+          setDraft(next);
+          var stored = projected('prefetch');
+          if (stored === null || next.prefetch !== stored) {
+            persist({ prunePrefetch: next.prefetch });
           }
         } catch (error) {  }
       }
@@ -1270,7 +1307,7 @@
           var intent = nextSeq(intentSeq, sessionId);
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear
+            stopNear: draft.stopNear, prefetch: draft.prefetch
           };
           next[key] = clampPercent(value, SLIDER_MAX);
           var keys = [key];
@@ -1283,7 +1320,7 @@
       function onReset() {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
-          markFields(['enabled', 't1', 't2', 't3', 'stopNear'], nextSeq(intentSeq, sessionId));
+          markFields(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'], nextSeq(intentSeq, sessionId));
           cancelScheduledSave();
           persist({ reset: true });
         } catch (error) {  }
@@ -1592,7 +1629,7 @@
           defaultsAttempt.current = attempt;
           setDefaultsWork({ busy: true, note: '' });
           armDefaultsWatchdog(attempt);
-          var pending = policyBody(['enabled', 't1', 't2', 't3', 'stopNear'],
+          var pending = policyBody(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'],
             draftRef.current || draft);
           if (!pending) {
             sendDefaults(attempt);
@@ -2014,6 +2051,33 @@
               onChange: onToggleStopNear,
               style: { margin: '0', cursor: inheritedSettings ? 'not-allowed' : 'pointer' }
             })),
+            h('label', {
+              key: 'prefetch',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                margin: '4px 0',
+                cursor: inheritedSettings || !draft.enabled ? 'not-allowed' : 'pointer'
+              }
+            }, h('span', null, PREFETCH_LABEL,
+              storedMarker(policy.stored && policy.stored.prefetch)), h('input', {
+              type: 'checkbox',
+              checked: draft.prefetch === true,
+              'aria-label': PREFETCH_LABEL,
+              disabled: inheritedSettings || !draft.enabled,
+              onChange: onTogglePrefetch,
+              style: {
+                margin: '0',
+                cursor: inheritedSettings || !draft.enabled ? 'not-allowed' : 'pointer'
+              }
+            })),
+            !draft.enabled ? h('div', {
+              key: 'prefetch-reason',
+              role: 'note',
+              style: { margin: '0 0 4px', color: 'var(--dsw-alias-label-secondary, GrayText)' }
+            }, PREFETCH_NEEDS_AUTO) : null,
             h('div', { key: 'sliders' }, sliderRows),
             (typeof policy.t1BarTokens === 'number' && isFinite(policy.t1BarTokens)
               && typeof policy.windowTokens === 'number' && isFinite(policy.windowTokens)

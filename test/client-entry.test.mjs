@@ -97,7 +97,8 @@ function panelView(overrides = {}) {
     t2: 45,
     t3: 70,
     t3Max: 70,
-    stored: { auto: false, t1: false, t2: false, t3: false, stopNear: false },
+    prefetch: false,
+    stored: { auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false },
     storedPercent: { t1: null, t2: null, t3: null },
     stopNear: true,
     foldArmed: false,
@@ -108,7 +109,7 @@ function panelView(overrides = {}) {
 }
 
 function panelDraft(overrides = {}) {
-  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, ...overrides };
+  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, prefetch: false, ...overrides };
 }
 
 async function loadCounterPlugin(query, React, extra) {
@@ -1168,7 +1169,7 @@ test('T1 and T2 drags each move and save only their own control', async () => {
     hooks.calls.length = 0;
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     let draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
       'the T1 drag leaves T2 and T3 where they were');
     runLatestTimer(timers);
     await flush();
@@ -1177,7 +1178,7 @@ test('T1 and T2 drags each move and save only their own control', async () => {
     tree = hooks.render(component, 'session-1');
     findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '20' } });
     draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 20, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 20, t3: 70, stopNear: true, prefetch: false },
       'the T2 drag leaves T1 and T3 where they were');
     runLatestTimer(timers);
     await flush();
@@ -1336,7 +1337,7 @@ test('a tier line dragged below T1 leaves T1 untouched in display and save', asy
     findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 30, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 30, stopNear: true, prefetch: false },
       'the tier line drag changes only the T3 draft field');
     runLatestTimer(timers);
     await flush();
@@ -2138,7 +2139,7 @@ test('a refused queued reset restores the save that landed', async () => {
     const errorCall = hooks.calls.filter((call) => call.index === 7 && call.value).at(-1);
     assert.match(errorCall.value, /^Not saved: no durable storage root/);
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
       'the restored draft carries the landed value');
   } finally {
     delete globalThis.window;
@@ -6887,7 +6888,7 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, t2: 45, t3: 90, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, t2: 45, t3: 90, stopNear: true, prefetch: false },
       'the T1 drag changes only the T1 draft field');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '30' },
       'the T1 control shows the new value');

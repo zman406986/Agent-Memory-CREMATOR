@@ -19,6 +19,7 @@ const T1_LABEL = 'T1 auto cremate every new >';
 const T2_LABEL = 'T2 queue a fold at the compaction point if post T1 total >';
 const T3_LABEL = 'T3 compact if post T2 total >';
 const STOP_LABEL = 'stop auto trigger if nearing compaction';
+const PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
 const NOTE = /Inherited from the parent session; these settings are read-only here\./u;
 
 const PARENT_VIEW = {
@@ -317,6 +318,112 @@ test('a bar above the window keeps the note but draws no fire',
     assert.equal(walk(allowed).some(node => node.props?.['key'] === 'next-fire'), true,
       'a bar inside the window still draws the fire');
     view = inside;
+  });
+
+const PREFETCH_REASON = 'Turn on Auto cremate to use this';
+
+test('the prefetch checkbox is disabled with a reason while Auto cremate is off, and stays stored',
+  { timeout: 5000 }, async (t) => {
+    const puts: Array<Record<string, unknown>> = [];
+    let view: Record<string, unknown> = {
+      ...PARENT_VIEW,
+      settingsSource: 'session',
+      settingsStatus: "In force: this session's own saved settings",
+      policy: { prunePrefetch: true },
+      effective: { ...PARENT_VIEW.effective, enabled: false, prunePrefetch: true },
+    };
+    const client = loadClient({
+      seeds: seedDock(),
+      fetch: async (_url, init) => {
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+          puts.push(body);
+          if (typeof body['enabled'] === 'boolean') {
+            view = { ...view,
+              effective: { ...(view['effective'] as Record<string, unknown>),
+                enabled: body['enabled'] } };
+          }
+        }
+        return { ok: true, status: 200, json: async () => view };
+      },
+    });
+    t.after(client.restore);
+    const dock = openDock(client);
+    client.render(dock.component, { sessionId: 's-1' });
+    client.runEffects();
+    await settle();
+    const tree = client.render(dock.component, { sessionId: 's-1' });
+    const box = checkboxOf(tree, PREFETCH_LABEL);
+    assert.equal(box?.props?.['disabled'], true, 'the box is grey while Auto cremate is off');
+    assert.equal(box?.props?.['checked'], true, 'the stored on stays stored');
+    assert.match(textOf(tree), new RegExp(PREFETCH_REASON, 'u'));
+
+    (checkboxOf(tree, 'Auto cremate')?.props?.['onChange'] as () => void)();
+    await settle();
+    assert.ok(puts.length > 0, 'the Auto cremate change wrote');
+    for (const body of puts) {
+      assert.equal(typeof body['enabled'], 'boolean', 'every write carries enabled');
+      assert.equal('prunePrefetch' in body, false, 'no write carries the switch');
+    }
+    const reopened = client.render(dock.component, { sessionId: 's-1' });
+    assert.notEqual(checkboxOf(reopened, PREFETCH_LABEL)?.props?.['disabled'], true,
+      'the box is clickable with Auto cremate on');
+    assert.doesNotMatch(textOf(reopened), new RegExp(PREFETCH_REASON, 'u'),
+      'the reason is gone');
+  });
+
+test('toggling the prefetch checkbox sends one field, and Reset clears it',
+  { timeout: 5000 }, async (t) => {
+    const puts: Array<Record<string, unknown>> = [];
+    let view: Record<string, unknown> = {
+      ...PARENT_VIEW,
+      settingsSource: 'session',
+      settingsStatus: "In force: this session's own saved settings",
+      policy: {},
+      effective: { ...PARENT_VIEW.effective, enabled: true, prunePrefetch: false },
+    };
+    const client = loadClient({
+      seeds: seedDock(),
+      fetch: async (_url, init) => {
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+          puts.push(body);
+          if (body['reset'] === true) {
+            view = { ...view, policy: {},
+              effective: { ...(view['effective'] as Record<string, unknown>),
+                enabled: true, prunePrefetch: false } };
+          }
+          if (typeof body['prunePrefetch'] === 'boolean') {
+            view = { ...view,
+              policy: { ...(view['policy'] as Record<string, unknown>),
+                prunePrefetch: body['prunePrefetch'] },
+              effective: { ...(view['effective'] as Record<string, unknown>),
+                prunePrefetch: body['prunePrefetch'] } };
+          }
+        }
+        return { ok: true, status: 200, json: async () => view };
+      },
+    });
+    t.after(client.restore);
+    const dock = openDock(client);
+    client.render(dock.component, { sessionId: 's-1' });
+    client.runEffects();
+    await settle();
+    let tree = client.render(dock.component, { sessionId: 's-1' });
+
+    (checkboxOf(tree, PREFETCH_LABEL)?.props?.['onChange'] as () => void)();
+    await settle();
+    assert.deepEqual(puts[0], { prunePrefetch: true });
+    tree = client.render(dock.component, { sessionId: 's-1' });
+
+    (checkboxOf(tree, PREFETCH_LABEL)?.props?.['onChange'] as () => void)();
+    await settle();
+    assert.deepEqual(puts[1], { prunePrefetch: false });
+    tree = client.render(dock.component, { sessionId: 's-1' });
+
+    (buttonOf(tree, 'Reset')?.props?.['onClick'] as () => void)();
+    await settle();
+    assert.deepEqual(puts[2], { reset: true });
   });
 
 runSuite('test/inherited-settings-client.test.ts');

@@ -491,6 +491,7 @@ export interface PrunePrefetch {
 export interface RacoonsSessionEntry {
   readonly sessionId: string;
   prefetch?: PrunePrefetch | null;
+  prefetchEnabled?: boolean;
   prefetchRetryAt?: number | null;
   prefetchCompletions?: Set<Promise<void>>;
   passOwner?: symbol | null;
@@ -1591,7 +1592,7 @@ export function createRacoonsMount(options: {
     try {
       const parent = parentId === null ? null : {
         policy: readSessionPolicy(parentId), modelKey: modelKeyOf(parentId) };
-      entry.pruneTrigger.applySessionPolicy(boundarySettingsOf({
+      const settings = boundarySettingsOf({
         session: {
           policy: readSessionPolicyForWindow(entry.sessionId, entry.windowTokens),
           modelKey: entry.windowProvider !== null && entry.windowModel !== null
@@ -1601,12 +1602,16 @@ export function createRacoonsMount(options: {
         windowTokens: entry.windowTokens,
         defaults: readDefaults(),
         modelSettings: record,
-      }, refused));
+        config: { prunePrefetch: config.prunePrefetch },
+      }, refused);
+      entry.prefetchEnabled = settings.prunePrefetch === true;
+      entry.pruneTrigger.applySessionPolicy(settings);
     } catch (error) {
       if (!modelSettingsRefused.has(entry.sessionId)) {
         modelSettingsRefused.add(entry.sessionId);
         safeWarn(messageOf(error));
       }
+      entry.prefetchEnabled = false;
       entry.pruneTrigger.applySessionPolicy(null);
     }
   }
@@ -2868,7 +2873,7 @@ const hijackLockJournaled = new Map<string, number>();
     readonly passRunningHere: boolean;
   }): void {
     const { session, entry } = input;
-    if (!config.prunePrefetch) return;
+    if (entry.prefetchEnabled !== true) return;
     if ((entry.prefetch ?? null) !== null) return;
     if (input.reading === null || input.manualRequested || input.pendingT1
       || input.crossed) return;
@@ -2960,7 +2965,7 @@ const hijackLockJournaled = new Map<string, number>();
     if (prefetch === null) return none;
     if (prefetch.settlement === null) {
       const settlementOf = (): PrefetchSettlement | null => prefetch.settlement;
-      const waitAllowed = config.prunePrefetch && consumeOptions.safePoint === 'step'
+      const waitAllowed = entry.prefetchEnabled === true && consumeOptions.safePoint === 'step'
         && consumeOptions.blocked !== 'fold-holds-t1'
         && (consumeOptions.firedNow || consumeOptions.blocked === 'host-point')
         && config.prunePrefetchWaitMs > 0;
@@ -3988,7 +3993,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     let prefetchApplied = false;
     let prefetchFinished = false;
     const hadPrefetch = (entry.prefetch ?? null) !== null;
-    if (config.prunePrefetch && !passRunningHere) {
+    if (entry.prefetchEnabled === true && !passRunningHere) {
       if (manualRequested) {
         cancelPrefetch(entry, 'manual-request');
       } else {
@@ -4047,7 +4052,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       }
     }
     // Only a wait for the in-flight ask can move state between the two gate readings.
-    if (config.prunePrefetch && config.prunePrefetchWaitMs > 0) {
+    if (entry.prefetchEnabled === true && config.prunePrefetchWaitMs > 0) {
       if (closing || endingAborts.get(session.id)?.signal.aborted === true) {
         throw new RacoonsClosingError(session.id);
       }
@@ -4381,7 +4386,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
-    if (config.prunePrefetch && (entry.prefetch ?? null) !== null) {
+    if (entry.prefetchEnabled === true && (entry.prefetch ?? null) !== null) {
       const consumed = await consumePrefetch(session, entry, {
         firedNow: false, safePoint: 'turn-end',
         reading: entry.billedPromptTokens,
@@ -5912,6 +5917,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                 config: {
                   pruneThresholdTokens: wiringConfig.pruneThresholdTokens,
                   tieredCompaction: wiringConfig.tieredCompaction,
+                  prunePrefetch: wiringConfig.prunePrefetch,
                 },
                 resolveWindowTokens:
                   createExistingSessionWindowResolver(ctx, llm, mount.modelWindows,

@@ -224,6 +224,7 @@ test('GET reports the defaults and the effective numbers in one payload', async 
       t3Tokens: 160_000,
       t3MaxPercent: 99,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     },
     defaults: {
       enabled: true,
@@ -307,6 +308,7 @@ test('the live session window wins over the configured one', async (t) => {
     t3Tokens: 80_000,
     t3MaxPercent: 99,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
 });
 
@@ -341,6 +343,7 @@ test('a live host point is reported but caps neither the line nor the tier-1 num
       t3Tokens: 80_000,
       t3MaxPercent: 99,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     });
   });
 
@@ -359,6 +362,7 @@ test('an unknown window leaves token counts null and keeps the ratio defaults', 
     t3Tokens: null,
     t3MaxPercent: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.equal((body['defaults'] as Record<string, unknown>)['t1TriggerRatio'], 0.25);
 });
@@ -1121,6 +1125,7 @@ function parsedDefaults(stored: StoredSessionDefaults): SessionDefaults {
     ...(stored.t3Percent === undefined ? {} : { tierLineRatio: stored.t3Percent / 100 }),
     ...(stored.stopAutoTriggerNearCompaction === undefined ? {} : {
       stopAutoTriggerNearCompaction: stored.stopAutoTriggerNearCompaction }),
+    ...(stored.prunePrefetch === undefined ? {} : { prunePrefetch: stored.prunePrefetch }),
   };
 }
 
@@ -1261,8 +1266,8 @@ test('the policy read answers the per-model record and names the layer in force'
       "the entry's off switch is the payload state, the same one the status line names");
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: this model's entry for the automatic trigger "
-      + 'switch and the T1 size; the all-sessions defaults for the tier 2 share, the tier 3 line '
-      + 'and the stop near compaction switch');
+      + 'switch and the T1 size; the all-sessions defaults for the tier 2 share, the tier 3 line, '
+      + 'the stop near compaction switch and the background in cremate switch');
     assert.equal(asks, 1, "the popover's open is the one list moment");
 
     await handlePolicyRequest(host, request('/cremator/policy?session=s-model', 'PUT',
@@ -1299,7 +1304,7 @@ test('a file naming one value does not name the layer that holds the bar',
       'the file, the entry and the defaults each supply a value');
     assert.equal(body['settingsStatus'], "In force: this session's own saved settings for the "
       + "stop near compaction switch; this model's entry for the T1 size; the all-sessions "
-      + 'defaults for the automatic trigger switch, the tier 2 share and the tier 3 line');
+      + 'defaults for the automatic trigger switch, the tier 2 share, the tier 3 line and the background in cremate switch');
     assert.notEqual(body['settingsStatus'], "In force: this session's own saved settings",
       'the bare sentence was the fault: it named the file over a bar the file never set');
 
@@ -1308,6 +1313,7 @@ test('a file naming one value does not name the layer that holds the bar',
     fullStore.write(fullRoot, 's1', {
       enabled: true, t1TriggerRatio: 0.2, t2PostPassRatio: 0.4, tierLineRatio: 0.4,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     });
     const full = await payload(await handlePolicyRequest(makeHost(fullRoot, {
       store: fullStore,
@@ -1397,7 +1403,7 @@ test('the status line names the parent settings a subagent runs, not its own lay
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: the parent session's model entry for the "
       + 'automatic trigger switch and the T1 size; the all-sessions defaults for the tier 2 '
-      + 'share, the tier 3 line and the stop near compaction switch');
+      + 'share, the tier 3 line, the stop near compaction switch and the background in cremate switch');
   });
 
 test('an entry above the window keeps its off switch and the line names the refused size',
@@ -1417,7 +1423,7 @@ test('an entry above the window keeps its off switch and the line names the refu
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: this model's entry for the automatic "
       + 'trigger switch; the all-sessions defaults for the T1 size, the tier 2 share, the tier 3 '
-      + "line and the stop near compaction switch, the model entry's T1 size refused: above the "
+      + "line, the stop near compaction switch and the background in cremate switch, the model entry's T1 size refused: above the "
       + 'window');
   });
 test('the T1 slider and count show the model entry in force, else today\'s value',
@@ -1474,7 +1480,7 @@ test('a subagent with the override on shows the parent\'s bar, not its own',
     assert.equal(effective['t1Tokens'], 100_000, 'the effective count follows the parent');
     assert.equal(body['settingsStatus'], "In force: the parent session's model entry for the "
       + 'T1 size; the all-sessions defaults for the automatic trigger switch, the tier 2 share, '
-      + 'the tier 3 line and the stop near compaction switch',
+      + 'the tier 3 line, the stop near compaction switch and the background in cremate switch',
       'the status line names that same layer');
   });
 test('a subagent with the override on answers only the parent\'s file',
@@ -1520,6 +1526,26 @@ test('a subagent with the override on answers only the parent\'s file',
       { t1TriggerRatio: 0.3, t2PostPassRatio: 0.45, tierLineRatio: 0.6 },
       'the child\'s own file still answers when the override is off');
   });
+test('a policy save and a save-as-default carry prunePrefetch', async (t) => {
+  const root = makeRoot(t);
+  let saved: StoredSessionDefaults = {};
+  const host = makeHost(root, {
+    readDefaults: () => ({}),
+    saveDefaults: async stored => { saved = stored; },
+  });
+  const put = await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1', 'PUT', { prunePrefetch: true }));
+  assert.equal(put.status, 200);
+  const read = await payload(await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1')));
+  assert.equal((read['effective'] as Record<string, unknown>)['prunePrefetch'], true);
+  assert.equal((read['policy'] as Record<string, unknown>)['prunePrefetch'], true);
+  const all = await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1', 'PUT', { saveAsDefault: true }));
+  assert.equal(all.status, 200);
+  assert.equal(saved.prunePrefetch, true, 'the all-sessions default carries the switch');
+});
+
 runSuite('test/policy-route.test.ts');
 
 test('the GET reports the armed fold and the point it runs at', async (t) => {

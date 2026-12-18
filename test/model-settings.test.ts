@@ -30,6 +30,7 @@ test('the switch on answers the model entry\'s numbers', () => {
     windowTokens: 400_000, defaults: {}, modelSettings: record }), {
     enabled: false, t1Tokens: 120_000, t2PostPassRatio: null, tierLineRatio: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   }, 'the entry sits above the defaults and below the session file: 30% of 400,000 is 120,000');
 });
 
@@ -71,6 +72,7 @@ test('a model absent from the record gets the one chain', () => {
     windowTokens: 400_000, defaults: { t1TriggerRatio: 0.25 }, modelSettings: record }), {
     enabled: true, t1Tokens: 100_000, t2PostPassRatio: null, tierLineRatio: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   }, 'a model with no entry is not silenced or refused; it reads the defaults as before');
 });
 
@@ -82,6 +84,7 @@ test('the session file wins over the model entry', () => {
   windowTokens: 400_000, defaults: {}, modelSettings: record }), {
     enabled: true, t1Tokens: 80_000, t2PostPassRatio: null, tierLineRatio: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   }, 'a setting a person made for this session stays in force over the row\'s model entry');
 });
 
@@ -114,7 +117,7 @@ test('the status layer names session, model, defaults or a mix', () => {
   assert.equal(settingsLayerOf({}, { enabled: false }), 'mixed',
     'an entry naming only the switch leaves the size and the tiers to the defaults');
   assert.equal(settingsLayerOf({ enabled: true, t1TriggerRatio: 0.2, t2PostPassRatio: 0.4,
-    tierLineRatio: 0.4, stopAutoTriggerNearCompaction: true }, null), 'session');
+    tierLineRatio: 0.4, stopAutoTriggerNearCompaction: true, prunePrefetch: false }, null), 'session');
   assert.equal(settingsLayerOf({}, null), 'defaults');
   assert.deepEqual(EMPTY_MODEL_SETTINGS.models, {}, 'nothing saved is no entry at all');
 });
