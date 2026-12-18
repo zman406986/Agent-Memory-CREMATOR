@@ -7,6 +7,7 @@ const panel = require("./session-panel.js");
 const menu = require("./session-menu.js");
 
 const STORE = "cremator-status";
+const POLICY_STORE = "cremator-policy";
 const EVENT_PREFIX = `rpc.${panel.RPC_ID}.`;
 
 function sleep(ms) {
@@ -20,9 +21,9 @@ module.exports = plugin.defineWindow((ctx) => {
   const Models = ctx.GetService("Models");
   const Toast = ctx.GetService("Toast");
   const I18n = ctx.GetService("I18n");
-  const status = ctx.GetService("Store").Value(STORE, { byKey: {} });
+  const status = ctx.GetService("Store").Memory(STORE, { byKey: {} });
+  const views = ctx.GetService("Store").Memory(POLICY_STORE, { byKey: {} });
   const toastAllowed = panel.createToastGate();
-  const state = { view: null };
 
   function keyOf(sessionId) {
     const key = Servers.Current();
@@ -78,24 +79,39 @@ module.exports = plugin.defineWindow((ctx) => {
     patch(key, { running: true, failed: null, started: false });
     return ask(method, { sessionID: sessionId }).then(
       (output) => {
-        if (output.ok === true) return undefined;
-        const reason = typeof output.reason === "string" && output.reason !== "" ? output.reason : "no reason given";
-        patch(key, { running: false, failed: reason });
-        toast(panel.refusalText(reason), "default");
+        const fired = output.fired === true;
+        const reason = panel.words(output.reason, fired ? "table" : "no-fire");
+        const rows = panel.whole(output.rows);
+        patch(key, { running: false, fired, reason, rows });
+        if (toastAllowed(`${key}\n${fired ? "fired" : reason}`)) {
+          toast(
+            fired
+              ? `Cremation asked ${rows} row(s); removals apply at the next step.`
+              : panel.refusalText(reason),
+            fired ? "success" : "default",
+          );
+        }
         return undefined;
       },
       (error) => {
-        patch(key, { running: false, failed: "error" });
-        toast("Cremation failed.", "error");
+        if (entryOf(sessionId)?.started === true) return undefined;
+        const reason = panel.reasonOf(error);
+        patch(key, { running: false, failed: reason });
+        toast(`Cremation failed: ${reason}.`, "error");
         return undefined;
       },
     );
   }
 
+  function keepView(sessionId, view) {
+    views.Set({ byKey: { ...views.Get().byKey, [sessionId]: view } });
+  }
+
   function load(sessionId) {
-    return call("policy.get", { sessionID: sessionId }).then((view) => {
-      state.view = view;
-    });
+    return ask("policy.get", { sessionID: sessionId }).then(
+      (view) => keepView(sessionId, view),
+      refused,
+    );
   }
 
   function refused(error) {
@@ -111,7 +127,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const input = { sessionID: sessionId, ...(reset === true ? { clear: true } : body) };
     return call("policy.set", input).then(
       (view) => {
-        if (view.ok === true) state.view = view;
+        if (view.ok === true) keepView(sessionId, view);
         else toast(panel.refusalText(view.reason), "default");
       },
       refused,
@@ -119,20 +135,20 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function step(sessionId, tier, delta) {
-    const view = state.view;
+    const view = views.Get().byKey[sessionId] ?? null;
     if (view === null) return undefined;
     const current = view.storedPercent?.[tier] ?? view.effectivePercent?.[tier];
     if (typeof current !== "number") return undefined;
-    return set(sessionId, { [tier]: menu.clamp(current + delta) });
+    return set(sessionId, { [`${tier}Percent`]: menu.clamp(current + delta) });
   }
 
   function saveDefaults(sessionId) {
-    const view = state.view;
+    const view = views.Get().byKey[sessionId] ?? null;
     if (view === null) return undefined;
     const body = {};
     for (const tier of ["t1", "t2", "t3"]) {
       const percent = view.storedPercent?.[tier];
-      if (typeof percent === "number") body[tier] = percent;
+      if (typeof percent === "number") body[`${tier}Percent`] = percent;
     }
     if (typeof view.storedAutoPrune === "boolean") body.autoPrune = view.storedAutoPrune;
     if (typeof view.storedStopAutoTriggerNearCompaction === "boolean") {
@@ -157,7 +173,7 @@ module.exports = plugin.defineWindow((ctx) => {
     );
   }
 
-  const env = { Server, Sessions, Models, I18n, state, entryOf, load, set, step, command, saveDefaults, clearDefaults };
+  const env = { Server, Sessions, Models, I18n, views, entryOf, load, set, step, command, saveDefaults, clearDefaults };
 
   function fillOf(sessionId) {
     const session = Sessions.Get(sessionId);
@@ -171,14 +187,10 @@ module.exports = plugin.defineWindow((ctx) => {
     id: "cremator-status",
     order: 10,
     show(props) {
-      const entry = entryOf(props.sessionId);
-      const capsule = panel.pillCapsule(entry, fillOf(props.sessionId));
+      const capsule = panel.pillCapsule(entryOf(props.sessionId), fillOf(props.sessionId));
       const view = { label: capsule.label };
       if (capsule.label !== "CREMATOR") view.title = "CREMATOR";
       if (capsule.tone !== undefined) view.tone = capsule.tone;
-      const row = { id: "cremate", label: "Cremate now", run: () => command("cremate", props.sessionId) };
-      if (entry !== undefined && entry.fired === false && typeof entry.reason === "string") row.detail = entry.reason;
-      view.rows = [row];
       return view;
     },
     renderMenu(view, props) {

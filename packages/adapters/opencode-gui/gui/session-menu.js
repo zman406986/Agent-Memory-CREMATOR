@@ -75,8 +75,8 @@ function switchRow(key, label, checked, disabled, onChange) {
 function menu(env, props) {
   const session = env.Sessions.Get(props.sessionId);
   if (session == null) return null;
-  const language = languageOf(env.I18n.Locale());
-  const view = env.state.view;
+  const language = languageOf(env.I18n.Locale().tag);
+  const view = env.views.Get().byKey[props.sessionId] ?? null;
   const on = view !== null && view.ok === true && view.tiered === true;
   const rows = [ui.box({ w: "full", px: 12, pt: 8 }, [strong("Session settings")])];
 
@@ -116,12 +116,13 @@ function menu(env, props) {
   rows.push(action("clear-defaults", "Clear the all-sessions defaults", () => env.clearDefaults(props.sessionId)));
 
   const entry = env.entryOf(props.sessionId);
-  if (entry !== undefined && entry.last !== null) {
-    rows.push(ui.box({ w: "full", px: 12, py: 4 }, [muted(`Last pass: ${panel.passLabel(entry.last)}`)]));
-  }
-  if (entry !== undefined && entry.failed !== null) {
-    rows.push(ui.box({ w: "full", px: 12 }, [muted(panel.refusalText(entry.failed))]));
-  }
+  const last = entry !== undefined && entry.last !== null && typeof entry.last === "object" ? entry.last : null;
+  let lastLine = null;
+  if (entry !== undefined && entry.fired === true) lastLine = `Last pass: asked ${panel.whole(entry.rows)} row(s).`;
+  else if (last !== null) lastLine = `Last pass: ${panel.passLabel(last)}`;
+  else if (entry !== undefined && typeof entry.failed === "string") lastLine = `Last pass failed: ${entry.failed}.`;
+  else if (entry !== undefined && entry.fired === false && typeof entry.reason === "string") lastLine = `Last pass: ${panel.refusalText(entry.reason)}`;
+  if (lastLine !== null) rows.push(ui.box({ w: "full", px: 12, py: 4 }, [muted(lastLine)]));
 
   return ui.col({ w: 320, gap: 4, py: 6 }, rows);
 }

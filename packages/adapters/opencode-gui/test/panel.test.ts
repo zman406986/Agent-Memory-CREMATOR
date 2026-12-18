@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from '../../../../test/support/cases.mjs';
+import { runSuite, test } from '../../../../test/support/cases.mjs';
+import { loadGui } from './load-gui.mjs';
 
 type Spec = Record<string, any>;
 const root = fileURLToPath(new URL('..', import.meta.url));
-const gui = join(root, 'gui');
 const panel = createRequire(import.meta.url)('../gui/session-panel.js');
 
 function loadPanel(answer: Spec) {
@@ -16,7 +14,7 @@ function loadPanel(answer: Spec) {
   const calls: [string, string, Spec][] = [];
   const toasts: Spec[] = [];
   const listeners: ((event: Spec) => void)[] = [];
-  let state: Spec = { byKey: {} };
+  const saved: Record<string, Spec> = {};
   const services: Spec = {
     Server: {
       RpcAsync: async (rpc: string, method: string, input: Spec) => {
@@ -38,12 +36,15 @@ function loadPanel(answer: Spec) {
     },
     Models: { Get: () => ({ contextLimit: 1000 }) },
     Toast: { Show: (spec: Spec) => toasts.push(spec) },
-    I18n: { Locale: () => 'en' },
+    I18n: { Locale: () => ({ id: 'en', tag: 'en-US', name: 'English' }) },
     Store: {
-      Value: (_name: string, initial: Spec) => ({
-        Get: () => state,
-        Set: (value: Spec) => { state = value; },
-      }),
+      Memory: (name: string, initial: Spec) => {
+        if (!(name in saved)) saved[name] = initial;
+        return {
+          Get: () => saved[name],
+          Set: (value: Spec) => { saved[name] = value; },
+        };
+      },
     },
   };
   const plugin = {
@@ -56,14 +57,11 @@ function loadPanel(answer: Spec) {
       return { setup };
     },
   };
-  const ui = new Proxy({}, { get: (_target, kind: string) => (props: Spec, children: unknown) => ({ kind, props, children }) });
-  const require = (id: string) =>
-    id === '@opencode/plugin' ? plugin : id === '@opencode/ui' ? ui : createRequire(import.meta.url)(resolve(gui, id));
-  const source = readFileSync(join(gui, 'init.js'), 'utf8');
-  new Function('require', 'module', source)(require, { exports: {} });
+  const ui = new Proxy({}, { get: (_target, kind: string) => (props: Spec, children: unknown) => ({ kind, props, children: Array.isArray(children) ? children : [] }) });
+  loadGui('init.js', { '@opencode/plugin': plugin, '@opencode/ui': ui });
   const fire = (type: string, data: Spec) => { for (const listener of [...listeners]) listener({ type, data, serverId: 'local' }); };
   const show = () => pills[0]?.show({ sessionId: 's1', directory: root }) as Spec;
-  return { pills, commands, calls, toasts, fire, show };
+  return { pills, commands, calls, toasts, fire, show, views: saved['cremator-policy'] as Spec };
 }
 
 test('setup adds one pill and one command and follows the server events', () => {
@@ -76,19 +74,33 @@ test('setup adds one pill and one command and follows the server events', () => 
   assert.equal(show().label, 'Cremating…');
   assert.equal(show().tone, 'warning');
   fire(panel.EVENTS[1], { sessionID: 's1', fired: true, rows: 2 });
+  assert.equal(show().label, '15% ctx');
+  assert.equal(show().tone, undefined);
+  fire(panel.EVENTS[1], { sessionID: 's1', fired: true, rows: 2 });
+  fire(panel.EVENTS[3], { sessionID: 's1', removals: 2, bytes: 0 });
   assert.equal(show().label, '2 units · ~0 B');
   assert.equal(show().tone, 'success');
-  fire(panel.EVENTS[1], { sessionID: 's1', fired: true, rows: 2 });
   assert.deepEqual(toasts, [{ title: 'CREMATOR', description: 'Cremation asked 2 row(s); removals apply at the next step.', variant: 'success' }]);
 });
 
-test('the cremate row calls the cremator-opencode server plugin for the open chat', async () => {
-  const { calls, show } = loadPanel({ ok: true, fired: true, rows: 1 });
-  const view = show();
-  const row = view.rows[0] as Spec;
-  assert.equal(row.id, 'cremate');
-  const done = row.run() as Promise<undefined>;
-  assert.equal(show().label, 'Cremating…');
-  await done;
-  assert.deepEqual(calls, [['cremator-opencode', 'cremate', { sessionID: 's1' }]]);
+test('a tier step and a cremate from the menu reach the server with the field names it reads', async () => {
+  const { pills, calls, toasts, views } = loadPanel({ ok: true, fired: true, rows: 1 });
+  views.byKey.s1 = { ok: true, tiered: true, storedPercent: { t1: 40 }, effectivePercent: { t1: 40 } };
+  const nodes: Spec[] = [];
+  const walk = (node: unknown) => {
+    if (node === null || typeof node !== 'object') return;
+    nodes.push(node as Spec);
+    for (const child of (node as Spec).children ?? []) walk(child);
+  };
+  walk(pills[0]?.renderMenu({}, { sessionId: 's1', directory: root }));
+  const press = (key: string) => nodes.find((node) => node.props?.key === key)?.props?.onPress() as Promise<undefined>;
+  await press('t1-up');
+  await press('cremate');
+  assert.deepEqual(calls, [
+    ['cremator-opencode', 'policy.set', { sessionID: 's1', t1Percent: 45 }],
+    ['cremator-opencode', 'cremate', { sessionID: 's1' }],
+  ]);
+  assert.deepEqual(toasts, [{ title: 'CREMATOR', description: 'Cremation asked 1 row(s); removals apply at the next step.', variant: 'success' }]);
 });
+
+runSuite('packages/adapters/opencode-gui/test/panel.test.ts');

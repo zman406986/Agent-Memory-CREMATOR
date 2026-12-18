@@ -12,8 +12,8 @@ OpenCode 2.6.0 or later, with `cremator-opencode` listed as well:
 { "plugin": ["cremator-opencode", "cremator-opencode-gui"] }
 ```
 
-OpenCode asks once for the `server-write` capability the manifest declares. OpenCode below 2.6.0
-does not load this package: there the panel comes from `cremator-opencode` itself.
+OpenCode asks once for the `server-write` capability the manifest declares. Do not list it below 2.6.0: there OpenCode refuses the load with `Plugin entrypoint not found`, and the
+panel comes from `cremator-opencode` itself.
 
 ## What it draws
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from '../../../../test/support/cases.mjs';
+import { runSuite, test } from '../../../../test/support/cases.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
@@ -25,3 +25,5 @@ test('the folder OpenCode resolves for ./gui-experimental loads without a build'
     }
   }
 });
+
+runSuite('packages/adapters/opencode-gui/test/plugin-folder.test.ts');

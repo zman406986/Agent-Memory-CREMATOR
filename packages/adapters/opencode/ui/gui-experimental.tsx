@@ -23,9 +23,8 @@ import { formatTokens } from '../src/tier-policy';
 import * as panel from '../../opencode-gui/gui/session-panel.js';
 
 const {
-  RPC_ID, EVENTS, RETRY_MS, POLICY_RETRY_MS, POLICY_RETRY_LIMIT, KB, MB,
-  isObject, count, usedTokens, lastAssistantWithUsage, contextStatus, oneDecimal, formatBytes, passLabel,
-  refusalText, payload, words, whole, reasonOf, policyUnavailable, outputOf, eventStep, pillCapsule,
+  RPC_ID, EVENTS, RETRY_MS, POLICY_RETRY_MS, POLICY_RETRY_LIMIT, contextStatus, passLabel,
+  refusalText, words, whole, reasonOf, policyUnavailable, outputOf, eventStep,
 } = panel;
 
 const Command = Object.freeze({ kind: 'registry', id: 'command' });

@@ -3,6 +3,10 @@
   "version": "0.2.6",
   "private": false,
   "license": "Apache-2.0",
+  "author": {
+    "name": "zman406986",
+    "url": "https://github.com/zman406986"
+  },
   "description": "CREMATOR desktop panel for OpenCode 2.6.0 and later: a Psychoscript GUI plugin that drives the cremator-opencode server plugin.",
   "keywords": [
     "context-management",
