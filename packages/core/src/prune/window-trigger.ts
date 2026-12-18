@@ -100,6 +100,7 @@ export interface TriggerPolicyOverrides {
   readonly t2PostPassRatio: number | null;
   readonly tierLineRatio: number | null;
   readonly stopAutoTriggerNearCompaction?: boolean;
+  readonly prunePrefetch?: boolean;
 }
 
 export const DEFAULT_TIERED_COMPACTION: TieredCompactionConfig = Object.freeze({

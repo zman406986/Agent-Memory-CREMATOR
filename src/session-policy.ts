@@ -15,6 +15,7 @@ export interface SessionPolicy {
   readonly t2PostPassRatio?: number;
   readonly tierLineRatio?: number;
   readonly stopAutoTriggerNearCompaction?: boolean;
+  readonly prunePrefetch?: boolean;
 }
 
 export const SESSION_POLICY_DEFAULTS = Object.freeze({
@@ -28,6 +29,7 @@ export const SESSION_POLICY_DEFAULTS = Object.freeze({
 export interface SessionPolicyConfigView {
   readonly pruneThresholdTokens: number | null;
   readonly tieredCompaction: TieredCompactionConfig | null;
+  readonly prunePrefetch?: boolean;
 }
 
 export interface SessionDefaults {
@@ -36,6 +38,7 @@ export interface SessionDefaults {
   readonly t2PostPassRatio?: number;
   readonly tierLineRatio?: number;
   readonly stopAutoTriggerNearCompaction?: boolean;
+  readonly prunePrefetch?: boolean;
 }
 
 export const SESSION_DEFAULTS_CONFIG_KEY = 'sessionDefaults';
@@ -46,6 +49,7 @@ export interface StoredSessionDefaults {
   readonly t2Percent?: number;
   readonly t3Percent?: number;
   readonly stopAutoTriggerNearCompaction?: boolean;
+  readonly prunePrefetch?: boolean;
 }
 
 export const EMPTY_SESSION_DEFAULTS: SessionDefaults = Object.freeze({});
@@ -80,6 +84,7 @@ export interface EffectiveSessionPolicy {
   readonly t3Tokens: number | null;
   readonly t3MaxPercent: number | null;
   readonly stopAutoTriggerNearCompaction: boolean;
+  readonly prunePrefetch: boolean;
 }
 
 export class SessionPolicyError extends Error {
@@ -105,7 +110,7 @@ export class SessionPolicyFileUnreadable extends SessionPolicyError {
 
 const EMPTY_POLICY: SessionPolicy = Object.freeze({});
 const POLICY_KEYS = new Set(['enabled', 't1TriggerRatio', 'pruneThresholdTokens',
-  't2PostPassRatio', 'tierLineRatio', 'stopAutoTriggerNearCompaction']);
+  't2PostPassRatio', 'tierLineRatio', 'stopAutoTriggerNearCompaction', 'prunePrefetch']);
 const RETIRED_POLICY_KEYS = new Set(['t2MinT1Count', 't3MinT2Count']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,6 +156,7 @@ export function validateSessionPolicy(value: unknown,
     t2PostPassRatio?: number;
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = {};
   if ('enabled' in value) {
     if (typeof value['enabled'] !== 'boolean') {
@@ -193,6 +199,12 @@ export function validateSessionPolicy(value: unknown,
     }
     policy.stopAutoTriggerNearCompaction = value['stopAutoTriggerNearCompaction'];
   }
+  if ('prunePrefetch' in value) {
+    if (typeof value['prunePrefetch'] !== 'boolean') {
+      throw new SessionPolicyError('prunePrefetch must be a boolean');
+    }
+    policy.prunePrefetch = value['prunePrefetch'];
+  }
   return Object.freeze(policy);
 }
 
@@ -231,6 +243,7 @@ export function readSessionDefaults(value: unknown,
     t2PostPassRatio?: number;
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = {};
   if (raw['enabled'] !== undefined) {
     if (typeof raw['enabled'] === 'boolean') defaults.enabled = raw['enabled'];
@@ -241,6 +254,13 @@ export function readSessionDefaults(value: unknown,
       defaults.stopAutoTriggerNearCompaction = raw['stopAutoTriggerNearCompaction'];
     } else {
       onDropped?.('stopAutoTriggerNearCompaction');
+    }
+  }
+  if (raw['prunePrefetch'] !== undefined) {
+    if (typeof raw['prunePrefetch'] === 'boolean') {
+      defaults.prunePrefetch = raw['prunePrefetch'];
+    } else {
+      onDropped?.('prunePrefetch');
     }
   }
   for (const [stored, ratio] of [['t1Percent', 't1TriggerRatio'],
@@ -354,10 +374,11 @@ export function boundarySettingsOf(input: {
   readonly windowTokens: number | null;
   readonly defaults: SessionDefaults;
   readonly modelSettings: ModelSettings;
+  readonly config?: { readonly prunePrefetch?: boolean };
 }, onRefused?: (message: string, source: 'session' | 'model') => void): TriggerPolicyOverrides {
   const source = input.parent ?? input.session;
   return triggerOverridesOf(source.policy, input.windowTokens, input.defaults,
-    modelEntryOf(input.modelSettings, source.modelKey), onRefused);
+    modelEntryOf(input.modelSettings, source.modelKey), onRefused, input.config);
 }
 
 export type SettingsLayer = 'session' | 'model' | 'defaults' | 'mixed';
@@ -368,6 +389,7 @@ const SETTINGS_VALUE_WORDS = Object.freeze({
   t2: 'the tier 2 share',
   t3: 'the tier 3 line',
   stop: 'the stop near compaction switch',
+  prefetch: 'the background in cremate switch',
 });
 
 export interface SettingsLayers {
@@ -378,7 +400,8 @@ export interface SettingsLayers {
 }
 
 export function settingsLayersOf(policy: SessionPolicy,
-  modelEntry: ModelSettingsEntry | null, entrySizeRefused = false): SettingsLayers {
+  modelEntry: ModelSettingsEntry | null, entrySizeRefused = false,
+  defaultsInForce: SessionDefaults = EMPTY_SESSION_DEFAULTS): SettingsLayers {
   const session: string[] = [];
   const model: string[] = [];
   const defaults: string[] = [];
@@ -398,6 +421,8 @@ export function settingsLayersOf(policy: SessionPolicy,
   else defaults.push(SETTINGS_VALUE_WORDS.t3);
   if (policy.stopAutoTriggerNearCompaction !== undefined) session.push(SETTINGS_VALUE_WORDS.stop);
   else defaults.push(SETTINGS_VALUE_WORDS.stop);
+  if (policy.prunePrefetch !== undefined) session.push(SETTINGS_VALUE_WORDS.prefetch);
+  else if (defaultsInForce.prunePrefetch !== undefined) defaults.push(SETTINGS_VALUE_WORDS.prefetch);
   const supplied = [session, model, defaults].filter(list => list.length > 0).length;
   const layer: SettingsLayer = supplied !== 1
     ? 'mixed' : session.length > 0 ? 'session' : model.length > 0 ? 'model' : 'defaults';
@@ -417,11 +442,13 @@ export function sessionDefaultsFromEffective(
     t2Percent: number;
     t3Percent: number;
     stopAutoTriggerNearCompaction: boolean;
+    prunePrefetch: boolean;
   } = {
     enabled: effective.enabled,
     t2Percent: sliderPercent(effective.t2PostPassRatio),
     t3Percent: sliderPercent(effective.tierLineRatio),
     stopAutoTriggerNearCompaction: effective.stopAutoTriggerNearCompaction,
+    prunePrefetch: effective.prunePrefetch,
   };
   if (effective.t1TriggerRatio !== null) {
     defaults.t1Percent = sliderPercent(effective.t1TriggerRatio);
@@ -436,6 +463,7 @@ export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaul
     t2Percent?: number;
     t3Percent?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = {};
   if (defaults.enabled !== undefined) stored.enabled = defaults.enabled;
   if (defaults.t1TriggerRatio !== undefined) stored.t1Percent = sliderPercent(defaults.t1TriggerRatio);
@@ -444,6 +472,7 @@ export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaul
   if (defaults.stopAutoTriggerNearCompaction !== undefined) {
     stored.stopAutoTriggerNearCompaction = defaults.stopAutoTriggerNearCompaction;
   }
+  if (defaults.prunePrefetch !== undefined) stored.prunePrefetch = defaults.prunePrefetch;
   return Object.freeze(stored);
 }
 
@@ -456,6 +485,9 @@ export function sessionDefaultsResetWords(field: string): string {
   }
   if (field === 'stopAutoTriggerNearCompaction') {
     return 'Reset the near-compaction stop to the default: the stored value is not true or false.';
+  }
+  if (field === 'prunePrefetch') {
+    return 'Reset the background in cremate switch to the default: the stored value is not true or false.';
   }
   const label = field === 't1Percent' ? 'T1' : field === 't2Percent' ? 'T2' : 'T3';
   return `Reset ${label} to the default: the stored value is not a whole percent from 10 to 99.`;
@@ -484,6 +516,7 @@ export function mergeSessionPolicy(base: SessionPolicy,
     t2PostPassRatio?: number;
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = { ...base, ...patch };
   if ('pruneThresholdTokens' in patch) delete merged.t1TriggerRatio;
   else if ('t1TriggerRatio' in patch) delete merged.pruneThresholdTokens;
@@ -526,6 +559,7 @@ function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): Sess
     t2PostPassRatio?: number;
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = {};
   if (typeof parsed['enabled'] === 'boolean') policy.enabled = parsed['enabled'];
   else if ('enabled' in parsed) {
@@ -537,6 +571,12 @@ function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): Sess
   } else if ('stopAutoTriggerNearCompaction' in parsed) {
     resets.push({ field: 'stopAutoTriggerNearCompaction',
       message: 'Reset the near-compaction stop to the default: the stored value is not true or false.' });
+  }
+  if (typeof parsed['prunePrefetch'] === 'boolean') {
+    policy.prunePrefetch = parsed['prunePrefetch'];
+  } else if ('prunePrefetch' in parsed) {
+    resets.push({ field: 'prunePrefetch',
+      message: 'Reset the background in cremate switch to the default: the stored value is not true or false.' });
   }
   const t1TriggerRatio = salvageRatio(parsed['t1TriggerRatio']);
   if (t1TriggerRatio !== null) policy.t1TriggerRatio = t1TriggerRatio;
@@ -600,6 +640,7 @@ export function repairSessionPolicyForWindow(policy: SessionPolicy,
     t2PostPassRatio?: number;
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
+    prunePrefetch?: boolean;
   } = { ...policy };
   const resets: PolicyReset[] = [];
   for (const field of ['t1TriggerRatio', 't2PostPassRatio', 'tierLineRatio'] as const) {
@@ -775,6 +816,7 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
     stopAutoTriggerNearCompaction: policy.stopAutoTriggerNearCompaction
       ?? defaults.stopAutoTriggerNearCompaction
       ?? SESSION_POLICY_DEFAULTS.stopAutoTriggerNearCompaction,
+    prunePrefetch: policy.prunePrefetch ?? defaults.prunePrefetch ?? config.prunePrefetch ?? false,
   });
 }
 
@@ -782,7 +824,8 @@ export function triggerOverridesOf(policy: SessionPolicy,
   windowTokens: number | null,
   defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS,
   modelEntry: ModelSettingsEntry | null = null,
-  onRefused?: (message: string, source: 'session' | 'model') => void): TriggerPolicyOverrides {
+  onRefused?: (message: string, source: 'session' | 'model') => void,
+  config: { readonly prunePrefetch?: boolean } | null = null): TriggerPolicyOverrides {
   let entryTokens: number | null = null;
   if (modelEntry !== null) {
     if (modelEntry.t1Percent !== undefined) {
@@ -834,5 +877,6 @@ export function triggerOverridesOf(policy: SessionPolicy,
     stopAutoTriggerNearCompaction: policy.stopAutoTriggerNearCompaction
       ?? defaults.stopAutoTriggerNearCompaction
       ?? SESSION_POLICY_DEFAULTS.stopAutoTriggerNearCompaction,
+    prunePrefetch: policy.prunePrefetch ?? defaults.prunePrefetch ?? config?.prunePrefetch ?? false,
   };
 }

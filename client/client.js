@@ -41,50 +41,95 @@
   var SLIDER_MIN = 10;
   var SLIDER_MAX = 99;
 
-  var TIER_COPY = {
+  var LOCALE_NS = 'cremator';
+  var PLACEHOLDER = 'XX';
+  var TIER_LINES = {
+    t1: 'T1 auto cremate every new > XX',
+    t2: 'T2 queue a fold at the compaction point if post T1 total > XX',
+    t3: 'T3 compact if post T2 total > XX'
+  };
+  var STRINGS = {
     en: {
-      t1: { prefix: 'T1 auto cremate every new >', suffix: '' },
-      t2: { prefix: 'T2 queue a fold at the compaction point if post T1 total >', suffix: '' },
-      t3: { prefix: 'T3 compact if post T2 total >', suffix: '' },
-      option: 'stop auto trigger if nearing compaction',
-      foldArmed: 'Fold due; runs at the compaction point',
-      foldArmedNextT1: 'Fold due; runs at the next T1 point',
-      t1StoodDown: 'Tier 1 is stood down; the fold runs at the compaction point',
-      t1StoodDownNoFold: 'Tier 1 is stood down; no fire and no fold until the reading drops below the bar',
-      t1AutoOff: 'Automatic cremate is off',
-      barAboveWindow: 'T1 bar is above the context window, so automatic tier 1 cannot fire',
-      windowDefault: 'default'
+      'Freed': 'Freed',
+      'Auto cremate': 'Auto cremate',
+      'stop auto trigger if nearing compaction': 'stop auto trigger if nearing compaction',
+      'T1 auto cremate every new > XX': 'T1 auto cremate every new > XX',
+      'T2 queue a fold at the compaction point if post T1 total > XX': 'T2 queue a fold at the compaction point if post T1 total > XX',
+      'T3 compact if post T2 total > XX': 'T3 compact if post T2 total > XX',
+      'background in cremate (saves less but won\'t interrupt)': 'background in cremate (saves less but won\'t interrupt)',
+      'Next T1 fire: XX tokens': 'Next T1 fire: XX tokens',
+      'T1 cremate now': 'T1 cremate now',
+      'T2 cremate now': 'T2 cremate now',
+      'Save current settings as all sessions default': 'Save current settings as all sessions default',
+      'default': 'default',
+      'Fold due; runs at the compaction point': 'Fold due; runs at the compaction point',
+      'Fold due; runs at the next T1 point': 'Fold due; runs at the next T1 point',
+      'Tier 1 is stood down; the fold runs at the compaction point': 'Tier 1 is stood down; the fold runs at the compaction point',
+      'Tier 1 is stood down; no fire and no fold until the reading drops below the bar': 'Tier 1 is stood down; no fire and no fold until the reading drops below the bar',
+      'Automatic cremate is off': 'Automatic cremate is off',
+      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 bar is above the context window, so automatic tier 1 cannot fire'
     },
     zh: {
-      t1: { prefix: '增量每 >', suffix: '时触发 T1 自动焚化' },
-      t2: { prefix: '当T1结果 >', suffix: '时排队，到压缩点再折叠古早内容' },
-      t3: { prefix: '当T2结果 >', suffix: '时触发 T3 压缩古早内容' },
-      option: '接近压缩点时停止自动触发',
-      foldArmed: '折叠已排队；将在压缩点执行',
-      foldArmedNextT1: '折叠已排队；将在下一个 T1 点执行',
-      t1StoodDown: 'T1 已停用；折叠将在压缩点执行',
-      t1StoodDownNoFold: 'T1 已停用；读数降到阈值以下之前不触发，也不折叠',
-      t1AutoOff: '自动焚化已关闭',
-      barAboveWindow: 'T1 增量高于上下文窗口，自动 T1 不会触发',
-      windowDefault: '默认'
+      'Freed': '已节省',
+      'Auto cremate': '自动焚烧',
+      'stop auto trigger if nearing compaction': '上下文接近上限时停止自动焚烧',
+      'T1 auto cremate every new > XX': '上下文每新增 > XX  时触发T1焚烧',
+      'T2 queue a fold at the compaction point if post T1 total > XX': 'T1留下尾巴 > XX  时用T2焚烧代替下次压缩',
+      'T3 compact if post T2 total > XX': 'T2留下尾巴 > XX  时用T3压缩',
+      'background in cremate (saves less but won\'t interrupt)': '后台焚烧（节省变少，但不干扰会话）',
+      'Next T1 fire: XX tokens': '下次T1触发点：XX 词元',
+      'T1 cremate now': '立即触发T1',
+      'T2 cremate now': '立即触发T2',
+      'Save current settings as all sessions default': '保存当前设置为所有会话默认',
+      'default': '默认',
+      'Fold due; runs at the compaction point': '折叠已排队；将在压缩点执行',
+      'Fold due; runs at the next T1 point': '折叠已排队；将在下一个 T1 点执行',
+      'Tier 1 is stood down; the fold runs at the compaction point': 'T1 已停用；折叠将在压缩点执行',
+      'Tier 1 is stood down; no fire and no fold until the reading drops below the bar': 'T1 已停用；读数降到阈值以下之前不触发，也不折叠',
+      'Automatic cremate is off': '自动焚化已关闭',
+      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 增量高于上下文窗口，自动 T1 不会触发'
     }
   };
-  function menuLanguage() {
-    var tag = '';
+  var boundTranslate = function (key) { return key; };
+  function installLocale(ctx) {
     try {
-      if (typeof window !== 'undefined' && window) {
-        if (window.navigator) tag = window.navigator.language || '';
-      } else if (typeof navigator !== 'undefined' && navigator) {
-        tag = navigator.language || '';
-      }
+      if (!ctx || !ctx.locale || typeof ctx.locale.register !== 'function'
+        || typeof ctx.locale.bind !== 'function') return;
+      boundTranslate = ctx.locale.bind(LOCALE_NS);
+      ctx.effect(function () { return ctx.locale.register(LOCALE_NS, STRINGS); },
+        'cremator: popover strings');
     } catch (error) {
-      tag = '';
+      warnOnce(error, 'popover strings');
     }
-    return /^zh(?:[-_]|$)/i.test(String(tag).trim()) ? 'zh' : 'en';
+  }
+  function splitAtPlaceholder(line) {
+    var at = line.indexOf(PLACEHOLDER);
+    if (at < 0) return { prefix: line, suffix: '' };
+    return { prefix: line.slice(0, at).replace(/\s+$/, ''), suffix: line.slice(at + PLACEHOLDER.length) };
+  }
+  function fillPlaceholder(line, value) {
+    return String(line).replace(PLACEHOLDER, String(value));
+  }
+  function popoverCopy(t) {
+    return {
+      t1: splitAtPlaceholder(t(TIER_LINES.t1)),
+      t2: splitAtPlaceholder(t(TIER_LINES.t2)),
+      t3: splitAtPlaceholder(t(TIER_LINES.t3)),
+      option: t('stop auto trigger if nearing compaction'),
+      foldArmed: t('Fold due; runs at the compaction point'),
+      foldArmedNextT1: t('Fold due; runs at the next T1 point'),
+      t1StoodDown: t('Tier 1 is stood down; the fold runs at the compaction point'),
+      t1StoodDownNoFold: t('Tier 1 is stood down; no fire and no fold until the reading drops below the bar'),
+      t1AutoOff: t('Automatic cremate is off'),
+      barAboveWindow: t('T1 bar is above the context window, so automatic tier 1 cannot fire'),
+      windowDefault: t('default')
+    };
   }
   var WARNING_ABOVE = 40;
   var T2_WARNING = 'Setting T2 bar too high means T1 will do more work near the harness\' native compaction point, good for maximizing context window but bad for cost savings.';
   var T3_WARNING = 'T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
+  var PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
+  var PREFETCH_NEEDS_AUTO = 'Turn on Auto cremate to use this';
 
   function clampPercent(value, max) {
     var number = typeof value === 'number' && isFinite(value) ? Math.round(value) : SLIDER_MIN;
@@ -170,6 +215,7 @@
         windowKnown: windowKnown,
         tiered: tiered,
         enabled: effective.enabled !== false,
+        prefetch: effective.prunePrefetch === true,
         t1: storedT1Percent !== null ? clampPercent(storedT1Percent, SLIDER_MAX)
           : t1BarPercent !== null ? t1BarPercent
             : percentOfRatio(effective.t1TriggerRatio, 25, SLIDER_MAX),
@@ -184,13 +230,14 @@
           t3: countOf(effective.t3Tokens)
         },
         stored: settingsSource === 'parent' ? {
-          auto: false, t1: false, t2: false, t3: false, stopNear: false
+          auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false
         } : {
           auto: stored.enabled !== undefined,
           t1: stored.t1TriggerRatio !== undefined || stored.pruneThresholdTokens !== undefined,
           t2: stored.t2PostPassRatio !== undefined,
           t3: stored.tierLineRatio !== undefined,
-          stopNear: stored.stopAutoTriggerNearCompaction !== undefined
+          stopNear: stored.stopAutoTriggerNearCompaction !== undefined,
+          prefetch: stored.prunePrefetch !== undefined
         },
         storedPercent: settingsSource === 'parent' ? {
           t1: null, t2: null, t3: null
@@ -246,6 +293,7 @@
       var windowTokens = count(payload.windowTokens);
       return {
         enabled: effective.enabled,
+        prefetch: effective.prunePrefetch === true,
         t1: percent(effective.t1TriggerRatio),
         t2: percent(effective.t2PostPassRatio),
         t3: percent(effective.tierLineRatio),
@@ -612,6 +660,7 @@
       } catch (ignored) {
         sessionId = '';
       }
+      var t = typeof props.t === 'function' ? props.t : boundTranslate;
       var data = useCremated(sessionId);
       var openState = React.useState(false);
       var open = openState[0];
@@ -704,6 +753,7 @@
         var keys = [];
         if (typeof body.enabled === 'boolean') keys.push('enabled');
         if (typeof body.stopAutoTriggerNearCompaction === 'boolean') keys.push('stopNear');
+        if (typeof body.prunePrefetch === 'boolean') keys.push('prefetch');
         if (typeof body.t1TriggerRatio === 'number') keys.push('t1');
         if (typeof body.t2PostPassRatio === 'number') keys.push('t2');
         if (typeof body.tierLineRatio === 'number') keys.push('t3');
@@ -884,9 +934,10 @@
       function adoptedDraft(view, owner, barred) {
         var next = {
           enabled: view.enabled, t1: view.t1, t2: view.t2, t3: view.t3,
-          stopNear: view.stopNear !== false
+          stopNear: view.stopNear !== false,
+          prefetch: view.prefetch === true
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (!queuedField(owner, key, barred)) continue;
@@ -901,9 +952,10 @@
         if (!current) return current;
         var next = {
           enabled: current.enabled, t1: current.t1, t2: current.t2, t3: current.t3,
-          stopNear: current.stopNear
+          stopNear: current.stopNear,
+          prefetch: current.prefetch
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (dragWaiting(entry.session, key)) continue;
@@ -913,7 +965,7 @@
             if (pending !== null) next[key] = pending;
             continue;
           }
-          next[key] = key === 'stopNear' ? view.stopNear !== false : view[key];
+          next[key] = key === 'prefetch' ? view.prefetch === true : key === 'stopNear' ? view.stopNear !== false : view[key];
         }
         return next;
       }
@@ -1106,6 +1158,10 @@
             }
             continue;
           }
+          if (field === 'prefetch') {
+            if (typeof body.prunePrefetch === 'boolean') value = body.prunePrefetch;
+            continue;
+          }
           var ratio = field === 't1' ? body.t1TriggerRatio
             : field === 't2' ? body.t2PostPassRatio
               : field === 't3' ? body.tierLineRatio : undefined;
@@ -1141,6 +1197,13 @@
               body.stopAutoTriggerNearCompaction = nextDraft.stopNear === true;
             }
           }
+          else if (key === 'prefetch') {
+            var storedPrefetch = projected('prefetch');
+            if (storedPrefetch === null || storedPrefetch !== nextDraft.prefetch) {
+              if (body === null) body = {};
+              body.prunePrefetch = nextDraft.prefetch === true;
+            }
+          }
           else if (key === 't1') include('t1', 't1TriggerRatio', nextDraft.t1 / 100);
           else if (key === 't2' && policy && policy.tiered) {
             include('t2', 't2PostPassRatio', nextDraft.t2 / 100);
@@ -1162,6 +1225,7 @@
           if (typeof failed.enabled === 'boolean') keys.push('enabled');
           if (typeof failed.stopAutoTriggerNearCompaction === 'boolean'
             && moved.indexOf('stopNear') < 0) keys.push('stopNear');
+          if (typeof failed.prunePrefetch === 'boolean' && moved.indexOf('prefetch') < 0) keys.push('prefetch');
           if (typeof failed.t1TriggerRatio === 'number' && moved.indexOf('t1') < 0) keys.push('t1');
           if (typeof failed.t2PostPassRatio === 'number' && moved.indexOf('t2') < 0) keys.push('t2');
           if (typeof failed.tierLineRatio === 'number' && moved.indexOf('t3') < 0) keys.push('t3');
@@ -1236,7 +1300,7 @@
           markFields(['enabled'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: !draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear
+            stopNear: draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('enabled');
@@ -1252,12 +1316,29 @@
           markFields(['stopNear'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: !draft.stopNear
+            stopNear: !draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('stopNear');
           if (stored === null || next.stopNear !== stored) {
             persist({ stopAutoTriggerNearCompaction: next.stopNear });
+          }
+        } catch (error) {  }
+      }
+
+      function onTogglePrefetch() {
+        try {
+          if (!draft || (policy && policy.settingsSource === 'parent')) return;
+          if (!draft.enabled) return;
+          markFields(['prefetch'], nextSeq(intentSeq, sessionId));
+          var next = {
+            enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
+            stopNear: draft.stopNear, prefetch: !draft.prefetch
+          };
+          setDraft(next);
+          var stored = projected('prefetch');
+          if (stored === null || next.prefetch !== stored) {
+            persist({ prunePrefetch: next.prefetch });
           }
         } catch (error) {  }
       }
@@ -1270,7 +1351,7 @@
           var intent = nextSeq(intentSeq, sessionId);
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear
+            stopNear: draft.stopNear, prefetch: draft.prefetch
           };
           next[key] = clampPercent(value, SLIDER_MAX);
           var keys = [key];
@@ -1283,7 +1364,7 @@
       function onReset() {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
-          markFields(['enabled', 't1', 't2', 't3', 'stopNear'], nextSeq(intentSeq, sessionId));
+          markFields(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'], nextSeq(intentSeq, sessionId));
           cancelScheduledSave();
           persist({ reset: true });
         } catch (error) {  }
@@ -1570,9 +1651,9 @@
         }
       }
 
-      function onCremateT1() { runManualItem('/cremate', 'T1 cremate now'); }
+      function onCremateT1() { runManualItem('/cremate', t('T1 cremate now')); }
 
-      function onCremateT2() { runManualItem('/cremate-t2', 'T2 cremate now'); }
+      function onCremateT2() { runManualItem('/cremate-t2', t('T2 cremate now')); }
 
       function onSaveAsDefault() {
         try {
@@ -1592,7 +1673,7 @@
           defaultsAttempt.current = attempt;
           setDefaultsWork({ busy: true, note: '' });
           armDefaultsWatchdog(attempt);
-          var pending = policyBody(['enabled', 't1', 't2', 't3', 'stopNear'],
+          var pending = policyBody(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'],
             draftRef.current || draft);
           if (!pending) {
             sendDefaults(attempt);
@@ -1776,7 +1857,7 @@
           }
         }, h('span', {
           style: { color: 'var(--dsw-alias-label-tertiary, GrayText)' }
-        }, 'Freed'), h('span', {
+        }, t('Freed')), h('span', {
           title: exact,
           style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 }
         }, label));
@@ -1792,8 +1873,7 @@
               style: { marginLeft: '6px', fontSize: '10px', opacity: '0.7' }
             }, typeof percent === 'number' ? 'stored ' + percent + '%' : 'stored');
           };
-          var language = menuLanguage();
-          var copies = TIER_COPY[language];
+          var copies = popoverCopy(t);
           var inheritedSettings = policy.settingsSource === 'parent';
           var sliderRow = function (key, value) {
             var copy = copies[key];
@@ -1930,8 +2010,8 @@
                 color: 'var(--dsw-alias-label-secondary, GrayText)',
                 fontVariantNumeric: 'tabular-nums'
               }
-            }, (earlier ? 'T1 growth target · ' : 'Next T1 fire: ')
-              + groupedTokens(policy.rearmAt) + ' tokens' + reason, triggerNote);
+            }, (earlier ? 'T1 growth target · ' + groupedTokens(policy.rearmAt) + ' tokens'
+              : fillPlaceholder(t('Next T1 fire: XX tokens'), groupedTokens(policy.rearmAt))) + reason, triggerNote);
           }
           var foldRow = null;
           if (policy.foldArmed) {
@@ -1987,10 +2067,10 @@
                 margin: '4px 0',
                 cursor: inheritedSettings ? 'not-allowed' : 'pointer'
               }
-            }, h('span', null, 'Auto cremate', storedMarker(policy.stored && policy.stored.auto)), h('input', {
+            }, h('span', null, t('Auto cremate'), storedMarker(policy.stored && policy.stored.auto)), h('input', {
               type: 'checkbox',
               checked: draft.enabled,
-              'aria-label': 'Auto cremate',
+              'aria-label': t('Auto cremate'),
               disabled: inheritedSettings,
               onChange: onToggleAuto,
               style: { margin: '0', cursor: inheritedSettings ? 'not-allowed' : 'pointer' }
@@ -2014,6 +2094,33 @@
               onChange: onToggleStopNear,
               style: { margin: '0', cursor: inheritedSettings ? 'not-allowed' : 'pointer' }
             })),
+            h('label', {
+              key: 'prefetch',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                margin: '4px 0',
+                cursor: inheritedSettings || !draft.enabled ? 'not-allowed' : 'pointer'
+              }
+            }, h('span', null, t(PREFETCH_LABEL),
+              storedMarker(policy.stored && policy.stored.prefetch)), h('input', {
+              type: 'checkbox',
+              checked: draft.prefetch === true,
+              'aria-label': t(PREFETCH_LABEL),
+              disabled: inheritedSettings || !draft.enabled,
+              onChange: onTogglePrefetch,
+              style: {
+                margin: '0',
+                cursor: inheritedSettings || !draft.enabled ? 'not-allowed' : 'pointer'
+              }
+            })),
+            !draft.enabled ? h('div', {
+              key: 'prefetch-reason',
+              role: 'note',
+              style: { margin: '0 0 4px', color: 'var(--dsw-alias-label-secondary, GrayText)' }
+            }, PREFETCH_NEEDS_AUTO) : null,
             h('div', { key: 'sliders' }, sliderRows),
             (typeof policy.t1BarTokens === 'number' && isFinite(policy.t1BarTokens)
               && typeof policy.windowTokens === 'number' && isFinite(policy.windowTokens)
@@ -2076,7 +2183,7 @@
                 font: 'inherit',
                 fontSize: '11px'
               }
-            }, 'T1 cremate now'), h('button', {
+            }, t('T1 cremate now')), h('button', {
               type: 'button',
               onClick: onCremateT2,
               disabled: !!(manualWork && manualWork.busy),
@@ -2091,7 +2198,7 @@
                 font: 'inherit',
                 fontSize: '11px'
               }
-            }, 'T2 cremate now')),
+            }, t('T2 cremate now'))),
             manualWork && manualWork.note ? h('div', {
               key: 'manual-note',
               role: 'status',
@@ -2129,7 +2236,7 @@
                 fontSize: '11px',
                 textAlign: 'left'
               }
-            }, 'Save current settings as all sessions default'), h('button', {
+            }, t('Save current settings as all sessions default')), h('button', {
               type: 'button',
               onClick: onReset,
               disabled: inheritedSettings,
@@ -2219,6 +2326,7 @@
     }
 
     function SessionDefaultsPage(props) {
+      var t = typeof props.t === 'function' ? props.t : boundTranslate;
       var workState = React.useState(null);
       var work = workState[0];
       var setWork = workState[1];
@@ -2302,7 +2410,7 @@
         setWork({ note: note });
       }
       try {
-        var copies = TIER_COPY[menuLanguage()];
+        var copies = popoverCopy(t);
         var view = props ? props.view : 'page';
         var form = props ? props.form : null;
         var state = form ? form.state : null;
@@ -2744,10 +2852,10 @@
               margin: '14px 0 0',
               cursor: 'pointer'
             }
-          }, h('span', null, 'Auto cremate', enabledUnset, enabledHint, enabledClear), h('input', {
+          }, h('span', null, t('Auto cremate'), enabledUnset, enabledHint, enabledClear), h('input', {
             type: 'checkbox',
             checked: enabledChecked,
-            'aria-label': 'Auto cremate',
+            'aria-label': t('Auto cremate'),
             onChange: onToggle,
             style: { margin: '0', cursor: 'pointer' }
           })),
@@ -2949,6 +3057,7 @@
     function apply(ctx) {
       try {
         pluginCtx = ctx;
+        installLocale(ctx);
         installCopyHide(ctx);
         var hasSlots = !!(ctx && ctx.slots);
         try {
@@ -2963,7 +3072,8 @@
             return ctx.slots.register({
               name: 'conversation.composer.dock',
               id: 'cremator-bytes',
-              order: 2
+              order: 2,
+              locale: LOCALE_NS,
             }, CrematedCounter);
           } catch (error) {
             warnOnce(error);
@@ -2974,7 +3084,8 @@
           try {
             return ctx.slots.register({
               name: 'plugins.row.config',
-              key: 'cremator-dsh#cremator'
+              key: 'cremator-dsh#cremator',
+              locale: LOCALE_NS,
             }, SessionDefaultsPage);
           } catch (error) {
             warnOnce(error);
@@ -2991,7 +3102,7 @@
       }
     }
 
-    return { inject: ['slots', 'remote.commands', 'uiConversation', 'sessions'], apply: apply };
+    return { inject: ['slots', 'remote.commands', 'uiConversation', 'sessions', 'locale'], apply: apply };
   }
 
   try {

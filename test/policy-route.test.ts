@@ -224,6 +224,7 @@ test('GET reports the defaults and the effective numbers in one payload', async 
       t3Tokens: 160_000,
       t3MaxPercent: 99,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     },
     defaults: {
       enabled: true,
@@ -307,6 +308,7 @@ test('the live session window wins over the configured one', async (t) => {
     t3Tokens: 80_000,
     t3MaxPercent: 99,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
 });
 
@@ -341,6 +343,7 @@ test('a live host point is reported but caps neither the line nor the tier-1 num
       t3Tokens: 80_000,
       t3MaxPercent: 99,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     });
   });
 
@@ -359,6 +362,7 @@ test('an unknown window leaves token counts null and keeps the ratio defaults', 
     t3Tokens: null,
     t3MaxPercent: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.equal((body['defaults'] as Record<string, unknown>)['t1TriggerRatio'], 0.25);
 });
@@ -1121,6 +1125,7 @@ function parsedDefaults(stored: StoredSessionDefaults): SessionDefaults {
     ...(stored.t3Percent === undefined ? {} : { tierLineRatio: stored.t3Percent / 100 }),
     ...(stored.stopAutoTriggerNearCompaction === undefined ? {} : {
       stopAutoTriggerNearCompaction: stored.stopAutoTriggerNearCompaction }),
+    ...(stored.prunePrefetch === undefined ? {} : { prunePrefetch: stored.prunePrefetch }),
   };
 }
 
@@ -1308,6 +1313,7 @@ test('a file naming one value does not name the layer that holds the bar',
     fullStore.write(fullRoot, 's1', {
       enabled: true, t1TriggerRatio: 0.2, t2PostPassRatio: 0.4, tierLineRatio: 0.4,
       stopAutoTriggerNearCompaction: true,
+      prunePrefetch: false,
     });
     const full = await payload(await handlePolicyRequest(makeHost(fullRoot, {
       store: fullStore,
@@ -1520,6 +1526,26 @@ test('a subagent with the override on answers only the parent\'s file',
       { t1TriggerRatio: 0.3, t2PostPassRatio: 0.45, tierLineRatio: 0.6 },
       'the child\'s own file still answers when the override is off');
   });
+test('a policy save and a save-as-default carry prunePrefetch', async (t) => {
+  const root = makeRoot(t);
+  let saved: StoredSessionDefaults = {};
+  const host = makeHost(root, {
+    readDefaults: () => ({}),
+    saveDefaults: async stored => { saved = stored; },
+  });
+  const put = await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1', 'PUT', { prunePrefetch: true }));
+  assert.equal(put.status, 200);
+  const read = await payload(await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1')));
+  assert.equal((read['effective'] as Record<string, unknown>)['prunePrefetch'], true);
+  assert.equal((read['policy'] as Record<string, unknown>)['prunePrefetch'], true);
+  const all = await handlePolicyRequest(host,
+    request('/cremator/policy?session=s1', 'PUT', { saveAsDefault: true }));
+  assert.equal(all.status, 200);
+  assert.equal(saved.prunePrefetch, true, 'the all-sessions default carries the switch');
+});
+
 runSuite('test/policy-route.test.ts');
 
 test('the GET reports the armed fold and the point it runs at', async (t) => {

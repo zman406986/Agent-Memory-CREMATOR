@@ -12,6 +12,7 @@ import type {
   HostCompactionPoint, RacoonsPluginConfig, RebuildHandoff,
 } from '../src/plugin.js';
 import { createRacoonsMount, resolvePluginConfig, resolveStorage } from '../src/plugin.js';
+import { SessionPolicyStore } from '../src/session-policy.js';
 
 const ROUTE = { provider: 'p', model: 'm' };
 const HOST_MAIN = {
@@ -394,6 +395,37 @@ test('prunePrefetch: false keeps the judge on the synchronous path', async () =>
     await second;
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
     assert.equal(entry.pruneRounds, 1);
+  } finally {
+    await h.mount.close();
+    rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
+
+test('a session switch off under a config on starts no prefetch', async () => {
+  const h = harness({
+    id: 's-prefetch-session-off',
+    config: prefetchConfig({ prunePrefetch: true }),
+    seed: seedArgumentsOnly,
+  });
+  try {
+    new SessionPolicyStore().write(h.root, h.session.id, { prunePrefetch: false });
+    h.mount.observeWire(mainWireOf(h.session.id));
+    const entry = await h.mount.sessionFor(h.session.id, h.session);
+    entry.billedPromptTokens = 82_000;
+    entry.latchBaselineScale = 'host';
+    await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(h.llm.calls.length, 0, 'the session switch off starts no prefetch under a config on');
+    assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
+
+    entry.billedPromptTokens = 105_000;
+    const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
+    await waitFor(() => h.llm.calls.length === 1);
+    h.llm.release(0);
+    await second;
+    assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
+    assert.equal(entry.pruneRounds, 1, 'the synchronous ask does the work');
   } finally {
     await h.mount.close();
     rmSync(h.root, { recursive: true, force: true });

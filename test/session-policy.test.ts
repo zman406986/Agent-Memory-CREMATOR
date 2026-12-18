@@ -123,6 +123,7 @@ test('effective numbers follow policy > config > defaults', () => {
     t3Tokens: 280_000,
     t3MaxPercent: 99,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
 
   assert.deepEqual(effectiveSessionPolicy({}, null, TIERED), {
@@ -135,6 +136,7 @@ test('effective numbers follow policy > config > defaults', () => {
     t3Tokens: null,
     t3MaxPercent: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   }, 'no window means no token counts');
 
   const shipped = {
@@ -241,6 +243,7 @@ test('only fields the file names become latch overrides', () => {
   assert.deepEqual(triggerOverridesOf({}, 400_000), {
     enabled: true, t1Tokens: null, t2PostPassRatio: null, tierLineRatio: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.equal(triggerOverridesOf({ t1TriggerRatio: 0.25 }, 400_000).t1Tokens, 100_000);
   assert.equal(triggerOverridesOf({ pruneThresholdTokens: 12_345 }, null).t1Tokens, 12_345);
@@ -250,10 +253,12 @@ test('only fields the file names become latch overrides', () => {
   assert.deepEqual(triggerOverridesOf({ enabled: false }, 400_000), {
     enabled: false, t1Tokens: null, t2PostPassRatio: null, tierLineRatio: null,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.deepEqual(triggerOverridesOf({ t2PostPassRatio: 0.3, tierLineRatio: 0.5 }, 400_000), {
     enabled: true, t1Tokens: null, t2PostPassRatio: 0.3, tierLineRatio: 0.5,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
 });
 
@@ -458,6 +463,19 @@ test('a session bar above the window is refused at the boundary too', () => {
     'without a default ratio no bar is invented');
   assert.equal(triggerOverridesOf({ pruneThresholdTokens: 150_000 }, 200_000).t1Tokens, 150_000,
     'a bar inside the window still applies');
+});
+
+
+test('prunePrefetch resolves through the session, the defaults and the config', () => {
+  assert.deepEqual(validateSessionPolicy({ prunePrefetch: true }), { prunePrefetch: true });
+  assert.throws(() => validateSessionPolicy({ prunePrefetch: 'on' }),
+    /prunePrefetch must be a boolean/u);
+  const view = { ...TIERED, prunePrefetch: true };
+  assert.equal(effectiveSessionPolicy({}, 400_000, view).prunePrefetch, true);
+  assert.equal(effectiveSessionPolicy({}, 400_000, view, { prunePrefetch: false }).prunePrefetch,
+    false, 'the all-sessions default beats the config');
+  assert.equal(effectiveSessionPolicy({ prunePrefetch: true }, 400_000, view,
+    { prunePrefetch: false }).prunePrefetch, true, 'the session beats both');
 });
 
 runSuite('test/session-policy.test.ts');

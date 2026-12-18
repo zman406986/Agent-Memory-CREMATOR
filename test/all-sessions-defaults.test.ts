@@ -95,10 +95,12 @@ test('a session without saved settings reads the defaults, and its own field win
   assert.deepEqual(triggerOverridesOf({}, 400_000, defaults), {
     enabled: false, t1Tokens: 120_000, t2PostPassRatio: 0.5, tierLineRatio: 0.6,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.deepEqual(triggerOverridesOf({ enabled: true }, 400_000, defaults), {
     enabled: true, t1Tokens: 120_000, t2PostPassRatio: 0.5, tierLineRatio: 0.6,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.deepEqual(EMPTY_SESSION_DEFAULTS, {});
 });
@@ -150,6 +152,7 @@ test('the row stores whole percents, and a bad one is named and dropped, never a
   assert.deepEqual(saved, {
     enabled: false, t1Percent: 33, t2Percent: 50, t3Percent: 62,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
 });
 
@@ -234,6 +237,7 @@ test('the save item writes the session numbers through the host editor', async (
   assert.deepEqual(body['savedAsDefault'], {
     enabled: true, t1Percent: 25, t2Percent: 40, t3Percent: 40,
     stopAutoTriggerNearCompaction: true,
+    prunePrefetch: false,
   });
   assert.deepEqual(saves, [body['savedAsDefault']]);
 

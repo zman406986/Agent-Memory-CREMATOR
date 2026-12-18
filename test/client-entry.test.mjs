@@ -47,11 +47,11 @@ function hookHarness() {
     states,
     calls,
     seed(index, value) { states[index] = value; },
-    render(component, sessionId) {
+    render(component, sessionId, extra = {}) {
       stateIndex = 0;
       refIndex = 0;
       effectIndex = 0;
-      return component({ sessionId });
+      return component({ sessionId, ...extra });
     },
   };
 }
@@ -97,7 +97,8 @@ function panelView(overrides = {}) {
     t2: 45,
     t3: 70,
     t3Max: 70,
-    stored: { auto: false, t1: false, t2: false, t3: false, stopNear: false },
+    prefetch: false,
+    stored: { auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false },
     storedPercent: { t1: null, t2: null, t3: null },
     stopNear: true,
     foldArmed: false,
@@ -108,7 +109,7 @@ function panelView(overrides = {}) {
 }
 
 function panelDraft(overrides = {}) {
-  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, ...overrides };
+  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, prefetch: false, ...overrides };
 }
 
 async function loadCounterPlugin(query, React, extra) {
@@ -293,13 +294,16 @@ test('the built client entry registers one dock counter through the module loade
       if (id === 'react') return React;
       throw new Error('not provided: ' + id);
     });
-    assert.deepEqual(plugin.inject, ['slots', 'remote.commands', 'uiConversation', 'sessions']);
+    assert.deepEqual(plugin.inject, ['slots', 'remote.commands', 'uiConversation', 'sessions', 'locale']);
     plugin.apply(ctx);
     const docks = registered.filter(row => row.options.name === 'conversation.composer.dock');
     assert.equal(docks.length, 1);
     assert.equal(docks[0].options.order, 2);
+    assert.equal(docks[0].options.locale, 'cremator');
     assert.equal(docks[0].component.name, 'CrematedCounter');
-    assert.ok(registered.some(row => row.options.name === 'plugins.row.config'));
+    const pages = registered.filter(row => row.options.name === 'plugins.row.config');
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].options.locale, 'cremator');
   } finally {
     delete globalThis.window;
   }
@@ -1168,7 +1172,7 @@ test('T1 and T2 drags each move and save only their own control', async () => {
     hooks.calls.length = 0;
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     let draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
       'the T1 drag leaves T2 and T3 where they were');
     runLatestTimer(timers);
     await flush();
@@ -1177,7 +1181,7 @@ test('T1 and T2 drags each move and save only their own control', async () => {
     tree = hooks.render(component, 'session-1');
     findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '20' } });
     draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 20, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 20, t3: 70, stopNear: true, prefetch: false },
       'the T2 drag leaves T1 and T3 where they were');
     runLatestTimer(timers);
     await flush();
@@ -1336,7 +1340,7 @@ test('a tier line dragged below T1 leaves T1 untouched in display and save', asy
     findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 30, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 30, stopNear: true, prefetch: false },
       'the tier line drag changes only the T3 draft field');
     runLatestTimer(timers);
     await flush();
@@ -2138,7 +2142,7 @@ test('a refused queued reset restores the save that landed', async () => {
     const errorCall = hooks.calls.filter((call) => call.index === 7 && call.value).at(-1);
     assert.match(errorCall.value, /^Not saved: no durable storage root/);
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
       'the restored draft carries the landed value');
   } finally {
     delete globalThis.window;
@@ -6887,7 +6891,7 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, t2: 45, t3: 90, stopNear: true },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, t2: 45, t3: 90, stopNear: true, prefetch: false },
       'the T1 drag changes only the T1 draft field');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '30' },
       'the T1 control shows the new value');
@@ -7425,24 +7429,54 @@ test('P2-A: readPolicyPayload keeps server counts on a rounded 0.675 bar', async
   }
 });
 
-test('the dock renders the Chinese tier set when navigator.language starts with zh', async () => {
-  globalThis.window = { navigator: { language: 'zh-CN' } };
+test("the dock draws the owner's Chinese lines from the locale service, and English again on switch", async () => {
+  let active = 'en';
+  let registered = {};
+  globalThis.window = {};
   const hooks = hookHarness();
-  const component = await loadCounterPlugin('?locale=zh', hooks.React);
+  const component = await loadCounterPlugin('?locale=service', hooks.React, {
+    effect(fn) { fn(); },
+    locale: {
+      register(ns, dicts) { registered = dicts; return () => {}; },
+      bind(ns) { return (key) => (registered[active] ?? {})[key] ?? key; },
+    },
+  });
   hooks.seed(1, true);
   hooks.seed(2, { left: 10, bottom: 10 });
   hooks.seed(5, panelView());
   hooks.seed(6, panelDraft());
-  const tree = hooks.render(component, 'session-1');
+  let tree = hooks.render(component, 'session-1');
   try {
-    const t1 = treeTexts(findLabel(tree, '增量每 >'));
-    assert.deepEqual(t1.slice(0, 3), ['增量每 >', '25% (100k)', '时触发 T1 自动焚化']);
-    assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '增量每 > 25% (100k)时触发 T1 自动焚化');
+    const english = treeTexts(tree);
+    assert.ok(english.includes('Freed'));
+    assert.ok(english.includes('Auto cremate'));
+    assert.ok(english.includes('T1 cremate now'));
+
+    hooks.seed(5, panelView({ rearmAt: 100000 }));
+    hooks.seed(6, panelDraft());
+    active = 'zh';
+    tree = hooks.render(component, 'session-1',
+      { t: (key) => (registered.zh ?? {})[key] ?? key });
+    const t1 = treeTexts(findLabel(tree, '上下文每新增 >'));
+    assert.deepEqual(t1.slice(0, 3), ['上下文每新增 >', '25% (100k)', '  时触发T1焚烧']);
+    assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '上下文每新增 > 25% (100k)  时触发T1焚烧');
     const texts = treeTexts(tree);
-    assert.ok(texts.includes('当T1结果 >'));
-    assert.ok(texts.includes('时排队，到压缩点再折叠古早内容'));
-    assert.ok(texts.includes('当T2结果 >'));
-    assert.ok(texts.includes('时触发 T3 压缩古早内容'));
+    for (const line of [
+      '已节省', '自动焚烧', '上下文接近上限时停止自动焚烧', 'T1留下尾巴 >', 'T2留下尾巴 >',
+      '立即触发T1', '立即触发T2', '保存当前设置为所有会话默认',
+      '下次T1触发点：100,000 词元',
+      '后台焚烧（节省变少，但不干扰会话）',
+    ]) {
+      assert.ok(texts.includes(line), line);
+    }
+
+    hooks.seed(5, panelView());
+    hooks.seed(6, panelDraft());
+    active = 'en';
+    tree = hooks.render(component, 'session-1');
+    const back = treeTexts(tree);
+    assert.ok(back.includes('Freed'));
+    assert.ok(back.includes('Auto cremate'));
   } finally {
     delete globalThis.window;
   }
