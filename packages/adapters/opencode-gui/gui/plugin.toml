@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "cremator-opencode-gui"
 name = "CREMATOR"
-version = "0.2.6"
+version = "0.2.7"
 contract = "1.15"
 description = "CREMATOR pill and session settings for OpenCode Desktop; drives the cremator-opencode server plugin"
 entry = "init.js"
