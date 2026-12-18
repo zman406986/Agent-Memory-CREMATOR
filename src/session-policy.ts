@@ -400,7 +400,8 @@ export interface SettingsLayers {
 }
 
 export function settingsLayersOf(policy: SessionPolicy,
-  modelEntry: ModelSettingsEntry | null, entrySizeRefused = false): SettingsLayers {
+  modelEntry: ModelSettingsEntry | null, entrySizeRefused = false,
+  defaultsInForce: SessionDefaults = EMPTY_SESSION_DEFAULTS): SettingsLayers {
   const session: string[] = [];
   const model: string[] = [];
   const defaults: string[] = [];
@@ -421,7 +422,7 @@ export function settingsLayersOf(policy: SessionPolicy,
   if (policy.stopAutoTriggerNearCompaction !== undefined) session.push(SETTINGS_VALUE_WORDS.stop);
   else defaults.push(SETTINGS_VALUE_WORDS.stop);
   if (policy.prunePrefetch !== undefined) session.push(SETTINGS_VALUE_WORDS.prefetch);
-  else defaults.push(SETTINGS_VALUE_WORDS.prefetch);
+  else if (defaultsInForce.prunePrefetch !== undefined) defaults.push(SETTINGS_VALUE_WORDS.prefetch);
   const supplied = [session, model, defaults].filter(list => list.length > 0).length;
   const layer: SettingsLayer = supplied !== 1
     ? 'mixed' : session.length > 0 ? 'session' : model.length > 0 ? 'model' : 'defaults';

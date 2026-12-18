@@ -416,7 +416,7 @@ test('a session switch off under a config on starts no prefetch', async () => {
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(h.llm.calls.length, 0, 'the config alone starts no prefetch ask');
+    assert.equal(h.llm.calls.length, 0, 'the session switch off starts no prefetch under a config on');
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
 
     entry.billedPromptTokens = 105_000;

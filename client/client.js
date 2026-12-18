@@ -95,9 +95,9 @@
     try {
       if (!ctx || !ctx.locale || typeof ctx.locale.register !== 'function'
         || typeof ctx.locale.bind !== 'function') return;
+      boundTranslate = ctx.locale.bind(LOCALE_NS);
       ctx.effect(function () { return ctx.locale.register(LOCALE_NS, STRINGS); },
         'cremator: popover strings');
-      boundTranslate = ctx.locale.bind(LOCALE_NS);
     } catch (error) {
       warnOnce(error, 'popover strings');
     }

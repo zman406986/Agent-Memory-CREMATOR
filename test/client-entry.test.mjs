@@ -47,11 +47,11 @@ function hookHarness() {
     states,
     calls,
     seed(index, value) { states[index] = value; },
-    render(component, sessionId) {
+    render(component, sessionId, extra = {}) {
       stateIndex = 0;
       refIndex = 0;
       effectIndex = 0;
-      return component({ sessionId });
+      return component({ sessionId, ...extra });
     },
   };
 }
@@ -299,8 +299,11 @@ test('the built client entry registers one dock counter through the module loade
     const docks = registered.filter(row => row.options.name === 'conversation.composer.dock');
     assert.equal(docks.length, 1);
     assert.equal(docks[0].options.order, 2);
+    assert.equal(docks[0].options.locale, 'cremator');
     assert.equal(docks[0].component.name, 'CrematedCounter');
-    assert.ok(registered.some(row => row.options.name === 'plugins.row.config'));
+    const pages = registered.filter(row => row.options.name === 'plugins.row.config');
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].options.locale, 'cremator');
   } finally {
     delete globalThis.window;
   }
@@ -7449,10 +7452,11 @@ test("the dock draws the owner's Chinese lines from the locale service, and Engl
     assert.ok(english.includes('Auto cremate'));
     assert.ok(english.includes('T1 cremate now'));
 
-    hooks.seed(5, panelView());
+    hooks.seed(5, panelView({ rearmAt: 100000 }));
     hooks.seed(6, panelDraft());
     active = 'zh';
-    tree = hooks.render(component, 'session-1');
+    tree = hooks.render(component, 'session-1',
+      { t: (key) => (registered.zh ?? {})[key] ?? key });
     const t1 = treeTexts(findLabel(tree, '上下文每新增 >'));
     assert.deepEqual(t1.slice(0, 3), ['上下文每新增 >', '25% (100k)', '  时触发T1焚烧']);
     assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '上下文每新增 > 25% (100k)  时触发T1焚烧');
@@ -7460,6 +7464,7 @@ test("the dock draws the owner's Chinese lines from the locale service, and Engl
     for (const line of [
       '已节省', '自动焚烧', '上下文接近上限时停止自动焚烧', 'T1留下尾巴 >', 'T2留下尾巴 >',
       '立即触发T1', '立即触发T2', '保存当前设置为所有会话默认',
+      '下次T1触发点：100,000 词元',
       '后台焚烧（节省变少，但不干扰会话）',
     ]) {
       assert.ok(texts.includes(line), line);

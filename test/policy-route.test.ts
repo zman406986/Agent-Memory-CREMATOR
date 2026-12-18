@@ -1266,8 +1266,8 @@ test('the policy read answers the per-model record and names the layer in force'
       "the entry's off switch is the payload state, the same one the status line names");
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: this model's entry for the automatic trigger "
-      + 'switch and the T1 size; the all-sessions defaults for the tier 2 share, the tier 3 line, '
-      + 'the stop near compaction switch and the background in cremate switch');
+      + 'switch and the T1 size; the all-sessions defaults for the tier 2 share, the tier 3 line '
+      + 'and the stop near compaction switch');
     assert.equal(asks, 1, "the popover's open is the one list moment");
 
     await handlePolicyRequest(host, request('/cremator/policy?session=s-model', 'PUT',
@@ -1304,7 +1304,7 @@ test('a file naming one value does not name the layer that holds the bar',
       'the file, the entry and the defaults each supply a value');
     assert.equal(body['settingsStatus'], "In force: this session's own saved settings for the "
       + "stop near compaction switch; this model's entry for the T1 size; the all-sessions "
-      + 'defaults for the automatic trigger switch, the tier 2 share, the tier 3 line and the background in cremate switch');
+      + 'defaults for the automatic trigger switch, the tier 2 share and the tier 3 line');
     assert.notEqual(body['settingsStatus'], "In force: this session's own saved settings",
       'the bare sentence was the fault: it named the file over a bar the file never set');
 
@@ -1403,7 +1403,7 @@ test('the status line names the parent settings a subagent runs, not its own lay
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: the parent session's model entry for the "
       + 'automatic trigger switch and the T1 size; the all-sessions defaults for the tier 2 '
-      + 'share, the tier 3 line, the stop near compaction switch and the background in cremate switch');
+      + 'share, the tier 3 line and the stop near compaction switch');
   });
 
 test('an entry above the window keeps its off switch and the line names the refused size',
@@ -1423,7 +1423,7 @@ test('an entry above the window keeps its off switch and the line names the refu
     assert.equal(body['settingsLayer'], 'mixed');
     assert.equal(body['settingsStatus'], "In force: this model's entry for the automatic "
       + 'trigger switch; the all-sessions defaults for the T1 size, the tier 2 share, the tier 3 '
-      + "line, the stop near compaction switch and the background in cremate switch, the model entry's T1 size refused: above the "
+      + "line and the stop near compaction switch, the model entry's T1 size refused: above the "
       + 'window');
   });
 test('the T1 slider and count show the model entry in force, else today\'s value',
@@ -1480,7 +1480,7 @@ test('a subagent with the override on shows the parent\'s bar, not its own',
     assert.equal(effective['t1Tokens'], 100_000, 'the effective count follows the parent');
     assert.equal(body['settingsStatus'], "In force: the parent session's model entry for the "
       + 'T1 size; the all-sessions defaults for the automatic trigger switch, the tier 2 share, '
-      + 'the tier 3 line, the stop near compaction switch and the background in cremate switch',
+      + 'the tier 3 line and the stop near compaction switch',
       'the status line names that same layer');
   });
 test('a subagent with the override on answers only the parent\'s file',

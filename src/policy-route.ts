@@ -239,7 +239,7 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     && sourceEntry.t1Tokens > windowTokens
     && sourcePolicy.t1TriggerRatio === undefined
     && sourcePolicy.pruneThresholdTokens === undefined;
-  const layers = settingsLayersOf(sourcePolicy, sourceEntry, sizeRefused);
+  const layers = settingsLayersOf(sourcePolicy, sourceEntry, sizeRefused, defaultsInForce);
   const entryHasSize = sourceEntry !== null
     && (sourceEntry.t1Percent !== undefined || sourceEntry.t1Tokens !== undefined);
   const entryInForce = entryHasSize && sourcePolicy.t1TriggerRatio === undefined

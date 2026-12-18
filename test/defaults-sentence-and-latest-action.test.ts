@@ -5,7 +5,6 @@ import { runSuite, test } from './support/cases.mjs';
 interface Answer { ok: boolean; status: number; json(): Promise<unknown> }
 
 interface LoadOptions {
-  readonly language?: string;
   readonly locale?: Record<string, unknown>;
   readonly seeds?: readonly unknown[];
   readonly fetch?: (url: string, init?: { method?: string; body?: string }) => Promise<Answer>;
@@ -88,7 +87,6 @@ function loadClient(options: LoadOptions = {}) {
   let timerId = 0;
   const timers = new Map<number, { ms: number; run: () => void }>();
   (globalThis as Record<string, unknown>)['window'] = {
-    navigator: { language: options.language ?? 'en' },
     innerWidth: 1024, innerHeight: 768,
     addEventListener() {}, removeEventListener() {},
     setTimeout(callback: () => void, ms?: number) {
