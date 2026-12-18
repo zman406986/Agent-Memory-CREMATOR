@@ -134,7 +134,7 @@ test('the ask sends main\'s own messages block for block, plus one appended turn
   assert.equal('system' in call, false, 'main set no system slot, so the ask sends none');
 });
 
-test('the ask rides main\'s reasoning level and adds no request field of its own', async () => {
+test('the ask rides main\'s reasoning level and adds no request field but its purpose', async () => {
   const { request, fork } = seeded();
   const model = seam(answer('{"keepall":true}'));
   await askWire(model.llm, wireAsk(appendAsk(fork, 'ASK TURN')), { ...ROUTE, sessionId: SESSION });
@@ -146,7 +146,8 @@ test('the ask rides main\'s reasoning level and adds no request field of its own
     assert.deepEqual(call[field], request[field], `the ask carries main's \`${field}\``);
   }
   const added = Object.keys(call).filter((field) => !(field in request) && field !== 'signal');
-  assert.deepEqual(added, [], 'the ask adds no request field main did not send');
+  assert.deepEqual(added, ['purpose'], 'the ask adds one request field of its own: its purpose');
+  assert.equal(call['purpose'], 'cremator-ask', 'the purpose names the ask, not a user turn');
 });
 
 test('a reasoning block in the agent\'s request is present in the ask', async () => {
