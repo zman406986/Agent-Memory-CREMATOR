@@ -3,9 +3,7 @@
 // preset keeps the app's own modules external. Run through `npm run build:gui`
 // in this package, which is part of the package's `build`.
 //
-// `guiConfig` owns the entry and the build settings. The drift gate
-// (ISSUE-1420) calls it with a temporary output path, so the bytes it compares
-// come from this config and not from a second copy of the settings.
+// `guiConfig` owns the entry and the build settings.
 import { defineConfig } from 'vite';
 import { gui } from '@opencode/plugin/gui/vite';
 
