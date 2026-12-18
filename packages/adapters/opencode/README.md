@@ -91,6 +91,8 @@ The `./tui` and `./gui-experimental` exports add the `/cremate` menu entry and d
 surface (composer pill on desktop, toasts in terminal). For a local checkout, build first
 and set `package` to `file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode`.
 
+OpenCode 2.6.0 and later refuses this bundle (it logs "legacy Electron .cjs GUI bundle is no longer supported") and loads no panel from this package. On those versions add `cremator-opencode-gui`, the Psychoscript port, to the plugin list; see its README.
+
 OpenCode 2.4.0 calls `setup` once per location in one server process. Locations sharing a storage
 root join one process-wide mount (one ledger and ask lane per session); later locations with
 different options log `mount-shared` and the first mount's options win.

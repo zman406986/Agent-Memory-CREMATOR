@@ -97,7 +97,7 @@
     "prepack": "npm run clean:dist && npm run build -w @cremator/core && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
     "pretest": "npm run build",
     "test": "node scripts/run-tests.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w cremator-opencode-gui",
     "check:purity": "node scripts/check-core-purity.mjs"
   },
   "devDependencies": {

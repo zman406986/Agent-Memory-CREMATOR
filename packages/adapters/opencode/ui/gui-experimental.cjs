@@ -1,5 +1,24 @@
 "use strict";
 Object.defineProperties(exports, { __esModule: { value: true }, [Symbol.toStringTag]: { value: "Module" } });
+function _mergeNamespaces(n, m) {
+  for (var i = 0; i < m.length; i++) {
+    const e = m[i];
+    if (typeof e !== "string" && !Array.isArray(e)) {
+      for (const k in e) {
+        if (k !== "default" && !(k in n)) {
+          const d = Object.getOwnPropertyDescriptor(e, k);
+          if (d) {
+            Object.defineProperty(n, k, d.get ? d : {
+              enumerable: true,
+              get: () => e[k]
+            });
+          }
+        }
+      }
+    }
+  }
+  return Object.freeze(Object.defineProperty(n, Symbol.toStringTag, { value: "Module" }));
+}
 const TIER_PERCENT_MIN = 10;
 const TIER_PERCENT_MAX = 99;
 function usableWindow(windowTokens) {
@@ -213,6 +232,300 @@ function tierTextOf(tier, language, percent, tokens) {
   const value = tokens === null ? `${percent}%` : `${percent}% (${tokens})`;
   return `${copy.prefix} ${value}${copy.suffix}`;
 }
+var sessionPanel;
+var hasRequiredSessionPanel;
+function requireSessionPanel() {
+  if (hasRequiredSessionPanel) return sessionPanel;
+  hasRequiredSessionPanel = 1;
+  const RPC_ID2 = "cremator-opencode";
+  const EVENTS2 = Object.freeze([
+    "rpc.cremator-opencode.started",
+    "rpc.cremator-opencode.ended",
+    "rpc.cremator-opencode.failed",
+    "rpc.cremator-opencode.applied"
+  ]);
+  const RETRY_MS2 = 1e3;
+  const POLICY_RETRY_MS2 = 250;
+  const POLICY_RETRY_LIMIT2 = 10;
+  const TOKEN_FIELDS = Object.freeze(["input", "output", "reasoning"]);
+  const CACHE_FIELDS = Object.freeze(["read", "write"]);
+  const KB = 1024;
+  const MB = 1024 * 1024;
+  function isObject(value) {
+    return value !== null && typeof value === "object";
+  }
+  function count(value) {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  function usedTokens(message) {
+    if (!isObject(message)) return null;
+    const tokens = message.tokens;
+    if (!isObject(tokens)) return null;
+    let total = 0;
+    for (const field of TOKEN_FIELDS) total += count(tokens[field]);
+    const cache = tokens.cache;
+    for (const field of CACHE_FIELDS) total += count(isObject(cache) ? cache[field] : 0);
+    return total;
+  }
+  function usedOfUsage(usage) {
+    if (!isObject(usage)) return null;
+    let total = 0;
+    for (const field of TOKEN_FIELDS) total += count(usage[field]);
+    total += count(usage.cacheRead);
+    total += count(usage.cacheWrite);
+    return total;
+  }
+  function percentOf2(used, limit) {
+    if (typeof used !== "number" || !Number.isFinite(used) || typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) {
+      return null;
+    }
+    const percent = Math.round(used / limit * 100);
+    return percent < 0 ? 0 : percent > 100 ? 100 : percent;
+  }
+  function lastAssistantWithUsage(messages, boundaryMessageID) {
+    if (!Array.isArray(messages) || messages.length === 0) return null;
+    let end = messages.length;
+    if (typeof boundaryMessageID === "string" && boundaryMessageID !== "") {
+      const boundary = messages.findIndex((message) => isObject(message) && message.id === boundaryMessageID);
+      if (boundary >= 0) end = boundary;
+    }
+    let start = 0;
+    for (let index = end - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (isObject(message) && message.type === "compaction" && message.status === "completed") {
+        start = index + 1;
+        break;
+      }
+    }
+    for (let index = end - 1; index >= start; index -= 1) {
+      const message = messages[index];
+      if (!isObject(message)) continue;
+      if (message.type !== "assistant") continue;
+      if (!isObject(message.tokens)) continue;
+      return message;
+    }
+    return null;
+  }
+  function contextStatus2(input) {
+    const source = isObject(input) ? input : {};
+    const used = usedTokens(lastAssistantWithUsage(source.messages, source.boundary));
+    const limit = source.limit;
+    if (used === null || typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) {
+      return { used: null, limit: null, percent: null };
+    }
+    return { used, limit, percent: percentOf2(used, limit) };
+  }
+  function oneDecimal(value) {
+    const rounded = Math.round(value * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
+  function formatBytes(bytes) {
+    const value = typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    if (value >= MB) return `${oneDecimal(value / MB)} MB`;
+    if (value >= KB) return `${oneDecimal(value / KB)} KB`;
+    return `${Math.round(value)} B`;
+  }
+  function passLabel2(pass) {
+    const source = isObject(pass) ? pass : {};
+    const removals = typeof source.removals === "number" && Number.isFinite(source.removals) && source.removals > 0 ? Math.floor(source.removals) : 0;
+    const bytes = typeof source.bytes === "number" && Number.isFinite(source.bytes) && source.bytes > 0 ? source.bytes : 0;
+    const keptLines = whole2(source.keptLines);
+    const droppedLines = whole2(source.droppedLines);
+    const head = `${removals} ${removals === 1 ? "unit" : "units"}`;
+    if (droppedLines > 0) {
+      const bytesPart = bytes > 0 ? ` · ~${formatBytes(bytes)}` : "";
+      return `${head}${bytesPart} · kept ${keptLines} of ${keptLines + droppedLines} lines (${droppedLines} dropped)`;
+    }
+    return `${head} · ~${formatBytes(bytes)}`;
+  }
+  const REFUSAL_TEXT = Object.freeze({
+    "no-rows": "Nothing to cremate.",
+    "no-session": "No chat request to cremate yet.",
+    "no-array": "No chat request to cremate yet.",
+    "ask-off": "Cremation is off for this install.",
+    "ask-in-flight": "A cremation is already running.",
+    "ask-standdown": "Cremation skipped: the ledger is not healthy.",
+    "claimed-unit": "Nothing new to cremate.",
+    "claimed-revision": "This request was already cremated.",
+    "request-unreadable": "The saved request could not be read.",
+    "closing": "Cremation is shutting down.",
+    "no-fire": "Nothing was removed.",
+    "ask-failed": "The cremation ask failed; nothing was removed.",
+    "busy": "A cremation is already running."
+  });
+  function refusalText2(reason) {
+    const named = typeof reason === "string" && reason !== "" ? reason : "no reason given";
+    return REFUSAL_TEXT[named] ?? `Cremation: ${named}.`;
+  }
+  function payload(event) {
+    if (event === null || typeof event !== "object") return {};
+    return event.data !== null && typeof event.data === "object" ? event.data : {};
+  }
+  function words2(value, fallback) {
+    return typeof value === "string" && value !== "" ? value : fallback;
+  }
+  function whole2(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  }
+  function reasonOf2(error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  function policyUnavailable2(error) {
+    const message = reasonOf2(error).toLowerCase();
+    return message.includes("rpc is unavailable") || message.includes("rpc call failed");
+  }
+  function outputOf2(result) {
+    if (result === null || typeof result !== "object") return {};
+    return result.output !== null && typeof result.output === "object" ? result.output : {};
+  }
+  function rpcOutput(body) {
+    if (body === null || typeof body !== "object") return {};
+    if ("output" in body) return outputOf2(body);
+    return body;
+  }
+  function defaultEntry() {
+    return { running: false, failed: null, last: null, started: false };
+  }
+  function eventStep2(serverId, event) {
+    if (event === null || typeof event !== "object") return null;
+    const data = payload(event);
+    if (typeof data.sessionID !== "string" || data.sessionID === "") return null;
+    const key = `${serverId}
+${data.sessionID}`;
+    if (event.type === EVENTS2[0]) {
+      return { key, entry: { running: true, failed: null, started: true }, toast: null };
+    }
+    if (event.type === EVENTS2[1]) {
+      const fired = data.fired === true;
+      const reason = words2(data.reason, fired ? "table" : "no-fire");
+      return {
+        key,
+        entry: { running: false, fired, reason, rows: whole2(data.rows) },
+        toast: {
+          key: `${key}
+${fired ? "fired" : reason}`,
+          description: fired ? `Cremation asked ${whole2(data.rows)} row(s); removals apply at the next step.` : refusalText2(reason),
+          variant: fired ? "success" : "default"
+        }
+      };
+    }
+    if (event.type === EVENTS2[2]) {
+      const reason = words2(data.reason, "no reason given");
+      const failure = reason === "error" || reason === "ask-failed";
+      return {
+        key,
+        entry: { running: false, failed: reason },
+        toast: {
+          key: `${key}
+${reason}`,
+          description: failure ? "Cremation failed." : refusalText2(reason),
+          variant: failure ? "error" : "default"
+        }
+      };
+    }
+    if (event.type === EVENTS2[3]) {
+      return {
+        key,
+        entry: {
+          running: false,
+          failed: null,
+          last: {
+            removals: whole2(data.removals),
+            bytes: whole2(data.bytes),
+            keptLines: whole2(data.keptLines),
+            droppedLines: whole2(data.droppedLines)
+          },
+          fired: null,
+          reason: null
+        },
+        toast: null
+      };
+    }
+    return null;
+  }
+  function pillCapsule(entry, fill) {
+    const running = entry !== void 0 && entry.running === true;
+    const failed = entry !== void 0 && typeof entry.failed === "string" ? entry.failed : null;
+    const last = entry !== void 0 && entry.last !== null && typeof entry.last === "object" ? entry.last : null;
+    const percent = fill === null || fill === void 0 ? null : fill.percent;
+    let label;
+    if (running) label = "Cremating…";
+    else if (last !== null) label = passLabel2(last);
+    else if (percent !== null && percent !== void 0) label = `${percent}% ctx`;
+    else label = "CREMATOR";
+    let tone;
+    if (running) tone = "warning";
+    else if (failed !== null) tone = "danger";
+    else if (last !== null) tone = "success";
+    return { label, tone };
+  }
+  function createToastGate() {
+    let lastKey = "";
+    let lastAt = 0;
+    return (key) => {
+      const now = Date.now();
+      if (lastKey === key && now - lastAt < 2e3) return false;
+      lastKey = key;
+      lastAt = now;
+      return true;
+    };
+  }
+  sessionPanel = {
+    RPC_ID: RPC_ID2,
+    EVENTS: EVENTS2,
+    RETRY_MS: RETRY_MS2,
+    POLICY_RETRY_MS: POLICY_RETRY_MS2,
+    POLICY_RETRY_LIMIT: POLICY_RETRY_LIMIT2,
+    TOKEN_FIELDS,
+    CACHE_FIELDS,
+    KB,
+    MB,
+    isObject,
+    count,
+    usedTokens,
+    usedOfUsage,
+    percentOf: percentOf2,
+    lastAssistantWithUsage,
+    contextStatus: contextStatus2,
+    oneDecimal,
+    formatBytes,
+    passLabel: passLabel2,
+    REFUSAL_TEXT,
+    refusalText: refusalText2,
+    payload,
+    words: words2,
+    whole: whole2,
+    reasonOf: reasonOf2,
+    policyUnavailable: policyUnavailable2,
+    outputOf: outputOf2,
+    rpcOutput,
+    defaultEntry,
+    eventStep: eventStep2,
+    pillCapsule,
+    createToastGate
+  };
+  return sessionPanel;
+}
+var sessionPanelExports = requireSessionPanel();
+const panel = /* @__PURE__ */ _mergeNamespaces({
+  __proto__: null
+}, [sessionPanelExports]);
+const {
+  RPC_ID,
+  EVENTS,
+  RETRY_MS,
+  POLICY_RETRY_MS,
+  POLICY_RETRY_LIMIT,
+  contextStatus,
+  passLabel,
+  refusalText,
+  words,
+  whole,
+  reasonOf,
+  policyUnavailable,
+  outputOf,
+  eventStep
+} = panel;
 const Command = Object.freeze({
   kind: "registry",
   id: "command"
@@ -221,7 +534,6 @@ const ComposerPill = Object.freeze({
   kind: "registry",
   id: "composer-pill"
 });
-const RPC_ID = "cremator-opencode";
 const SLIDER_MIN = 10;
 const SLIDER_MAX = 99;
 const DEFAULT_T2_PERCENT = 40;
@@ -229,137 +541,12 @@ const DEFAULT_T3_PERCENT = 40;
 const WARNING_ABOVE = 40;
 const T2_WARNING = "Setting T2 bar too high means T1 will do more work near the harness' native compaction point, good for maximizing context window but bad for cost savings.";
 const T3_WARNING = "T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.";
-const RETRY_MS = 1e3;
-const POLICY_RETRY_MS = 250;
-const POLICY_RETRY_LIMIT = 10;
-const EVENTS = Object.freeze(["rpc.cremator-opencode.started", "rpc.cremator-opencode.ended", "rpc.cremator-opencode.failed", "rpc.cremator-opencode.applied"]);
-const STARTED = EVENTS[0];
-const ENDED = EVENTS[1];
-const FAILED = EVENTS[2];
-const APPLIED = EVENTS[3];
+EVENTS[0];
+EVENTS[1];
+EVENTS[2];
+EVENTS[3];
 const MENU_BUTTON_RULE = "[data-cremator-menu='session-settings']";
 const MENU_BUTTON_CSS = MENU_BUTTON_RULE + " button{box-sizing:border-box;padding:2px 8px;border:1px solid var(--v2-border-border-strong,currentColor);border-radius:var(--radius-sm,4px);background-color:var(--v2-background-bg-button-neutral,transparent);cursor:pointer;}" + MENU_BUTTON_RULE + " button:hover:not(:disabled){background-image:linear-gradient(var(--v2-overlay-simple-overlay-hover,transparent),var(--v2-overlay-simple-overlay-hover,transparent));}" + MENU_BUTTON_RULE + " button:active:not(:disabled){background-image:linear-gradient(var(--v2-overlay-simple-overlay-pressed,transparent),var(--v2-overlay-simple-overlay-pressed,transparent));}" + MENU_BUTTON_RULE + " button:focus-visible{outline:2px solid var(--v2-border-border-focus,currentColor);outline-offset:1px;}" + MENU_BUTTON_RULE + " button:disabled{cursor:not-allowed;opacity:0.5;}";
-const TOKEN_FIELDS = Object.freeze(["input", "output", "reasoning"]);
-const CACHE_FIELDS = Object.freeze(["read", "write"]);
-const KB = 1024;
-const MB = 1024 * 1024;
-function isObject(value) {
-  return value !== null && typeof value === "object";
-}
-function count(value) {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-function usedTokens(message) {
-  if (!isObject(message)) return null;
-  const tokens = message.tokens;
-  if (!isObject(tokens)) return null;
-  let total = 0;
-  for (const field of TOKEN_FIELDS) total += count(tokens[field]);
-  const cache = tokens.cache;
-  for (const field of CACHE_FIELDS) total += count(isObject(cache) ? cache[field] : 0);
-  return total;
-}
-function lastAssistantWithUsage(messages, boundaryMessageID) {
-  if (!Array.isArray(messages) || messages.length === 0) return null;
-  let end = messages.length;
-  if (typeof boundaryMessageID === "string" && boundaryMessageID !== "") {
-    const boundary = messages.findIndex((message) => isObject(message) && message.id === boundaryMessageID);
-    if (boundary >= 0) end = boundary;
-  }
-  let start = 0;
-  for (let index = end - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (isObject(message) && message.type === "compaction" && message.status === "completed") {
-      start = index + 1;
-      break;
-    }
-  }
-  for (let index = end - 1; index >= start; index -= 1) {
-    const message = messages[index];
-    if (!isObject(message)) continue;
-    if (message.type !== "assistant") continue;
-    if (!isObject(message.tokens)) continue;
-    return message;
-  }
-  return null;
-}
-function contextStatus(input) {
-  const source = isObject(input) ? input : {};
-  const used = usedTokens(lastAssistantWithUsage(source.messages, source.boundary));
-  const limit = source.limit;
-  if (used === null || typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) {
-    return {
-      used: null,
-      limit: null,
-      percent: null
-    };
-  }
-  const percent = Math.round(used / limit * 100);
-  return {
-    used,
-    limit,
-    percent: percent < 0 ? 0 : percent > 100 ? 100 : percent
-  };
-}
-function oneDecimal(value) {
-  const rounded = Math.round(value * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-function formatBytes(bytes) {
-  const value = typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-  if (value >= MB) return `${oneDecimal(value / MB)} MB`;
-  if (value >= KB) return `${oneDecimal(value / KB)} KB`;
-  return `${Math.round(value)} B`;
-}
-function passLabel(pass) {
-  const source = isObject(pass) ? pass : {};
-  const removals = typeof source.removals === "number" && Number.isFinite(source.removals) && source.removals > 0 ? Math.floor(source.removals) : 0;
-  const bytes = typeof source.bytes === "number" && Number.isFinite(source.bytes) && source.bytes > 0 ? source.bytes : 0;
-  const keptLines = whole(source.keptLines);
-  const droppedLines = whole(source.droppedLines);
-  const head = `${removals} ${removals === 1 ? "unit" : "units"}`;
-  if (droppedLines > 0) {
-    const bytesPart = bytes > 0 ? ` · ~${formatBytes(bytes)}` : "";
-    return `${head}${bytesPart} · kept ${keptLines} of ${keptLines + droppedLines} lines (${droppedLines} dropped)`;
-  }
-  return `${head} · ~${formatBytes(bytes)}`;
-}
-const REFUSAL_TEXT = Object.freeze({
-  "no-rows": "Nothing to cremate.",
-  "no-session": "No chat request to cremate yet.",
-  "no-array": "No chat request to cremate yet.",
-  "ask-off": "Cremation is off for this install.",
-  "ask-in-flight": "A cremation is already running.",
-  "ask-standdown": "Cremation skipped: the ledger is not healthy.",
-  "claimed-unit": "Nothing new to cremate.",
-  "claimed-revision": "This request was already cremated.",
-  "request-unreadable": "The saved request could not be read.",
-  "closing": "Cremation is shutting down.",
-  "no-fire": "Nothing was removed.",
-  "ask-failed": "The cremation ask failed; nothing was removed.",
-  "busy": "A cremation is already running."
-});
-function refusalText(reason) {
-  const named = typeof reason === "string" && reason !== "" ? reason : "no reason given";
-  return REFUSAL_TEXT[named] ?? `Cremation: ${named}.`;
-}
-function payload(event) {
-  if (event === null || typeof event !== "object") return {};
-  return event.data !== null && typeof event.data === "object" ? event.data : {};
-}
-function words(value, fallback) {
-  return typeof value === "string" && value !== "" ? value : fallback;
-}
-function whole(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-function reasonOf(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-function policyUnavailable(error) {
-  const message = reasonOf(error).toLowerCase();
-  return message.includes("rpc is unavailable") || message.includes("rpc call failed");
-}
 async function readPolicy(client, sessionID) {
   let last = null;
   for (let attempt = 1; attempt <= POLICY_RETRY_LIMIT; attempt += 1) {
@@ -378,10 +565,6 @@ async function readPolicy(client, sessionID) {
     }
   }
   throw last;
-}
-function outputOf(result) {
-  if (result === null || typeof result !== "object") return {};
-  return result.output !== null && typeof result.output === "object" ? result.output : {};
 }
 function entryOf(store, key) {
   const entry = store.byKey[key];
@@ -426,13 +609,9 @@ function fillOf(data, session, info) {
     boundary
   });
 }
-let lastToastKey = "";
-let lastToastAt = 0;
+const toastAllowed = sessionPanelExports.createToastGate();
 function toastOnce(ctx, key, description, variant) {
-  const now = Date.now();
-  if (lastToastKey === key && now - lastToastAt < 2e3) return;
-  lastToastKey = key;
-  lastToastAt = now;
+  if (!toastAllowed(key)) return;
   ctx.toast.show({
     title: "CREMATOR",
     description,
@@ -440,57 +619,10 @@ function toastOnce(ctx, key, description, variant) {
   });
 }
 function applyEvent(ctx, setStore, server, event) {
-  if (event === null || typeof event !== "object") return;
-  const data = payload(event);
-  if (typeof data.sessionID !== "string" || data.sessionID === "") return;
-  const key = `${server.id}
-${data.sessionID}`;
-  if (event.type === STARTED) {
-    update(setStore, key, (entry) => {
-      entry.running = true;
-      entry.failed = null;
-      entry.started = true;
-    });
-    return;
-  }
-  if (event.type === ENDED) {
-    const fired = data.fired === true;
-    const reason = words(data.reason, fired ? "table" : "no-fire");
-    update(setStore, key, (entry) => {
-      entry.running = false;
-      entry.fired = fired;
-      entry.reason = reason;
-      entry.rows = whole(data.rows);
-    });
-    toastOnce(ctx, `${key}
-${fired ? "fired" : reason}`, fired ? `Cremation asked ${whole(data.rows)} row(s); removals apply at the next step.` : refusalText(reason), fired ? "success" : "default");
-    return;
-  }
-  if (event.type === FAILED) {
-    const reason = words(data.reason, "no reason given");
-    update(setStore, key, (entry) => {
-      entry.running = false;
-      entry.failed = reason;
-    });
-    const failure = reason === "error" || reason === "ask-failed";
-    toastOnce(ctx, `${key}
-${reason}`, failure ? "Cremation failed." : refusalText(reason), failure ? "error" : "default");
-    return;
-  }
-  if (event.type === APPLIED) {
-    update(setStore, key, (entry) => {
-      entry.running = false;
-      entry.failed = null;
-      entry.last = {
-        removals: whole(data.removals),
-        bytes: whole(data.bytes),
-        keptLines: whole(data.keptLines),
-        droppedLines: whole(data.droppedLines)
-      };
-      entry.fired = null;
-      entry.reason = null;
-    });
-  }
+  const step = eventStep(server.id, event);
+  if (step === null) return;
+  update(setStore, step.key, (entry) => Object.assign(entry, step.entry));
+  if (step.toast !== null) toastOnce(ctx, step.toast.key, step.toast.description, step.toast.variant);
 }
 function sleep(ms, signal) {
   return new Promise((resolve) => {
@@ -601,15 +733,8 @@ function pillView(ctx, store, setStore, loops, input) {
   const data = session.server.data;
   ensureLoop(ctx, setStore, loops, session.server);
   const entry = entryOf(store, session.key);
-  const running = entry !== void 0 && entry.running === true;
-  const failed = entry !== void 0 && typeof entry.failed === "string" ? entry.failed : null;
-  const last = entry !== void 0 && entry.last !== null && typeof entry.last === "object" ? entry.last : null;
   const fill = fillOf(data, session, infoOf(data, session.id));
-  let label;
-  if (running) label = "Cremating…";
-  else if (last !== null) label = passLabel(last);
-  else if (fill.percent !== null) label = `${fill.percent}% ctx`;
-  else label = "CREMATOR";
+  const capsule = sessionPanelExports.pillCapsule(entry, fill);
   const row = {
     id: "cremate",
     label: "Cremate now",
@@ -619,13 +744,11 @@ function pillView(ctx, store, setStore, loops, input) {
     row.detail = entry.reason;
   }
   const view = {
-    label,
+    label: capsule.label,
     rows: [row]
   };
-  if (label !== "CREMATOR") view.title = "CREMATOR";
-  if (running) view.tone = "warning";
-  else if (failed !== null) view.tone = "danger";
-  else if (last !== null) view.tone = "success";
+  if (capsule.label !== "CREMATOR") view.title = "CREMATOR";
+  if (capsule.tone !== void 0) view.tone = capsule.tone;
   return view;
 }
 function localeTagOf(ctx) {

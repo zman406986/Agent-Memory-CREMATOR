@@ -19,6 +19,8 @@ export function guiConfig(outFile: string = BUNDLE) {
       // minified copy would hide which refusal texts it carries (ISSUE-972).
       minify: false,
       sourcemap: false,
+      // Vite transforms CommonJS under node_modules only; the shared panel module is a workspace file.
+      commonjsOptions: { include: [/node_modules/, /[/\\]session-panel\.js$/] },
     },
   });
 }
