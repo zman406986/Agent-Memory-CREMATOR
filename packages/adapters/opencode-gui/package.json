@@ -19,12 +19,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zman406986/Agent-Memory-CREMator.git",
+    "url": "git+https://github.com/zman406986/Agent-Memory-CREMATOR.git",
     "directory": "packages/adapters/opencode-gui"
   },
-  "homepage": "https://github.com/zman406986/Agent-Memory-CREMator#readme",
+  "homepage": "https://github.com/zman406986/Agent-Memory-CREMATOR#readme",
   "bugs": {
-    "url": "https://github.com/zman406986/Agent-Memory-CREMator/issues"
+    "url": "https://github.com/zman406986/Agent-Memory-CREMATOR/issues"
   },
   "exports": {
     "./gui-experimental": "./gui/plugin.toml"
