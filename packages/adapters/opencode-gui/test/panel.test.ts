@@ -97,6 +97,7 @@ test('a tier step and a cremate from the menu reach the server with the field na
   await press('t1-up');
   await press('cremate');
   assert.deepEqual(calls, [
+    ['cremator-opencode', 'policy.get', { sessionID: 's1' }],
     ['cremator-opencode', 'policy.set', { sessionID: 's1', t1Percent: 45 }],
     ['cremator-opencode', 'cremate', { sessionID: 's1' }],
   ]);

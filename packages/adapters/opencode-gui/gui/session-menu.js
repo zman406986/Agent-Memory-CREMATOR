@@ -89,9 +89,9 @@ function menu(env, props) {
     : `${usage} of ${limit} tokens (${percent}% ctx)`;
   rows.push(ui.box({ w: "full", px: 12 }, [muted(usageLine)]));
 
+  env.load(props.sessionId);
   if (view === null) {
     rows.push(ui.box({ w: "full", px: 12, py: 4 }, [muted("Loading tier settings…")]));
-    env.load(props.sessionId);
   } else if (!on) {
     rows.push(ui.box({ w: "full", px: 12, py: 4 }, [muted("Tier settings are not active for this chat.")]));
     if (typeof view.reason === "string") rows.push(ui.box({ w: "full", px: 12 }, [muted(view.reason)]));

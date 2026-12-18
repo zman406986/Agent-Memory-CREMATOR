@@ -156,8 +156,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     return call("policy.setDefaults", { sessionID: sessionId, ...body }).then(
       (next) => {
-        if (next.ok === true) toast("Defaults saved.", "success");
-        else toast(panel.refusalText(next.reason), "default");
+        if (next.ok === true) {
+          load(sessionId);
+          toast("Defaults saved.", "success");
+        } else toast(panel.refusalText(next.reason), "default");
       },
       refused,
     );
@@ -166,8 +168,10 @@ module.exports = plugin.defineWindow((ctx) => {
   function clearDefaults(sessionId) {
     return call("policy.setDefaults", { sessionID: sessionId, clear: true }).then(
       (next) => {
-        if (next.ok === true) toast("Defaults cleared.", "success");
-        else toast(panel.refusalText(next.reason), "default");
+        if (next.ok === true) {
+          load(sessionId);
+          toast("Defaults cleared.", "success");
+        } else toast(panel.refusalText(next.reason), "default");
       },
       refused,
     );
