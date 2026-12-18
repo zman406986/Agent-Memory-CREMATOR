@@ -6,6 +6,7 @@ interface Answer { ok: boolean; status: number; json(): Promise<unknown> }
 
 interface LoadOptions {
   readonly language?: string;
+  readonly locale?: Record<string, unknown>;
   readonly seeds?: readonly unknown[];
   readonly fetch?: (url: string, init?: { method?: string; body?: string }) => Promise<Answer>;
 }
@@ -115,6 +116,11 @@ function loadClient(options: LoadOptions = {}) {
     ?? (async () => ({ ok: false, status: 500, json: async () => ({}) }));
   new Function(readFileSync('client/client.js', 'utf8'))();
   const ctx = {
+    effect(fn: () => void) { fn(); },
+    locale: options.locale ?? {
+      register() { return () => {}; },
+      bind() { return (key: string) => key; },
+    },
     slots: {
       inject(_name: string, callback: () => unknown) { callback(); },
       register(registration: Record<string, unknown>, component: unknown) {
@@ -247,8 +253,18 @@ test('the page prints the tier sentence with the percent and the count', async (
     ['T2 queue a fold at the compaction point if post T1 total >', '40% (160k)', ''],
     'every row names its own bar, with the count that bar sits at');
 
+  let active = 'zh';
+  let registered: Record<string, Record<string, string>> = {};
   const chinese = loadClient({
-    language: 'zh-CN',
+    locale: {
+      register(_ns: string, dicts: Record<string, Record<string, string>>) {
+        registered = dicts;
+        return () => {};
+      },
+      bind(_ns: string) {
+        return (key: string) => (registered[active] ?? {})[key] ?? key;
+      },
+    },
     fetch: async () => ({ ok: true, status: 200, json: async () => PAGE_ANSWER }),
   });
   t.after(chinese.restore);
@@ -259,12 +275,12 @@ test('the page prints the tier sentence with the percent and the count', async (
   chinese.runEffects();
   await settle();
   const zhWords = leaves(chinese.render(zhPage.component, { view: 'page', form }));
-  const zhAt = zhWords.indexOf('增量每 >');
+  const zhAt = zhWords.indexOf('上下文每新增 >');
   assert.ok(zhAt >= 0, 'the Chinese set is drawn');
   assert.deepEqual(zhWords.slice(zhAt, zhAt + 3),
-    ['增量每 >', '60% (240k)', '时触发 T1 自动焚化'], 'the Chinese sentence, word for word');
+    ['上下文每新增 >', '60% (240k)', '  时触发T1焚烧'], 'the Chinese sentence, word for word');
   assert.equal(zhWords[zhAt] + ' ' + zhWords[zhAt + 1] + zhWords[zhAt + 2],
-    '增量每 > 60% (240k)时触发 T1 自动焚化', 'the ticket reads as one sentence on screen');
+    '上下文每新增 > 60% (240k)  时触发T1焚烧', 'the ticket reads as one sentence on screen');
 });
 
 test('a page save inside the reset window drops the reset', async (t) => {

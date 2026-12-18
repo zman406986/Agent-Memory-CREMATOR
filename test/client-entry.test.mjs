@@ -294,7 +294,7 @@ test('the built client entry registers one dock counter through the module loade
       if (id === 'react') return React;
       throw new Error('not provided: ' + id);
     });
-    assert.deepEqual(plugin.inject, ['slots', 'remote.commands', 'uiConversation', 'sessions']);
+    assert.deepEqual(plugin.inject, ['slots', 'remote.commands', 'uiConversation', 'sessions', 'locale']);
     plugin.apply(ctx);
     const docks = registered.filter(row => row.options.name === 'conversation.composer.dock');
     assert.equal(docks.length, 1);
@@ -7426,24 +7426,52 @@ test('P2-A: readPolicyPayload keeps server counts on a rounded 0.675 bar', async
   }
 });
 
-test('the dock renders the Chinese tier set when navigator.language starts with zh', async () => {
-  globalThis.window = { navigator: { language: 'zh-CN' } };
+test("the dock draws the owner's Chinese lines from the locale service, and English again on switch", async () => {
+  let active = 'en';
+  let registered = {};
+  globalThis.window = {};
   const hooks = hookHarness();
-  const component = await loadCounterPlugin('?locale=zh', hooks.React);
+  const component = await loadCounterPlugin('?locale=service', hooks.React, {
+    effect(fn) { fn(); },
+    locale: {
+      register(ns, dicts) { registered = dicts; return () => {}; },
+      bind(ns) { return (key) => (registered[active] ?? {})[key] ?? key; },
+    },
+  });
   hooks.seed(1, true);
   hooks.seed(2, { left: 10, bottom: 10 });
   hooks.seed(5, panelView());
   hooks.seed(6, panelDraft());
-  const tree = hooks.render(component, 'session-1');
+  let tree = hooks.render(component, 'session-1');
   try {
-    const t1 = treeTexts(findLabel(tree, '增量每 >'));
-    assert.deepEqual(t1.slice(0, 3), ['增量每 >', '25% (100k)', '时触发 T1 自动焚化']);
-    assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '增量每 > 25% (100k)时触发 T1 自动焚化');
+    const english = treeTexts(tree);
+    assert.ok(english.includes('Freed'));
+    assert.ok(english.includes('Auto cremate'));
+    assert.ok(english.includes('T1 cremate now'));
+
+    hooks.seed(5, panelView());
+    hooks.seed(6, panelDraft());
+    active = 'zh';
+    tree = hooks.render(component, 'session-1');
+    const t1 = treeTexts(findLabel(tree, '上下文每新增 >'));
+    assert.deepEqual(t1.slice(0, 3), ['上下文每新增 >', '25% (100k)', '  时触发T1焚烧']);
+    assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '上下文每新增 > 25% (100k)  时触发T1焚烧');
     const texts = treeTexts(tree);
-    assert.ok(texts.includes('当T1结果 >'));
-    assert.ok(texts.includes('时排队，到压缩点再折叠古早内容'));
-    assert.ok(texts.includes('当T2结果 >'));
-    assert.ok(texts.includes('时触发 T3 压缩古早内容'));
+    for (const line of [
+      '已节省', '自动焚烧', '上下文接近上限时停止自动焚烧', 'T1留下尾巴 >', 'T2留下尾巴 >',
+      '立即触发T1', '立即触发T2', '保存当前设置为所有会话默认',
+      '后台焚烧（节省变少，但不干扰会话）',
+    ]) {
+      assert.ok(texts.includes(line), line);
+    }
+
+    hooks.seed(5, panelView());
+    hooks.seed(6, panelDraft());
+    active = 'en';
+    tree = hooks.render(component, 'session-1');
+    const back = treeTexts(tree);
+    assert.ok(back.includes('Freed'));
+    assert.ok(back.includes('Auto cremate'));
   } finally {
     delete globalThis.window;
   }
