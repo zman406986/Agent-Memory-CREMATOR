@@ -4046,32 +4046,35 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         });
       }
     }
-    if (closing || endingAborts.get(session.id)?.signal.aborted === true) {
-      throw new RacoonsClosingError(session.id);
+    // Only a wait for the in-flight ask can move state between the two gate readings.
+    if (config.prunePrefetch && config.prunePrefetchWaitMs > 0) {
+      if (closing || endingAborts.get(session.id)?.signal.aborted === true) {
+        throw new RacoonsClosingError(session.id);
+      }
+      manualRequested = pruneRequests.has(session.id) || commandPrune;
+      passRunningHere = passRunning.has(session.id);
+      foldHoldsTierOne = !manualRequested && entry.pruneTrigger.tierTwoQueued
+        && entry.pruneTrigger.stopAutoTriggerNearCompaction;
+      openLock = config.tieredCompaction !== null && !manualTier2Step
+        ? hostCompactionLockOf(session) : null;
+      hijackGateOff = config.tieredCompaction === null ? 'tiered-compaction-off'
+        : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
+        : !windowReady ? 'window-unknown'
+        : passRunning.has(session.id) ? 'pass-running'
+        : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
+        : cremateMessageId !== undefined ? 'cremate-command-step'
+        : retainedPrefixArmApplies(entry) ? 't3-retained-prefix-above-host-point'
+        : manualRequested ? 'manual-request' : null;
+      hostHijack = hostPointFire !== null && hijackGateOff === null && openLock === null;
+      hijackPointDue = config.tieredCompaction !== null && hijackGateOff === null
+        && openLock === null
+        && (hostHijack
+          || (duePoint !== null && duePoint.reading >= duePoint.thresholdTokens
+            && !(duePoint.source === 'fallback' && latchWaitForHostReading(entry)))
+          || (stepHostPoint !== null && stepHostPoint.found
+            && stepHostPoint.reading >= stepHostPoint.thresholdTokens
+            && !(stepHostPoint.source === 'fallback' && latchWaitForHostReading(entry))));
     }
-    manualRequested = pruneRequests.has(session.id) || commandPrune;
-    passRunningHere = passRunning.has(session.id);
-    foldHoldsTierOne = !manualRequested && entry.pruneTrigger.tierTwoQueued
-      && entry.pruneTrigger.stopAutoTriggerNearCompaction;
-    openLock = config.tieredCompaction !== null && !manualTier2Step
-      ? hostCompactionLockOf(session) : null;
-    hijackGateOff = config.tieredCompaction === null ? 'tiered-compaction-off'
-      : !entry.pruneTrigger.autoEnabled ? 'automatic-trigger-off'
-      : !windowReady ? 'window-unknown'
-      : passRunning.has(session.id) ? 'pass-running'
-      : tieredSplicedSteps.get(session.id) === stepKey ? 'step-already-spliced'
-      : cremateMessageId !== undefined ? 'cremate-command-step'
-      : retainedPrefixArmApplies(entry) ? 't3-retained-prefix-above-host-point'
-      : manualRequested ? 'manual-request' : null;
-    hostHijack = hostPointFire !== null && hijackGateOff === null && openLock === null;
-    hijackPointDue = config.tieredCompaction !== null && hijackGateOff === null
-      && openLock === null
-      && (hostHijack
-        || (duePoint !== null && duePoint.reading >= duePoint.thresholdTokens
-          && !(duePoint.source === 'fallback' && latchWaitForHostReading(entry)))
-        || (stepHostPoint !== null && stepHostPoint.found
-          && stepHostPoint.reading >= stepHostPoint.thresholdTokens
-          && !(stepHostPoint.source === 'fallback' && latchWaitForHostReading(entry))));
     if (!passRunningHere && cremateTier === 't2' && commandPrune
       && cremateMessageId !== undefined) {
       try {
