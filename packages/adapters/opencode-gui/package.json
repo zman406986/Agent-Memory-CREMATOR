@@ -1,0 +1,46 @@
+{
+  "name": "cremator-opencode-gui",
+  "version": "0.2.6",
+  "private": false,
+  "license": "Apache-2.0",
+  "description": "CREMATOR desktop panel for OpenCode 2.6.0 and later: a Psychoscript GUI plugin that drives the cremator-opencode server plugin.",
+  "keywords": [
+    "context-management",
+    "context-window",
+    "llm-agents",
+    "coding-agents",
+    "ai-agent",
+    "compaction",
+    "opencode"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zman406986/Agent-Memory-CREMator.git",
+    "directory": "packages/adapters/opencode-gui"
+  },
+  "homepage": "https://github.com/zman406986/Agent-Memory-CREMator#readme",
+  "bugs": {
+    "url": "https://github.com/zman406986/Agent-Memory-CREMator/issues"
+  },
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "gui/plugin.toml",
+    "gui/init.js",
+    "gui/session-panel.js",
+    "gui/session-menu.js",
+    "gui/tsconfig.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p gui"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.3"
+  }
+}
