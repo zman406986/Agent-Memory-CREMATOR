@@ -128,6 +128,8 @@ test('the ask sends the host session id verbatim, and sends none when absent or 
     assert.equal(withId.status, 'answered');
     assert.equal(seam.calls[0]?.['sessionId'], ' sess-1 ',
       'the id rides the request verbatim, never trimmed');
+    assert.equal(seam.calls[0]?.['purpose'], 'cremator-ask',
+      'the ask names its purpose, so a provider can tell it from a user turn');
     await wireAsk({ ...route });
     assert.equal('sessionId' in (seam.calls[1] ?? {}), false,
       'an absent id leaves the field off');

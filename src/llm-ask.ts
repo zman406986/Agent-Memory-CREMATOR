@@ -249,6 +249,7 @@ async function askRequest(llm: DshLlmService, fields: {
       ...(typeof options.sessionId === 'string' && options.sessionId.length > 0
         ? { sessionId: options.sessionId }
         : {}),
+      purpose: 'cremator-ask',
       signal,
     };
     (request as unknown as Record<symbol, unknown>)[CREMATOR_ASK_MARK] = true;
