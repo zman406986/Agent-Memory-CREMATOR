@@ -468,7 +468,7 @@ test('the half-window trigger fires once per crossing, not once per step', async
   }
 });
 
-test('the latch reads the host\'s billed prompt, never the text-only estimate', async () => {
+test('provider billed usage does not fire the latch', async () => {
   const env = await mounted({ id: 's-billed', window: 4_000,
     answer: '{"1":{"keepall":true}}' });
   try {
@@ -487,25 +487,23 @@ test('the latch reads the host\'s billed prompt, never the text-only estimate', 
       passesAfter.push(env.records.records
         .filter(record => record['kind'] === 'prune-recorded').length);
     }
-    assert.deepEqual(passesAfter, [0, 0, 0, 0, 1, 1, 1, 1],
-      'the bar arms at the fifth boundary and only once');
+    assert.deepEqual(passesAfter, [0, 0, 0, 0, 0, 0, 0, 0],
+      'billed prompt growth alone never runs a pass');
     const lines = env.records.records.filter(record => record['kind'] === 'prune-threshold');
     assert.equal(lines.length, 8, 'every boundary that evaluated the bar is journaled');
     const crossing = lines.filter(record => record['crossed'] === true);
-    assert.equal(crossing.length, 1, 'the crossing is journaled once');
-    assert.equal(crossing[0]?.['estimatedTokens'], 2_100, 'the reading is the host billed prompt');
-    assert.equal(crossing[0]?.['barReading'], 'host-billed-prompt');
+    assert.equal(crossing.length, 0, 'provider usage does not cross the bar');
     const below = lines[0];
     assert.equal(below?.['crossed'], false, 'a boundary below the bar is an evaluation, not a fire');
-    assert.equal(below?.['barReading'], 'host-billed-prompt',
-      'and it still says which depth source the bar read');
+    assert.equal(below?.['barReading'], 'local-estimate');
     assert.equal(lines.slice(0, 4).every(record => record['crossed'] === false), true,
       'the four boundaries under the bar journal crossings of false');
     assert.equal(lines.every(record => record['barReading'] !== undefined), true,
       'no line is silent about its depth source');
-    const local = Number(crossing[0]?.['contentTokens'])
-      + Number(crossing[0]?.['prefixTokens']);
-    assert.ok(local < 2_000, `the text-only estimate (${String(local)}) stays under the bar`);
+    assert.equal(lines.every(record => Number(record['estimatedTokens']) < 2_000), true,
+      'the local estimate stays below the bar while provider usage rises above it');
+    assert.equal(env.records.records.some(record => record['kind'] === 'prune-recorded'), false,
+      'no pass runs on provider usage alone');
   } finally {
     await env.mount.close();
   }
@@ -568,9 +566,10 @@ test('an at-rest pass that applied only a seal keeps the host\'s parked row',
       assert.ok(line !== undefined, 'the boundary journals its bar reading');
       assert.equal(line['billedPromptTokens'], 500_000,
         'a seal-only apply keeps the host row');
-      assert.equal(line['barReading'], 'host-billed-prompt');
-      assert.equal(line['estimatedTokens'], 500_000,
-        'the reading is the parked host row, not a local estimate');
+      assert.equal(line['barReading'], 'local-estimate');
+      assert.equal(line['estimatedTokens'],
+        Number(line['contentTokens']) + Number(line['prefixTokens']),
+        'the decision uses the current local estimate');
     } finally {
       await env.mount.close();
     }
@@ -630,15 +629,16 @@ test('the tiered ladder reads the post-at-rest surface, and a seal keeps the par
       assert.ok(line !== undefined, 'the tiered ladder journals its bar reading');
       assert.equal(line['billedPromptTokens'], 500_000,
         'a seal-only apply keeps the host row');
-      assert.equal(line['barReading'], 'host-billed-prompt');
-      assert.equal(line['estimatedTokens'], 500_000,
-        'the reading is the parked host row, not a local estimate');
+      assert.equal(line['barReading'], 'local-estimate');
+      assert.equal(line['estimatedTokens'],
+        Number(line['contentTokens']) + Number(line['prefixTokens']),
+        'the decision uses the current local estimate');
     } finally {
       await seal.mount.close();
     }
   });
 
-test('a non-pass removal drop defers the host baseline instead of judging a local estimate',
+test('a non-pass removal drop re-bases from the next local estimate',
   async () => {
     const env = await mounted({
       id: 's-1172-drop-baseline', window: 1_000_000, bar: 100_000, tiered: true,
@@ -689,28 +689,26 @@ test('a non-pass removal drop defers the host baseline instead of judging a loca
         turn: 5, step: 1,
         message: { role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
           content: [{ type: 'text', text: 'previous answer' }], id: 'asst-billed-5' },
-        usage: { inputTokens: 500_000, outputTokens: 10 },
+        usage: { inputTokens: 900_000, outputTokens: 10 },
       }, { surfaceOp: 'append' }));
       await env.mount.runStep(env.session, { turn: 5, step: 1 });
 
       const after = env.records.records.slice(beforeHost);
       const hostLine = after.filter(record => record['kind'] === 'prune-threshold').at(-1);
       assert.ok(hostLine !== undefined, 'the next boundary journals its bar reading');
-      assert.equal(hostLine['billedPromptTokens'], 500_000,
-        'the host row is the reading');
+      assert.equal(hostLine['billedPromptTokens'], 900_000,
+        'the provider row remains telemetry');
+      assert.equal(hostLine['barReading'], 'local-estimate',
+        'the provider row does not supply a harness reading');
       assert.equal(hostLine['crossed'], false,
-        'the same-depth host reading never fires');
-      assert.equal(hostLine['tierReason'], 'baseline',
-        'the first host reading re-bases the latch');
-      assert.equal(hostLine['firstHostReading'], true,
-        'the deferred baseline is the existing first-host path');
+        'provider usage does not fire the trigger');
+      assert.equal(hostLine['firstHostReading'], undefined,
+        'provider usage does not request a host re-base');
       assert.equal(after.some(record => record['kind'] === 'prune-recorded'), false,
-        'no tier-1 pass runs on the same-depth reading');
+        'no tier-1 pass runs on provider usage');
       const state = env.entry.pruneTrigger.snapshot();
-      assert.equal(state.lastFireUsage, 500_000,
-        'the host baseline survives the drop and the re-base');
-      assert.equal(env.entry.latchBaselineScale, 'host',
-        'the baseline is back on the host scale');
+      assert.notEqual(state.lastFireUsage, 900_000,
+        'the provider usage row never becomes the trigger baseline');
     } finally {
       await env.mount.close();
     }
@@ -780,7 +778,7 @@ test('a forget that applied nothing keeps the parked row', async () => {
     assert.ok(line !== undefined, 'the boundary journals its bar reading');
     assert.equal(line['billedPromptTokens'], 500_000,
       'a forget that applied nothing keeps the host row');
-    assert.equal(line['barReading'], 'host-billed-prompt');
+    assert.equal(line['barReading'], 'local-estimate');
   } finally {
     await env.mount.close();
   }
@@ -843,7 +841,7 @@ test('a turn-end at-rest removal drops the parked row before the next step reads
       assert.ok(line !== undefined, 'the next boundary journals its bar reading');
       assert.equal(line['billedPromptTokens'], 500_000,
         'the parked host row survives a seal-only turn-end apply');
-      assert.equal(line['barReading'], 'host-billed-prompt');
+      assert.equal(line['barReading'], 'local-estimate');
     } finally {
       await seal.mount.close();
     }
@@ -1995,7 +1993,7 @@ test('the window-only compatibility path still fires at half the window', () => 
   assert.equal(barOnly.observe(60_000), true);
 });
 
-test('a resumed latch never takes the local estimate as its baseline', async () => {
+test('a resumed legacy latch re-bases from the first harness reading', async () => {
   const root = mkdtempSync(join(tmpdir(), 'racoons-restart-baseline-'));
   try {
     const { mkdirSync } = await import('node:fs');
@@ -2011,14 +2009,18 @@ test('a resumed latch never takes the local estimate as its baseline', async () 
       answer: '{"1":{"keepall":true}}' });
     try {
       await env.mount.runStep(env.session, { turn: 4, step: 1 });
-      const deferred = env.records.records.find(record =>
-        record['kind'] === 'prune-threshold' && record['deferred'] === 'awaiting-host-reading');
-      assert.ok(deferred !== undefined, 'the boundary names the local reading it declined');
-      assert.equal(deferred['barReading'], 'local-estimate');
-      assert.equal(deferred['billedPromptTokens'], null);
-      assert.equal(deferred['crossed'], false, 'the local estimate fires nothing');
-      const local = deferred['estimatedTokens'] as number;
-      assert.ok(local < 21_000, `the local reading (${String(local)}) is below the saved baseline`);
+      const first = env.records.records.find(record => record['kind'] === 'prune-threshold');
+      assert.ok(first !== undefined, 'the boundary evaluates its local harness estimate');
+      assert.equal(first['barReading'], 'local-estimate');
+      assert.equal(first['crossed'], false, 'the first harness reading establishes a baseline');
+      assert.equal(env.records.records.some(record => record['kind'] === 'prune-trigger-rebased'
+        && record['reason'] === 'provider-reading-basis'), true,
+      'the legacy provider-based state is re-based on mount');
+      const local = first['estimatedTokens'] as number;
+      assert.ok(local < 21_000, `the local reading (${String(local)}) replaces the legacy baseline`);
+      assert.equal(env.entry.pruneTrigger.snapshot().lastFireUsage, local,
+        'the legacy provider-based baseline is replaced by the harness reading');
+      assert.equal(env.entry.pruneTrigger.snapshot().baselinePending, false);
 
       env.session.append('assistant/message', { turn: 4, step: 1,
         usage: { inputTokens: 21_000, outputTokens: 90, cacheReadTokens: 0 },
@@ -2030,11 +2032,12 @@ test('a resumed latch never takes the local estimate as its baseline', async () 
       const observed = env.records.records.filter(record => record['kind'] === 'prune-threshold');
       assert.equal(observed.filter(record => record['crossed'] === true).length, 0,
         'no pass fires after the restart without real growth');
-      const host = observed.find(record => record['billedPromptTokens'] === 21_000);
-      assert.ok(host !== undefined, 'the first host row is the process\'s first latch reading');
-      assert.equal(host['crossed'], false, 'and the saved baseline step is not a crossing');
-      assert.deepEqual(host['latch'], { lastFireUsage: 21_000, belowSinceFire: false,
-        baselinePending: true }, 'the host row consumes the saved baseline step itself');
+      const provider = observed.find(record => record['billedPromptTokens'] === 21_000);
+      assert.ok(provider !== undefined, 'the provider row remains visible as telemetry');
+      assert.equal(provider['barReading'], 'local-estimate');
+      assert.equal(provider['crossed'], false, 'provider usage does not cause a crossing');
+      assert.notEqual(provider['estimatedTokens'], 21_000,
+        'the provider usage does not become the depth reading');
       assert.equal(env.records.records.some(record => record['kind'] === 'prune-recorded'), false,
         'no paid pass runs');
     } finally {
@@ -2045,22 +2048,39 @@ test('a resumed latch never takes the local estimate as its baseline', async () 
   }
 });
 
-test('a local-scale baseline is judged by local readings, then re-based on the host',
+test('a legacy local trigger survives migration and ignores provider usage rows',
   async () => {
   const root = mkdtempSync(join(tmpdir(), 'racoons-restart-baseline-local-'));
   try {
+    const { triggerNeedsRebase } = await import('../src/mount-latch.js');
+    const trigger = { lastFireUsage: 2_000, belowSinceFire: false, baselinePending: false };
+    assert.equal(triggerNeedsRebase({ ...trigger, scale: 'local' as const }), false,
+      'a saved local scale is trustworthy');
+    assert.equal(triggerNeedsRebase({ ...trigger, scale: 'host' as const }), true,
+      'a saved host scale may contain provider usage');
+    assert.equal(triggerNeedsRebase(trigger), true,
+      'a legacy row without a scale remains ambiguous');
     const { mkdirSync } = await import('node:fs');
     const id = 's-restart-baseline-local';
     const dir = join(root, 'sessions', id);
     mkdirSync(dir, { recursive: true });
     const target = { databasePath: join(dir, 'ledger.sqlite'), blobRoot: join(dir, 'blobs') };
-    const { writePruneRound, withTriggerScale } = await import('../src/prune-round-store.js');
-    assert.equal(writePruneRound(target, 1, () => {}, id,
-      withTriggerScale({ lastFireUsage: 2_000, belowSinceFire: false, baselinePending: false },
-        'local')), true);
-    const env = await mounted({ id, root, window: 1_000_000, bar: 100, capture: false,
+    const { writePruneRound } = await import('../src/prune-round-store.js');
+    const legacyLocalTrigger = {
+      lastFireUsage: 2_000, belowSinceFire: false, baselinePending: false,
+      t1Count: 2, t2Queued: true, scale: 'local' as const,
+    };
+    assert.equal(writePruneRound(target, 1, () => {}, id, legacyLocalTrigger), true);
+    const env = await mounted({ id, root, window: 1_000_000, bar: 100, tiered: true, capture: false,
       answer: '{"1":{"keepall":true}}' });
     try {
+      const restored = env.entry.pruneTrigger.snapshot();
+      assert.equal(restored.lastFireUsage, 2_000,
+        'the trusted local baseline survives migration');
+      assert.equal(restored.t1Count, 2, 'the local trigger count survives migration');
+      assert.equal(restored.t2Queued, true, 'the local tier-2 queue survives migration');
+      assert.equal(env.records.records.some(record => record['kind'] === 'prune-trigger-rebased'),
+        false, 'the local trigger is not reset');
       await env.mount.runStep(env.session, { turn: 4, step: 1 });
       const local = env.records.records.find(record => record['kind'] === 'prune-threshold');
       assert.ok(local !== undefined, 'the local reading is judged, not deferred');
@@ -2074,11 +2094,13 @@ test('a local-scale baseline is judged by local readings, then re-based on the h
       await env.mount.runStep(env.session, { turn: 4, step: 2 });
       const lines = env.records.records.filter(record => record['kind'] === 'prune-threshold');
       assert.equal(lines.filter(record => record['crossed'] === true).length, 0,
-        'the first host row never reads as growth over a local baseline');
-      const host = lines.find(record => record['billedPromptTokens'] === 3_600);
-      assert.ok(host !== undefined, 'the host row was observed');
-      assert.equal(host['firstHostReading'], true, 'and it re-based the latch');
-      assert.equal(host['crossed'], false, 'without a fire');
+        'the provider row never reads as growth over a local baseline');
+      const providerRow = lines.find(record => record['billedPromptTokens'] === 3_600);
+      assert.ok(providerRow !== undefined, 'the provider row remains telemetry');
+      assert.equal(providerRow['barReading'], 'local-estimate');
+      assert.equal(providerRow['firstHostReading'], undefined,
+        'provider usage does not re-base the local trigger');
+      assert.notEqual(providerRow['estimatedTokens'], 3_600);
       assert.equal(env.records.records.some(record => record['kind'] === 'prune-recorded'), false);
     } finally {
       await env.mount.close();
@@ -2164,7 +2186,7 @@ async function manualEnv(params: {
   bodyChars?: number;
   answer?: string | readonly string[];
   llm?: FakeLlm;
-  hostReading?: () => number;
+  hostReading?: () => number | null;
 }) {
   const session = fakeSession(params.id);
   const turns = params.turns ?? 12;
@@ -2186,8 +2208,13 @@ async function manualEnv(params: {
     storage: resolveStorage(undefined),
     journal: records.sink, mainWire, llm, estimateMessage,
     ...(params.hostReading === undefined ? {} : {
-      hostCompaction: async () => ({ found: true, reading: params.hostReading!(),
-        thresholdTokens: params.window / 10, windowTokens: params.window, source: 'host' }),
+      hostCompaction: async () => {
+        const reading = params.hostReading!();
+        return reading === null
+          ? { found: false, reason: 'not-at-point' }
+          : { found: true, reading, thresholdTokens: params.window / 10,
+            windowTokens: params.window, source: 'host' };
+      },
     }),
   });
   const entry = await mount.sessionFor(session.id, session);
@@ -2389,7 +2416,7 @@ test('a manual pass that throws leaves the automatic baseline rule', async () =>
 });
 
 test('the host compaction point runs the hijack on the manual queue', async () => {
-  let hostReading = 500;
+  let hostReading: number | null = null;
   const env = await manualEnv({ id: 's-manual-hijack',
     tiered: { ...MANUAL_LEGACY_TIERED, keepReasoningTurns: 2 },
     window: 20_000, bar: 10_000,
@@ -2410,11 +2437,11 @@ test('the host compaction point runs the hijack on the manual queue', async () =
     const hijack = env.records.records.find(record => record['kind'] === 'tier-hijack');
     assert.ok(hijack !== undefined);
     assert.equal(hijack['forcedT1'], true, 'the hijack served its own forced pass');
-    assert.equal(hijack['decision'], 'write-t2',
-      'the dry fold reaches 45% and is written at the host compaction point');
-    assert.equal(env.records.records.filter(record => record['kind'] === 't2-folded').length, 1);
-    assert.equal(env.entry.pruneTrigger.tierState.t2Count, 1);
-    assert.equal(env.entry.pruneTrigger.tierState.t2Queued, false, 'the hijack consumes the queue');
+    assert.equal(hijack['decision'], 't1-failed',
+      'a failed forced tier 1 stops the automatic ladder at the host point');
+    assert.equal(env.records.records.filter(record => record['kind'] === 't2-folded').length, 0);
+    assert.equal(env.entry.pruneTrigger.tierState.t2Count, 0);
+    assert.equal(env.entry.pruneTrigger.tierState.t2Queued, false, 'the failed pass clears the queue');
   } finally {
     await env.mount.close();
   }
@@ -2464,7 +2491,7 @@ test('a typed /cremate keepall pass is not hijacked either', async () => {
   }
 });
 
-test('a host compaction defers the rebuilt baseline to the first host-billed reading',
+test('a host compaction re-bases from the first harness reading',
   async () => {
     const env = await mounted({ id: 's-deferred-baseline', window: 200_000,
       bar: 100_000, tiered: true, backstop: true, answer: '{"1":{"keepall":true}}' });
@@ -2500,39 +2527,38 @@ test('a host compaction defers the rebuilt baseline to the first host-billed rea
       assert.equal(env.entry.pruneTrigger.snapshot().lastFireUsage, null,
         'the pre-compaction baseline is gone');
       assert.equal(env.entry.pruneTrigger.snapshot().baselinePending, true,
-        'the first post-compaction reading is deferred, not consumed as a baseline');
-      assert.equal(env.entry.latchBaselineScale, 'host',
-        'the deferred baseline waits for a host-scale reading');
-
+        'the first post-compaction reading establishes a new baseline');
       env.session.append('turn/start', { turn: 22 });
       env.session.append('user/message', { content: [{ type: 'text',
         text: 'local pressure '.repeat(100_000) }], source: { kind: 'user' }, role: 'user',
       id: 'user-local-pressure' }, { surfaceOp: 'append' });
       await env.mount.runStep(env.session, { turn: 22, step: 1 });
-      const deferredRow = env.records.records.find(record =>
-        record['kind'] === 'prune-threshold' && record['deferred'] !== undefined);
-      assert.equal(deferredRow?.['deferred'], 'awaiting-host-reading');
-      assert.equal(deferredRow?.['barReading'], 'local-estimate');
-      assert.equal(deferredRow?.['crossed'], false,
-        'the local estimate is never compared to the host bar');
-      assert.equal(env.entry.pruneTrigger.snapshot().lastFireUsage, null,
-        'the local estimate did not become the baseline');
+      const firstHarness = env.records.records.filter(record =>
+        record['kind'] === 'prune-threshold').at(-1);
+      assert.equal(firstHarness?.['barReading'], 'local-estimate');
+      assert.equal(firstHarness?.['tierReason'], 'baseline',
+        'the first available harness reading establishes the post-compaction baseline');
+      assert.equal(firstHarness?.['crossed'], false);
+      const localBaseline = firstHarness?.['estimatedTokens'];
+      assert.equal(env.entry.pruneTrigger.snapshot().lastFireUsage, localBaseline,
+        'the local estimate becomes the baseline when no host meter is available');
       assert.equal(env.records.records.filter(record => record['kind'] === 'prune-recorded').length,
         0, 'no pass ran on the local estimate');
 
       bill(23, 120_000);
       const after = await env.mount.runStep(env.session, { turn: 23, step: 1 });
       const state = after.entry.pruneTrigger.snapshot();
-      assert.equal(state.lastFireUsage, 120_000, 'the host reading is the new baseline');
+      assert.equal(state.lastFireUsage, localBaseline,
+        'provider usage does not replace the harness baseline');
       assert.equal(state.baselinePending, false);
-      const firstHost = env.records.records.filter(record =>
-        record['kind'] === 'prune-threshold' && record['estimatedTokens'] === 120_000);
-      assert.equal(firstHost.length, 1, 'the re-base is journaled once');
-      assert.equal(firstHost[0]?.['barReading'], 'host-billed-prompt');
-      assert.equal(firstHost[0]?.['tierReason'], 'baseline',
-        'the deferred baseline is consumed as a baseline step');
-      assert.equal(firstHost[0]?.['crossed'], false,
-        'a re-base is a baseline step, not a fire');
+      const providerRows = env.records.records.filter(record =>
+        record['kind'] === 'prune-threshold' && record['billedPromptTokens'] === 120_000);
+      assert.equal(providerRows.length, 1, 'the provider usage is journaled as telemetry');
+      assert.equal(providerRows[0]?.['barReading'], 'local-estimate');
+      assert.notEqual(providerRows[0]?.['estimatedTokens'], 120_000,
+        'provider usage is not the post-compaction reading');
+      assert.equal(providerRows[0]?.['crossed'], false,
+        'provider usage does not fire a tier');
     } finally {
       await env.mount.close();
     }

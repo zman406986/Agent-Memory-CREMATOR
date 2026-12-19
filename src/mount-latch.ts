@@ -2,19 +2,18 @@ import type { DshMountSession, RacoonsSessionEntry } from './plugin.js';
 import type { PolicyTriggerView } from './policy-route.js';
 import { hostPointOf, t1TargetOf } from './host-point.js';
 import { withTriggerScale } from './prune-round-store.js';
+import type { StoredTriggerState } from './prune-round-store.js';
 
 const DEFAULT_WINDOW_TOKENS = 200_000;
-function latchReadingScale(entry: RacoonsSessionEntry): 'host' | 'local' {
-  return entry.billedPromptTokens === null ? 'local' : 'host';
+
+export function triggerNeedsRebase(state: StoredTriggerState): boolean {
+  return state.readingBasis !== 'harness' && state.scale !== 'local'
+    && (state.lastFireUsage !== null || state.t2Queued === true || state.t3Pending === true);
 }
 
-export function latchWaitForHostReading(entry: RacoonsSessionEntry): boolean {
-  return entry.latchBaselineScale === 'host' && entry.billedPromptTokens === null
-    && !entry.hostReadingSeen;
-}
-
-export function forceBaselineForFirstHostReading(entry: RacoonsSessionEntry): boolean {
-  if (entry.latchBaselineScale !== 'local' || entry.billedPromptTokens === null) return false;
+export function forceBaselineForFirstHostReading(entry: RacoonsSessionEntry,
+  hostReading: boolean): boolean {
+  if (entry.latchBaselineScale !== 'local' || !hostReading) return false;
   const state = entry.pruneTrigger.snapshot();
   if (!state.baselinePending) {
     entry.pruneTrigger.deferBaseline();
@@ -23,8 +22,8 @@ export function forceBaselineForFirstHostReading(entry: RacoonsSessionEntry): bo
 }
 
 export function noteLatchObservation(entry: RacoonsSessionEntry,
-  outcome: { readonly fired: boolean; readonly baseline: boolean }): void {
-  const scale = latchReadingScale(entry);
+  outcome: { readonly fired: boolean; readonly baseline: boolean },
+  scale: 'host' | 'local'): void {
   if (scale === 'host') entry.hostReadingSeen = true;
   if (outcome.fired || outcome.baseline) entry.latchBaselineScale = scale;
 }

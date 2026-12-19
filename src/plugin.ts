@@ -114,8 +114,8 @@ import type { ForcedT1Outcome, HijackPoint, TieredBoundaryOutcome } from './tier
 
 import {
   forceBaselineForFirstHostReading, headerMaxTokensOf, hostPointFor,
-  hostReservedCompletionTokensKnownOf, hostReservedCompletionTokensOf,
-  latchWaitForHostReading, noteHostPoint, noteLatchObservation, triggerStateOf, triggerViewOf,
+  hostReservedCompletionTokensKnownOf, hostReservedCompletionTokensOf, triggerNeedsRebase,
+  noteHostPoint, noteLatchObservation, triggerStateOf, triggerViewOf,
 } from './mount-latch.js';
 import { createTypedRequests, owedTypedClears } from './mount-typed-requests.js';
 import { createWindowResolution } from './mount-window.js';
@@ -519,6 +519,7 @@ export interface RacoonsSessionEntry {
   latchWindowStamp: { readonly windowTokens: number | null; readonly model: string | null } | null;
   latchBaselineScale: 'host' | 'local' | null;
   hostReadingSeen: boolean;
+  forcedT1Failed: boolean;
   hostReservedCompletionTokens: number;
   hostDefaultMaxTokens: number | null;
   hostDefaultKey: string | null;
@@ -566,12 +567,6 @@ export interface StepOutcome {
   readonly entry: RacoonsSessionEntry;
   readonly atRest: EngineResult | null;
   readonly appendRequest: RacoonsApplicationRequest | null;
-}
-
-export function pointReadingOf(billedPromptTokens: number | null,
-  lastAssistantOutputTokens: number | null, localEstimateTokens: number): number {
-  if (billedPromptTokens === null) return localEstimateTokens;
-  return billedPromptTokens + (lastAssistantOutputTokens ?? 0);
 }
 
 export interface TurnEndOutcome {
@@ -2213,6 +2208,7 @@ const hijackLockJournaled = new Map<string, number>();
       latchWindowStamp: null,
       latchBaselineScale: null,
       hostReadingSeen: false,
+      forcedT1Failed: false,
       hostReservedCompletionTokens: 0,
       hostDefaultMaxTokens: null,
       hostDefaultKey: null,
@@ -2266,6 +2262,13 @@ const hijackLockJournaled = new Map<string, number>();
         windowTokens: persistedTrigger.windowTokens ?? null,
         model: persistedTrigger.windowModel ?? null,
       };
+      if (triggerNeedsRebase(persistedTrigger)) {
+        entry.pruneTrigger.noteColdBoundary();
+        entry.latchBaselineScale = null;
+        entry.latchWindowStamp = null;
+        entry.hostReadingSeen = false;
+        journal('prune-trigger-rebased', { sessionId, reason: 'provider-reading-basis' });
+      }
       journal('prune-trigger-resumed', { sessionId, ...persistedTrigger });
     }
     const adoptKeptForkTrigger = (): void => {
@@ -2277,6 +2280,13 @@ const hijackLockJournaled = new Map<string, number>();
         windowTokens: keptForkTrigger.windowTokens ?? null,
         model: keptForkTrigger.windowModel ?? null,
       };
+      if (triggerNeedsRebase(keptForkTrigger)) {
+        entry.pruneTrigger.noteColdBoundary();
+        entry.latchBaselineScale = null;
+        entry.latchWindowStamp = null;
+        entry.hostReadingSeen = false;
+        journal('prune-trigger-rebased', { sessionId, reason: 'provider-reading-basis-fork' });
+      }
       keptForkTrigger = null;
     };
     if (entry.retryInstallIdentity !== null) {
@@ -2448,6 +2458,7 @@ const hijackLockJournaled = new Map<string, number>();
           journal('native-compaction-deferred', { sessionId: entry.sessionId,
             seq: event.seq, phase, generation, window, armed });
         } else if (phase === 'end' && armed) {
+          entry.forcedT1Failed = false;
           entry.compactionRearmDeferred = false;
           entry.billedPromptTokens = null;
 
@@ -2577,6 +2588,7 @@ const hijackLockJournaled = new Map<string, number>();
     if (!entry.compactionRearmDeferred || openAskWindow(entry) !== null) return;
     entry.compactionRearmDeferred = false;
     if (!config.nativeCompactionBackstop) return;
+    entry.forcedT1Failed = false;
     entry.billedPromptTokens = null;
 
     entry.lastAssistantOutputTokens = null;
@@ -3307,12 +3319,15 @@ const hijackLockJournaled = new Map<string, number>();
       failure = messageOf(error);
     }
     const ok = failure === null && pass?.status === 'finished';
+    entry.forcedT1Failed = !ok;
     let postPassReading: number | null = null;
     let postPassSource: 'host' | 'fallback' | null = null;
     if (ok) {
       try {
         const after = await entry.port.snapshot();
         const local = measureRequest(entry, after, input.prefix);
+        postPassReading = local.totalTokens;
+        postPassSource = 'fallback';
         const next = options.hostCompaction === undefined ? null
           : await options.hostCompaction(session,
             { reading: local.totalTokens, windowTokens: fallbackWindow }, signal);
@@ -3371,9 +3386,18 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     const prefix = mainWire.last(entry.sessionId)?.wire ?? null;
     const snapshot = await entry.port.snapshot();
     const estimate = measureRequest(entry, snapshot, prefix);
-    const billed = entry.billedPromptTokens;
-    const reading = billed ?? estimate.totalTokens;
     const hostCompaction = options.hostCompaction;
+    let hostReading: HostCompactionPoint | null = null;
+    if (hostCompaction !== undefined) {
+      try {
+        const found = await hostCompaction(session,
+          { reading: estimate.totalTokens, windowTokens }, signal);
+        if (found.found) hostReading = found;
+      } catch { }
+    }
+    const readingScale: 'host' | 'local' = hostReading?.source === 'host' ? 'host' : 'local';
+    const reading = readingScale === 'host' && hostReading !== null
+      ? hostReading.reading : estimate.totalTokens;
     const hostProbe = hostCompaction === undefined ? {} : {
       probeHostCount: (fallbackReading: number) => hostCompaction(session,
         { reading: fallbackReading, windowTokens }, signal),
@@ -3401,7 +3425,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         ...(signal === undefined ? {} : { signal }),
         timeoutMs: config.judgeTimeoutMs,
         hijack: { reading, thresholdTokens: reading, windowTokens,
-          source: billed === null ? 'fallback' : 'host' },
+          source: readingScale === 'host' ? 'host' : 'fallback' },
         runForcedT1: () => runForcedTierOne({ session, entry, ordinals, signal, prefix,
           fallbackWindow: config.contextWindowTokens ?? entry.windowTokens }),
         manual: { label: MANUAL_T2_LABEL },
@@ -3418,7 +3442,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         result = { status: 'summarized', postTokens: report.wholeChatTokens,
           savedTokens: report.savedTokens,
           countSource: report.wholeChatTokensSource,
-          deferredHostReading: billed === null };
+          deferredHostReading: readingScale !== 'host' };
         return result;
       }
       result = { status: 'fold-skipped', text: manualFoldSkipText(report) };
@@ -3855,26 +3879,14 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         ? probePoint.thresholdTokens : hostPointFor(entry);
       noteHostPoint(entry, stepHostPointTokens,
       probePoint !== null && probePoint.source === 'host' ? 'host' : 'documented-defaults');
-      const forcedBaseline = forceBaselineForFirstHostReading(entry);
-      const awaitingHost = latchWaitForHostReading(entry);
-      const billed = entry.billedPromptTokens;
-      const admittedProbe = (probePoint !== null
-        && (probePoint.source === 'fallback' || pointDue)) ? probePoint : null;
-      const reading = awaitingHost ? null
-        : admittedProbe !== null
-          ? Math.max(billed ?? 0, admittedProbe.reading)
-          : billed ?? preEstimate.totalTokens;
+      const admittedProbe = probePoint;
+      const reading = admittedProbe?.reading ?? preEstimate.totalTokens;
       prefetchReading = reading;
-      const suppliedProbe = reading !== null && admittedProbe !== null
-        && admittedProbe.reading > (billed ?? 0) ? admittedProbe : null;
-      const readingScale: 'host' | 'local' = suppliedProbe === null
-        ? billed !== null || pointDue ? 'host' : 'local'
-        : suppliedProbe.source === 'host' ? 'host' : 'local';
+      const readingScale: 'host' | 'local' = admittedProbe?.source === 'host' ? 'host' : 'local';
+      const forcedBaseline = forceBaselineForFirstHostReading(entry, readingScale === 'host');
       prefetchReadingBilled = readingScale === 'host';
-      const readingSource: 'local-estimate' | 'host-probe' | 'host-billed-prompt' =
-        suppliedProbe === null
-          ? billed !== null ? 'host-billed-prompt' : 'local-estimate'
-          : suppliedProbe.source === 'host' ? 'host-probe' : 'local-estimate';
+      const readingSource: 'local-estimate' | 'host-probe' =
+        readingScale === 'host' ? 'host-probe' : 'local-estimate';
       const windowSource = windowSourceOf(config.contextWindowTokens, entry.windowTokens);
       const passToken = reservePass(entry);
       if (passToken !== null) {
@@ -3901,7 +3913,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           releasePass(entry, passToken);
         }
       }
-      if (tieredOutcome?.pendingT1 === true && probePoint !== null
+      if (tieredOutcome?.pendingT1 === true && probePoint?.source === 'host'
         && probePoint.reading >= probePoint.thresholdTokens) {
         hostPointFire = { reading: probePoint.reading,
           thresholdTokens: probePoint.thresholdTokens };
@@ -3915,19 +3927,31 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     let prunePassFinished = false;
     if (config.tieredCompaction === null) {
       const observing = entry.pruneTrigger.autoEnabled;
-      const firstHostReading = observing ? forceBaselineForFirstHostReading(entry) : false;
-      const awaitingHost = observing && latchWaitForHostReading(entry);
+      let hostReading: HostCompactionPoint | null = null;
+      if (observing && options.hostCompaction !== undefined) {
+        try {
+          const found = await options.hostCompaction(session, {
+            reading: estimate.totalTokens,
+            windowTokens: config.contextWindowTokens ?? entry.windowTokens,
+          }, signal);
+          if (found.found) hostReading = found;
+        } catch { }
+      }
+      const readingScale: 'host' | 'local' = hostReading?.source === 'host' ? 'host' : 'local';
+      const firstHostReading = observing
+        ? forceBaselineForFirstHostReading(entry, readingScale === 'host') : false;
       const reading = observing
-        ? awaitingHost ? null : entry.billedPromptTokens ?? estimate.totalTokens : null;
+        ? (readingScale === 'host' && hostReading !== null
+          ? hostReading.reading : estimate.totalTokens) : null;
       prefetchReading = reading;
-      prefetchReadingBilled = entry.billedPromptTokens !== null;
+      prefetchReadingBilled = readingScale === 'host';
       const latch = reading === null ? null : entry.pruneTrigger.snapshot();
       crossed = reading !== null
-        && entry.pruneTrigger.observe(reading, { billed: entry.billedPromptTokens !== null });
+        && entry.pruneTrigger.observe(reading, { billed: readingScale === 'host' });
       if (reading !== null) {
         const after = entry.pruneTrigger.snapshot();
         const consumedBaseline = latch !== null && latch.baselinePending && !after.baselinePending;
-        noteLatchObservation(entry, { fired: crossed, baseline: consumedBaseline });
+        noteLatchObservation(entry, { fired: crossed, baseline: consumedBaseline }, readingScale);
         if (consumedBaseline
           || (latch !== null && !latch.belowSinceFire && after.belowSinceFire)) {
           const target = targets.get(entry.sessionId);
@@ -3942,26 +3966,13 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           billedPromptTokens: entry.billedPromptTokens,
           contentTokens: estimate.contentTokens, prefixTokens: estimate.prefixTokens,
           estimate: prefix === null ? 'content' : 'content+prefix',
-          barReading: entry.billedPromptTokens === null ? 'local-estimate' : 'host-billed-prompt',
+          barReading: readingScale === 'host' ? 'host-probe' : 'local-estimate',
           threshold: entry.pruneTrigger.threshold,
           window: entry.windowTokens,
           windowSource: windowSourceOf(config.contextWindowTokens, entry.windowTokens),
           skipAt: entry.pruneTrigger.skipThreshold,
           postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
           latch, crossed, ...(firstHostReading ? { firstHostReading: true } : {}) });
-      } else if (awaitingHost) {
-        journal('prune-threshold', { sessionId: entry.sessionId,
-          estimatedTokens: estimate.totalTokens, billedPromptTokens: null,
-          contentTokens: estimate.contentTokens, prefixTokens: estimate.prefixTokens,
-          estimate: prefix === null ? 'content' : 'content+prefix',
-          barReading: 'local-estimate',
-          threshold: entry.pruneTrigger.threshold,
-          window: entry.windowTokens,
-          windowSource: windowSourceOf(config.contextWindowTokens, entry.windowTokens),
-          skipAt: entry.pruneTrigger.skipThreshold,
-          postPassStopAt: entry.pruneTrigger.postPassStopThreshold,
-          latch: entry.pruneTrigger.snapshot(), crossed: false,
-          deferred: 'awaiting-host-reading' });
       }
     }
     const pendingCommand = cremateMessageId === undefined
@@ -3986,10 +3997,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       && hijackGateOff === null && openLock === null
       && (hostHijack
         || (duePoint !== null && duePoint.reading >= duePoint.thresholdTokens
-          && !(duePoint.source === 'fallback' && latchWaitForHostReading(entry)))
+        )
         || (stepHostPoint !== null && stepHostPoint.found
-          && stepHostPoint.reading >= stepHostPoint.thresholdTokens
-          && !(stepHostPoint.source === 'fallback' && latchWaitForHostReading(entry))));
+          && stepHostPoint.reading >= stepHostPoint.thresholdTokens));
     let prefetchApplied = false;
     let prefetchFinished = false;
     const hadPrefetch = (entry.prefetch ?? null) !== null;
@@ -4012,6 +4022,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       if (prefetchApplied) {
         prunePassRan = true;
         prunePassFinished = prefetchFinished;
+        entry.forcedT1Failed = !prefetchFinished;
         const landed = takeAppendRequest(entry);
         if (landed !== null) appendRequest = landed;
         const afterPrefetch = await entry.port.snapshot();
@@ -4034,9 +4045,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
             }, signal);
             if (refreshed.found && refreshed.reading >= refreshed.thresholdTokens) {
               stepHostPoint = refreshed;
-              if (refreshed.source === 'host') duePoint = refreshed;
-              hostPointFire = { reading: refreshed.reading,
-                thresholdTokens: refreshed.thresholdTokens };
+              if (refreshed.source === 'host') {
+                duePoint = refreshed;
+                hostPointFire = { reading: refreshed.reading,
+                  thresholdTokens: refreshed.thresholdTokens };
+              }
             }
           } catch {
             // A failed re-probe leaves the host point cleared for this step.
@@ -4075,10 +4088,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         && openLock === null
         && (hostHijack
           || (duePoint !== null && duePoint.reading >= duePoint.thresholdTokens
-            && !(duePoint.source === 'fallback' && latchWaitForHostReading(entry)))
+          )
           || (stepHostPoint !== null && stepHostPoint.found
-            && stepHostPoint.reading >= stepHostPoint.thresholdTokens
-            && !(stepHostPoint.source === 'fallback' && latchWaitForHostReading(entry))));
+            && stepHostPoint.reading >= stepHostPoint.thresholdTokens));
     }
     if (!passRunningHere && cremateTier === 't2' && commandPrune
       && cremateMessageId !== undefined) {
@@ -4100,6 +4112,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       try {
         const pass = await runPrunePass(session, entry, signal, cremateMessageId, pendingT1);
         prunePassFinished = pass.result.status === 'finished';
+        entry.forcedT1Failed = !prunePassFinished;
         const afterPrune = await entry.port.snapshot();
         estimate = measureRequest(entry, afterPrune, prefix);
       } catch (error) {
@@ -4119,6 +4132,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     }
     if (config.tieredCompaction !== null && entry.pruneTrigger.autoEnabled
       && entry.pruneTrigger.tierThreePending
+      && !entry.forcedT1Failed
       && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey
       && cremateMessageId === undefined && !manualRequested
       && !retainedPrefixArmApplies(entry)) {
@@ -4180,8 +4194,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     if (config.tieredCompaction !== null && hijackGateOff === null) {
       const fallbackWindow = config.contextWindowTokens !== null
         ? config.contextWindowTokens : entry.windowTokens;
-      const fallbackReading = pointReadingOf(
-        entry.billedPromptTokens, entry.lastAssistantOutputTokens, estimate.totalTokens);
+      const fallbackReading = estimate.totalTokens;
       const lockSeq = hostCompactionLockOf(session);
       const lockHeld = lockSeq !== null;
       const carriedHostPoint: HostCompactionPoint | null = prunePassRan
@@ -4215,6 +4228,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           windowTokens: fallbackWindow, source: 'fallback',
           reason: 'host-point-reached' };
       }
+      const pointBeforeHostTrim = point.found && point.reading >= point.thresholdTokens
+        ? point : null;
       let prunerPrice: HostCompactionPoint | null = null;
       if (point.found && point.reading >= point.thresholdTokens) {
         const hostToolResultPruner = options.hostToolResultPrunerOf?.(session.id)
@@ -4239,11 +4254,18 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
             prunerError = `pruner-threw: ${messageOf(error)}`;
           }
           const prunedUnder = point.found && point.reading < point.thresholdTokens;
+          if (prunedUnder && pointBeforeHostTrim !== null) {
+            point = pointBeforeHostTrim;
+          }
           journal('tier-hijack-prune', { sessionId: entry.sessionId, turn: ordinals.turn,
-            step: ordinals.step, decision: prunedUnder ? 'stand-down' : 'proceed',
-            reading: point.found ? point.reading : null,
+            step: ordinals.step, decision: prunedUnder && pointBeforeHostTrim === null
+              ? 'stand-down' : 'proceed',
+            reading: prunedUnder && prunerPrice !== null ? prunerPrice.reading
+              : point.found ? point.reading : null,
             ...(point.found ? { thresholdTokens: point.thresholdTokens,
               windowTokens: point.windowTokens, source: point.source } : {}),
+            ...(prunedUnder && pointBeforeHostTrim !== null
+              ? { reason: 'host-point-reached-before-trim' } : {}),
             ...(prunerError === null ? {} : { reason: prunerError }) });
         }
       }
@@ -4281,7 +4303,6 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         }
       } else if (
         point.reading >= point.thresholdTokens
-        && !(point.source === 'fallback' && latchWaitForHostReading(entry))
       ) {
         const surfaced = carriedHostPoint !== null;
         const hijackReading = surfaced ? pricedReading ?? carriedHostPoint.reading : point.reading;
@@ -4326,7 +4347,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               timeoutMs: config.judgeTimeoutMs,
               ...(signal === undefined ? {} : { signal }),
               hijack,
-              ...(prunePassFinished ? { t1PassFinished: true } : {}),
+              ...(prunePassRan ? { t1PassFinished: prunePassFinished } : {}),
               ...(prunePassRan ? {} : {
                 runForcedT1: () => runForcedTierOne({
                   session, entry, ordinals, signal, prefix, fallbackWindow,
@@ -4386,11 +4407,13 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
+    const endEstimate = measureRequest(entry, await entry.port.snapshot(),
+      mainWire.last(entry.sessionId)?.wire ?? null);
     if (entry.prefetchEnabled === true && (entry.prefetch ?? null) !== null) {
       const consumed = await consumePrefetch(session, entry, {
         firedNow: false, safePoint: 'turn-end',
-        reading: entry.billedPromptTokens,
-        billed: entry.billedPromptTokens !== null,
+        reading: endEstimate.totalTokens,
+        billed: false,
       });
       if (consumed.applied) {
         syncPass(entry, session, { completedThroughTurnOrdinal: Number(turn) });
@@ -4398,8 +4421,6 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         if (landed !== null) appendRequest = landed;
       }
     }
-    measureRequest(entry, await entry.port.snapshot(),
-      mainWire.last(entry.sessionId)?.wire ?? null);
     return { entry, atRest, appendRequest };
   }
 
@@ -6010,7 +6031,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           window: config.contextWindowTokens,
           windowSource: config.contextWindowTokens === null ? 'unresolved' : 'config',
           pruneThreshold: config.pruneThresholdTokens,
-          estimate: 'host-billed-prompt',
+          estimate: 'harness-context',
           nativeCompactionBackstop: config.nativeCompactionBackstop,
           ...(config.tieredCompaction === null ? {} : { tieredCompaction: config.tieredCompaction }),
         });

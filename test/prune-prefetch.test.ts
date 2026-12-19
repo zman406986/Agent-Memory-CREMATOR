@@ -190,23 +190,37 @@ function harness(params: {
 }) {
   const root = mkdtempSync(join(tmpdir(), 'cremator-prefetch-'));
   const session = fakeSession(params.id);
+  const config = params.config ?? prefetchConfig();
+  let hostReading = 82_000;
   params.seed?.(session);
   const journal: JournalLine[] = [];
   const mainWire = createMainWireCapture();
   const llm = scriptedLlm(params.answers ?? ['{"1":{"forgetall":true,"summary":"old arguments"}}']);
   const handoffs = new Map<string, RebuildHandoff>();
+  const hostCompaction = params.hostCompaction ?? (async (_session: DshMountSession,
+    fallback: { readonly reading: number | null; readonly windowTokens: number | null }) => ({
+    found: true,
+    reading: hostReading,
+    thresholdTokens: fallback.windowTokens ?? config.contextWindowTokens
+      ?? config.windowlessT1BarTokens ?? 500_000,
+    windowTokens: fallback.windowTokens ?? config.contextWindowTokens ?? 500_000,
+    source: 'host' as const,
+  }));
   const mount = createRacoonsMount({
-    config: params.config ?? prefetchConfig(),
+    config,
     storage: resolveStorage({ root }, root),
     journal: record => { journal.push(record as unknown as JournalLine); },
     mainWire,
     llm: llm as never,
     judgeRoute: ROUTE,
     rebuildHandoffs: handoffs,
-    ...(params.hostCompaction === undefined ? {} : { hostCompaction: params.hostCompaction }),
+    hostCompaction,
   });
   session.on((live, event) => mount.observe(live, event));
-  return { session, journal, llm, mount, handoffs, root };
+  return { session, journal, llm, mount, handoffs, root,
+    get hostReading(): number { return hostReading; },
+    set hostReading(value: number) { hostReading = value; },
+  };
 }
 
 function mainWireOf(id: string): Record<string, unknown> {
@@ -255,7 +269,7 @@ test('prefetch forks the current context in the background and applies at turn e
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
 
     const step = await h.mount.runStep(h.session, { turn: 2, step: 1 });
@@ -311,7 +325,7 @@ test('a stale prefetch is discarded when the compaction generation or round move
     try {
       h.mount.observeWire(mainWireOf(h.session.id));
       const entry = await h.mount.sessionFor(h.session.id, h.session);
-      entry.billedPromptTokens = 82_000;
+      h.hostReading = 82_000;
       entry.latchBaselineScale = 'host';
       await h.mount.runStep(h.session, { turn: 2, step: 1 });
       await waitFor(() => h.llm.calls.length === 1);
@@ -346,13 +360,13 @@ test('reaching the fire point cancels an in-flight prefetch and runs the synchro
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 2);
     assert.ok(kinds(h.journal, 'prune-prefetch-cancel')
@@ -381,14 +395,14 @@ test('prunePrefetch: false keeps the judge on the synchronous path', async () =>
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(h.llm.calls.length, 0, 'no judge runs below the fire point');
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
     h.llm.release(0);
@@ -412,14 +426,14 @@ test('a session switch off under a config on starts no prefetch', async () => {
     new SessionPolicyStore().write(h.root, h.session.id, { prunePrefetch: false });
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(h.llm.calls.length, 0, 'the session switch off starts no prefetch under a config on');
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 0);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
     h.llm.release(0);
@@ -437,7 +451,7 @@ test('a settled prefetch does not start a second pass inside the same baseline',
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -446,7 +460,7 @@ test('a settled prefetch does not start a second pass inside the same baseline',
     await h.mount.runTurnEnd(h.session, 2);
     assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 1);
 
-    entry.billedPromptTokens = 85_000;
+    h.hostReading = 85_000;
     await h.mount.runStep(h.session, { turn: 3, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 1,
@@ -465,7 +479,7 @@ test('a prefetch is discarded when a targeted surface node was replaced', async 
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -494,14 +508,14 @@ test('a ready prefetch is committed at the next step safe point without asking a
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
     h.llm.release(0);
     await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
 
-    entry.billedPromptTokens = 85_000;
+    h.hostReading = 95_000;
     const step = await h.mount.runStep(h.session, { turn: 3, step: 1 });
     assert.equal(h.llm.calls.length, 1, 'no second judge ask is sent');
     const applied = kinds(h.journal, 'prune-prefetch-applied');
@@ -530,7 +544,7 @@ test('a native compaction cancels an in-flight prefetch and releases its window'
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -554,7 +568,7 @@ test('a surface replace after prefetch start is detected as a moved node prefix'
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -589,7 +603,7 @@ test('new nodes appended after prefetch start do not invalidate the prefetched p
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -615,7 +629,7 @@ test('a window or policy change discards a ready prefetch', async () => {
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -648,7 +662,7 @@ test('record-only enforcement commits the prefetched outcome instead of retrying
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -664,7 +678,7 @@ test('record-only enforcement commits the prefetched outcome instead of retrying
     assert.equal(end.entry.pruneTrigger.snapshot().t1Count, 1);
     assert.equal(end.entry.withheldUnitIds.size, 1);
     const state = end.entry.latchBaselineScale;
-    assert.equal(state, 'host');
+    assert.equal(state, 'local');
   } finally {
     await h.mount.close();
     rmSync(h.root, { recursive: true, force: true });
@@ -689,7 +703,7 @@ test('prefetch reuses the main thread raw fork prefix and its reasoning settings
       ],
     });
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -714,7 +728,7 @@ test('a cancel during apply still commits the applied round atomically', async (
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -782,7 +796,7 @@ test('a synchronous pass waits for an in-flight prefetch apply instead of racing
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -842,7 +856,7 @@ test('a ready prefetch is applied when the step fires T1 without asking again', 
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -850,15 +864,15 @@ test('a ready prefetch is applied when the step fires T1 without asking again', 
     await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
     await h.mount.runTurnEnd(h.session, 2);
 
-    entry.billedPromptTokens = 190_000;
+    h.hostReading = 190_000;
     await h.mount.runStep(h.session, { turn: 3, step: 1 });
-    entry.billedPromptTokens = 275_000;
+    h.hostReading = 275_000;
     await h.mount.runStep(h.session, { turn: 4, step: 1 });
     await waitFor(() => h.llm.calls.length === 2);
     h.llm.release(1);
     await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 2);
 
-    entry.billedPromptTokens = 295_000;
+    h.hostReading = 295_000;
     await h.mount.runStep(h.session, { turn: 5, step: 1 });
     assert.equal(h.llm.calls.length, 2, 'reading at the fire point reuses the prefetched answer');
     assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 2);
@@ -881,7 +895,7 @@ test('a synchronous pass waits for a prefetch that has not begun applying yet', 
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -946,7 +960,7 @@ test('without a main wire capture the prefetch still sends its own raw seed pref
     h.session.append('developer/message', { message: { role: 'developer',
       content: [text('developer note')] } }, { surfaceOp: 'append' });
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -975,7 +989,7 @@ test('windowless mode still prefetches against the windowless T1 bar', async () 
   });
   try {
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -1006,7 +1020,7 @@ test('a ready prefetch is consumed at the host point instead of forcing a second
     try {
       h.mount.observeWire(mainWireOf(h.session.id));
       const entry = await h.mount.sessionFor(h.session.id, h.session);
-      entry.billedPromptTokens = 82_000;
+      hostReading = 82_000;
       entry.latchBaselineScale = 'host';
       await h.mount.runStep(h.session, { turn: 2, step: 1 });
       await waitFor(() => h.llm.calls.length === 1);
@@ -1014,7 +1028,6 @@ test('a ready prefetch is consumed at the host point instead of forcing a second
       await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
 
       hostReading = 95_000;
-      entry.billedPromptTokens = 85_000;
       const step = await h.mount.runStep(h.session, { turn: 3, step: 1 });
       assert.equal(h.llm.calls.length, 1,
         'the host point consumes the ready prefetch instead of asking the judge again');
@@ -1029,6 +1042,52 @@ test('a ready prefetch is consumed at the host point instead of forcing a second
     }
   });
 
+test('a prefetched T1 keeps a qualifying fallback point for the hijack', async () => {
+  let atHostPoint = false;
+  let pointProbes = 0;
+  const h = harness({
+    id: 's-prefetch-fallback-host-point',
+    config: prefetchConfig({ pruneAskScope: 'results' }),
+    answers: ['{"1":{"forgetall":true,"summary":"fallback host point"}}'],
+    seed: seedLargeResult,
+    hostCompaction: async () => {
+      if (!atHostPoint) {
+        return { found: true, reading: 82_000, thresholdTokens: 90_000,
+          windowTokens: 500_000, source: 'host' };
+      }
+      pointProbes += 1;
+      const reading = pointProbes === 3 ? 40_000 : 95_000;
+      return { found: true, reading, thresholdTokens: 90_000,
+        windowTokens: 500_000, source: pointProbes === 1 ? 'host' : 'fallback' };
+    },
+  });
+  try {
+    h.mount.observeWire(mainWireOf(h.session.id));
+    const entry = await h.mount.sessionFor(h.session.id, h.session);
+    h.hostReading = 82_000;
+    entry.latchBaselineScale = 'host';
+    await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    await waitFor(() => h.llm.calls.length === 1);
+    h.llm.release(0);
+    await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
+
+    atHostPoint = true;
+    await h.mount.runStep(h.session, { turn: 3, step: 1 });
+    assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 1,
+      'the prefetched tier-1 answer is applied');
+    assert.ok(pointProbes >= 2, 'the host point is re-probed after the prefetch applies');
+    const hijacks = kinds(h.journal, 'tier-hijack');
+    assert.ok(hijacks.some(line => line['source'] === 'fallback'),
+      'the qualifying fallback point still starts the hijack');
+    assert.equal(hijacks.some(line => line['source'] === 'host'
+      && line['reading'] === 95_000), false,
+    'the fallback point is not claimed as a host reading');
+  } finally {
+    await h.mount.close();
+    rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
 test('compaction end followed by start keeps the deferred cold rearm pending', async () => {
   const h = harness({
     id: 's-prefetch-compaction-sequence',
@@ -1038,7 +1097,7 @@ test('compaction end followed by start keeps the deferred cold rearm pending', a
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -1083,7 +1142,7 @@ test('a baseline change discards a ready prefetch instead of applying it', async
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -1115,7 +1174,7 @@ test('a non-tiered prefetch re-baselines the trigger as a synchronous T1 pass wo
     try {
       h.mount.observeWire(mainWireOf(h.session.id));
       const entry = await h.mount.sessionFor(h.session.id, h.session);
-      entry.billedPromptTokens = 82_000;
+      h.hostReading = 82_000;
       entry.latchBaselineScale = 'host';
       await h.mount.runStep(h.session, { turn: 2, step: 1 });
       await waitFor(() => h.llm.calls.length === 1);
@@ -1166,12 +1225,12 @@ test('a fired T1 waits for an in-flight prefetch and applies it without a second
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const started = Date.now();
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 30));
@@ -1209,12 +1268,12 @@ test('a fired T1 wait times out and falls back to the synchronous pass', async (
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 2);
     const waits = kinds(h.journal, 'prune-prefetch-wait');
@@ -1245,12 +1304,12 @@ test('a prefetch that settles mid-wait is consumed before the wait deadline', as
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await new Promise(resolve => setTimeout(resolve, 30));
     h.llm.release(0);
@@ -1279,13 +1338,12 @@ test('a host point waits for an in-flight prefetch instead of forcing another T1
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
     hostReading = 95_000;
-    entry.billedPromptTokens = 85_000;
     const step = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
     assert.equal(kinds(h.journal, 'prune-prefetch-wait').length, 0);
@@ -1320,13 +1378,12 @@ test('a host point wait times out and falls back to the forced T1 path', async (
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
     hostReading = 95_000;
-    entry.billedPromptTokens = 85_000;
     const step = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 2);
     const waits = kinds(h.journal, 'prune-prefetch-wait');
@@ -1362,13 +1419,12 @@ test('a consumed prefetch re-probes the host point below the line and skips the 
     try {
       h.mount.observeWire(mainWireOf(h.session.id));
       const entry = await h.mount.sessionFor(h.session.id, h.session);
-      entry.billedPromptTokens = 82_000;
+      hostReading = 82_000;
       entry.latchBaselineScale = 'host';
       await h.mount.runStep(h.session, { turn: 2, step: 1 });
       await waitFor(() => h.llm.calls.length === 1);
 
       hostReading = 95_000;
-      entry.billedPromptTokens = 85_000;
       const step = h.mount.runStep(h.session, { turn: 3, step: 1 });
       await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
       phase = 'post';
@@ -1396,12 +1452,12 @@ test('aborting the step signal ends the prefetch wait without consuming', async 
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const controller = new AbortController();
     const started = Date.now();
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 }, controller.signal);
@@ -1431,12 +1487,12 @@ test('an already aborted step signal skips the prefetch wait', async () => {
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const controller = new AbortController();
     controller.abort();
     const started = Date.now();
@@ -1464,11 +1520,11 @@ test('closing the mount interrupts an open prefetch wait', async () => {
   });
   h.mount.observeWire(mainWireOf(h.session.id));
   const entry = await h.mount.sessionFor(h.session.id, h.session);
-  entry.billedPromptTokens = 82_000;
+  h.hostReading = 82_000;
   entry.latchBaselineScale = 'host';
   await h.mount.runStep(h.session, { turn: 2, step: 1 });
   await waitFor(() => h.llm.calls.length === 1);
-  entry.billedPromptTokens = 105_000;
+  h.hostReading = 105_000;
   const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
   second.catch(() => {});
   await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
@@ -1495,11 +1551,11 @@ test('ending a session interrupts an open prefetch wait', async () => {
   });
   h.mount.observeWire(mainWireOf(h.session.id));
   const entry = await h.mount.sessionFor(h.session.id, h.session);
-  entry.billedPromptTokens = 82_000;
+  h.hostReading = 82_000;
   entry.latchBaselineScale = 'host';
   await h.mount.runStep(h.session, { turn: 2, step: 1 });
   await waitFor(() => h.llm.calls.length === 1);
-  entry.billedPromptTokens = 105_000;
+  h.hostReading = 105_000;
   const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
   second.catch(() => {});
   await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
@@ -1537,13 +1593,12 @@ test('a failed host re-probe after consuming a prefetch clears the stale host po
     try {
       h.mount.observeWire(mainWireOf(h.session.id));
       const entry = await h.mount.sessionFor(h.session.id, h.session);
-      entry.billedPromptTokens = 82_000;
+      hostReading = 82_000;
       entry.latchBaselineScale = 'host';
       await h.mount.runStep(h.session, { turn: 2, step: 1 });
       await waitFor(() => h.llm.calls.length === 1);
 
       hostReading = 95_000;
-      entry.billedPromptTokens = 85_000;
       const step = h.mount.runStep(h.session, { turn: 3, step: 1 });
       await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
       phase = 'post';
@@ -1571,12 +1626,12 @@ test('a native compaction during the prefetch wait exits without double cancelli
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => kinds(h.journal, 'prune-threshold').length >= 2);
     h.session.append('compaction/start', { reason: 'native' });
@@ -1606,7 +1661,7 @@ test('turn end never waits for an in-flight prefetch', async () => {
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
@@ -1633,12 +1688,12 @@ test('zero wait keeps the immediate cancel at the fire point', async () => {
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
 
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const second = h.mount.runStep(h.session, { turn: 3, step: 1 });
     await waitFor(() => h.llm.calls.length === 2);
     assert.equal(kinds(h.journal, 'prune-prefetch-wait').length, 0);
@@ -1662,13 +1717,13 @@ test('a queued fold holds T1 without waiting for the in-flight prefetch', async 
   try {
     h.mount.observeWire(mainWireOf(h.session.id));
     const entry = await h.mount.sessionFor(h.session.id, h.session);
-    entry.billedPromptTokens = 82_000;
+    h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
     await h.mount.runStep(h.session, { turn: 2, step: 1 });
     await waitFor(() => h.llm.calls.length === 1);
     const trigger = entry.pruneTrigger as unknown as { t2Queued: boolean };
     trigger.t2Queued = true;
-    entry.billedPromptTokens = 105_000;
+    h.hostReading = 105_000;
     const started = Date.now();
     await h.mount.runStep(h.session, { turn: 3, step: 1 });
     const elapsed = Date.now() - started;

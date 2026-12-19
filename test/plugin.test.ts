@@ -756,7 +756,7 @@ test('a route change re-arms and re-resolves the default even when the window is
   }
 });
 
-test('a routed model switch does not carry the old model\'s billed row into the new reading',
+test('a routed model switch reads locally while billed rows remain telemetry',
   async () => {
     const session = fakeSession('s-1095-switch-billed');
     session.setRoute('p', 'm1');
@@ -806,9 +806,13 @@ test('a routed model switch does not carry the old model\'s billed row into the 
       assert.equal(records.slice(steadyAt).some(line => line.kind === 'model-switch'), false,
         'the unchanged route is not a switch');
       assert.equal(steady['billedPromptTokens'], 300_000,
-        'a boundary with no route change still reads the parked host row');
-      assert.equal(steady['barReading'], 'host-billed-prompt');
-      assert.equal(steady['estimatedTokens'], 300_000);
+        'a boundary with no route change still records the parked provider row');
+      assert.equal(steady['barReading'], 'local-estimate');
+      assert.equal(steady['estimatedTokens'],
+        Number(steady['contentTokens']) + Number(steady['prefixTokens']),
+        'the tier reading comes from the current harness context');
+      assert.ok(Number(steady['estimatedTokens']) < 300_000,
+        'the provider row does not set the tier reading');
     } finally {
       await mounted.dispose();
     }
@@ -2197,9 +2201,9 @@ test('a drop boundary defers the next baseline and keeps the stored facts',
       for (const event of session.log) mount.observe(session, event);
       mount.syncTranscript(entry, session);
       await mount.runStep(session, { turn: 3, step: 1 });
-      assert.equal(entry.latchBaselineScale, 'host', 'the ladder based on the host row');
+      assert.equal(entry.latchBaselineScale, 'local', 'the ladder uses the harness estimate');
       const stored = entry.pruneTrigger.snapshot();
-      assert.equal(stored.lastFireUsage, 300_000, 'the host row is the baseline');
+      assert.equal(stored.lastFireUsage, 13, 'the local harness estimate is the baseline');
       assert.equal(stored.baselinePending, false, 'no deferral stands before a drop');
       const decision = decideForget({ snapshot: await entry.port.snapshot(),
         sessionId: entry.sessionId, request: { source: 'big.txt', ranges: [], label: null },
@@ -2211,7 +2215,7 @@ test('a drop boundary defers the next baseline and keeps the stored facts',
       assert.equal(records.filter(record => record['kind'] === 'forget').at(-1)?.['status'], 'applied',
         'the turn-end boundary applied the removal');
       assert.equal(entry.billedPromptTokens, null, 'the drop invalidated the parked row');
-      assert.deepEqual(entry.pruneTrigger.snapshot(), { ...stored, baselinePending: true },
+      assert.deepEqual(entry.pruneTrigger.snapshot(), { ...stored, baselinePending: false },
         'the deferral names the next baseline and leaves every stored fact alone');
       assert.equal(entry.pruneTrigger.snapshot().baselineReason, null,
         'a deferral the mount opened carries no result reason');
@@ -2230,4 +2234,3 @@ test('a drop boundary defers the next baseline and keeps the stored facts',
   });
 
 runSuite("test/plugin.test.ts");
-

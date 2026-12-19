@@ -29,6 +29,8 @@ export interface TierBoundaryInput {
   readonly wireTokens: number | null;
   readonly wireRowStale?: boolean;
   readonly wireLocalEstimate?: number | null;
+  /** Local request estimate, including the request prefix when available. */
+  readonly localRequestTokens?: number;
   readonly currentRevision: string | null;
   readonly persistTiers: (next: DurableTierState) => void;
   readonly journal: (kind: string, fields: Record<string, unknown>) => void;
@@ -63,19 +65,15 @@ export function estimateMessagesTokens(messages: readonly OpencodeMessage[]): nu
 }
 
 export function resolveTierReading(input: TierReadingInput): TierReading {
-  const { wireTokens, currentRevision, tiers, localEstimate } = input;
-  if (input.wireRowStale !== true && wireTokens !== null && tiers.liveRevision !== null
-    && currentRevision === tiers.liveRevision) {
-    const ratioLocal = input.wireLocalEstimate !== undefined
-      ? input.wireLocalEstimate
-      : localEstimate;
-    const wirePerLocal = wireTokens > 0 && ratioLocal !== null && ratioLocal > 0
-      ? wireTokens / ratioLocal
-      : tiers.wirePerLocal;
-    return { reading: wireTokens, scale: 'wire', localEstimate, wirePerLocal };
-  }
-  const reading = Math.round(localEstimate * (tiers.wirePerLocal ?? 1));
-  return { reading, scale: 'local', localEstimate, wirePerLocal: tiers.wirePerLocal };
+  // Provider usage is retained in the input for journal telemetry, but it never
+  // supplies or scales the reading used by the tier ladder.
+  const { localEstimate } = input;
+  void input.wireTokens;
+  void input.wireRowStale;
+  void input.currentRevision;
+  void input.wireLocalEstimate;
+  void input.tiers;
+  return { reading: localEstimate, scale: 'local', wirePerLocal: null, localEstimate };
 }
 
 function inert(tiers: DurableTierState): TierBoundaryOutcome {
@@ -89,7 +87,8 @@ export async function evaluateAndApplyTierBoundary(
 ): Promise<TierBoundaryOutcome> {
   const {
     sessionId, messages, windowTokens, pruneTrigger, wireTokens,
-    wireRowStale, wireLocalEstimate, currentRevision, persistTiers, journal,
+    wireRowStale, wireLocalEstimate, currentRevision, localRequestTokens,
+    persistTiers, journal,
   } = input;
   let tiers = input.tiers;
 
@@ -102,25 +101,20 @@ export async function evaluateAndApplyTierBoundary(
     return inert(tiers);
   }
 
-  const localEstimate = estimateMessagesTokens(messages);
+  const localEstimate = localRequestTokens !== undefined
+    && Number.isSafeInteger(localRequestTokens) && localRequestTokens > 0
+    ? localRequestTokens : estimateMessagesTokens(messages);
   const resolved = resolveTierReading({
     wireTokens, currentRevision, tiers, localEstimate,
     ...(wireRowStale === undefined ? {} : { wireRowStale }),
     ...(wireLocalEstimate === undefined ? {} : { wireLocalEstimate }),
   });
-  if (resolved.wirePerLocal !== tiers.wirePerLocal) {
-    tiers = { ...tiers, wirePerLocal: resolved.wirePerLocal };
-  }
-  const readingScale: 'host' | 'local' = resolved.scale === 'wire' ? 'host' : 'local';
-  const snapshotBefore = pruneTrigger.snapshot();
-  const rebased = resolved.scale === 'wire'
-    && (tiers.baselineScale ?? 'host') === 'local'
-    && !snapshotBefore.baselinePending;
-  if (rebased) pruneTrigger.notePassCompleted();
+  const readingScale: 'host' | 'local' = 'local';
+  const rebased = false;
   const belowSinceFireBefore = pruneTrigger.snapshot().belowSinceFire;
   const decision = pruneTrigger.observeTier(resolved.reading, {
-    billed: readingScale === 'host',
-    armFromEstimate: readingScale === 'host',
+    billed: false,
+    armFromEstimate: true,
   });
   const t1Crossed = decision.fired && decision.tier === 't1';
   if (decision.fired || decision.reason === 'baseline') {
@@ -134,6 +128,7 @@ export async function evaluateAndApplyTierBoundary(
     rebased,
     localEstimate: resolved.localEstimate,
     wireTokens,
+    wireLocalEstimate,
     ...(wireRowStale === true ? { wireRowStale: true } : {}),
     currentRevision,
     window: windowTokens,

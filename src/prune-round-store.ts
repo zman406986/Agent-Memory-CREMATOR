@@ -536,6 +536,7 @@ export type TriggerReadingScale = 'host' | 'local';
 
 export interface StoredTriggerState extends PruneWindowTriggerState {
   readonly scale?: TriggerReadingScale;
+  readonly readingBasis?: 'harness';
   readonly windowTokens?: number;
   readonly windowModel?: string;
 }
@@ -545,7 +546,7 @@ export const STORED_TRIGGER_FIELDS = [
   't1Count', 't2Count', 't1Failed45', 't2Queued', 't3Pending', 'rebuildBaseline',
   'pointBaselineConsumed', 'pointFireConsumed', 'lineArmBaseline',
   'baselineFromEstimate', 'baselineOverPassLine', 'baselineFromCompaction',
-  'scale', 'windowTokens', 'windowModel',
+  'scale', 'readingBasis', 'windowTokens', 'windowModel',
 ] as const satisfies readonly (keyof StoredTriggerState)[];
 
 type AssertNever<T extends never> = T;
@@ -556,7 +557,8 @@ export function withTriggerScale(state: PruneWindowTriggerState,
   scale: TriggerReadingScale | null,
   stamp?: { readonly windowTokens: number | null; readonly model: string | null }):
 StoredTriggerState {
-  const base = scale === null ? { ...state } : { ...state, scale };
+  const base = scale === null ? { ...state, readingBasis: 'harness' as const }
+    : { ...state, scale, readingBasis: 'harness' as const };
   if (stamp === undefined) return base;
   return {
     ...base,
@@ -604,6 +606,7 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     readonly baselineOverPassLine?: unknown;
     readonly baselineFromCompaction?: unknown;
     readonly scale?: unknown;
+    readonly readingBasis?: unknown;
     readonly windowTokens?: unknown;
     readonly windowModel?: unknown;
   };
@@ -649,6 +652,8 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     || typeof baselineFromCompaction === 'boolean';
   const scale = state.scale;
   const validScale = scale === undefined || scale === 'host' || scale === 'local';
+  const readingBasis = state.readingBasis;
+  const validReadingBasis = readingBasis === undefined || readingBasis === 'harness';
   if (scale !== undefined && !validScale) {
     nameReadRefusal(journal, sessionId, 'trigger',
       'the baseline scale is not "host" or "local"; reading it as host tokens');
@@ -658,7 +663,7 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     || !validBaselineReason || !validT1Count || !validT2Count || !validT1Failed45
     || !validT2Queued || !validT3Pending || !validRebuildBaseline || !validPointBaselineConsumed
     || !validPointFireConsumed || !validLineArmBaseline || !validBaselineFromEstimate
-    || !validBaselineOverPassLine || !validBaselineFromCompaction) {
+    || !validBaselineOverPassLine || !validBaselineFromCompaction || !validReadingBasis) {
     nameReadRefusal(journal, sessionId, 'trigger',
       'the trigger record is structurally invalid; reading it as absent');
     return null;
@@ -681,6 +686,7 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     ...(baselineOverPassLine === true ? { baselineOverPassLine: true } : {}),
     ...(baselineFromCompaction === true ? { baselineFromCompaction: true } : {}),
     ...(validScale && scale !== undefined ? { scale: scale as TriggerReadingScale } : {}),
+    ...(readingBasis === 'harness' ? { readingBasis } : {}),
     ...(typeof state.windowTokens === 'number' && Number.isSafeInteger(state.windowTokens)
       && state.windowTokens > 0 ? { windowTokens: state.windowTokens } : {}),
     ...(typeof state.windowModel === 'string' && state.windowModel.length > 0

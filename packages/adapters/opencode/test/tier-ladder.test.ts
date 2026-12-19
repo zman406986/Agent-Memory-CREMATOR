@@ -363,106 +363,48 @@ test('runOpencodeT3Summary maps a malformed generate reply to empty-summary, nev
 });
 
 
-test('resolveTierReading prefers fresh wire reading and falls back to scaled local when stale', () => {
+test('resolveTierReading always uses the local estimate', () => {
   const base = emptyTierState();
 
-  const fresh = resolveTierReading({
+  const reading = resolveTierReading({
     wireTokens: 120_000,
     currentRevision: 'rev_1',
-    tiers: { ...base, liveRevision: 'rev_1' },
+    tiers: { ...base, liveRevision: 'rev_1', wirePerLocal: 2 },
     localEstimate: 100_000,
   });
-  assert.deepEqual(fresh, {
-    reading: 120_000,
-    scale: 'wire',
+  assert.deepEqual(reading, {
+    reading: 100_000,
+    scale: 'local',
     localEstimate: 100_000,
-    wirePerLocal: 1.2,
+    wirePerLocal: null,
   });
 
-  const postSplice = resolveTierReading({
+  const stale = resolveTierReading({
     wireTokens: 150_000,
+    wireRowStale: true,
     currentRevision: 'rev_1',
     tiers: { ...base, liveRevision: null, wirePerLocal: 1.25 },
     localEstimate: 40_000,
   });
-  assert.deepEqual(postSplice, {
-    reading: 50_000,
+  assert.deepEqual(stale, {
+    reading: 40_000,
     scale: 'local',
     localEstimate: 40_000,
-    wirePerLocal: 1.25,
+    wirePerLocal: null,
   });
 
-  const mismatch = resolveTierReading({
-    wireTokens: 150_000,
-    currentRevision: 'rev_2',
-    tiers: { ...base, liveRevision: 'rev_1', wirePerLocal: 1.5 },
-    localEstimate: 30_001,
-  });
-  assert.deepEqual(mismatch, {
-    reading: Math.round(30_001 * 1.5),
-    scale: 'local',
-    localEstimate: 30_001,
-    wirePerLocal: 1.5,
-  });
-
-  const noRatio = resolveTierReading({
+  const noUsage = resolveTierReading({
     wireTokens: 150_000,
     currentRevision: 'rev_2',
     tiers: { ...base, liveRevision: null, wirePerLocal: null },
     localEstimate: 25_000,
   });
-  assert.deepEqual(noRatio, {
+  assert.deepEqual(noUsage, {
     reading: 25_000,
     scale: 'local',
     localEstimate: 25_000,
     wirePerLocal: null,
   });
-
-  const withExplicitDenominator = resolveTierReading({
-    wireTokens: 60_000,
-    currentRevision: 'rev_k',
-    tiers: { ...base, liveRevision: 'rev_k', wirePerLocal: 1.0 },
-    localEstimate: 250_000,
-    wireLocalEstimate: 50_000,
-  });
-  assert.deepEqual(withExplicitDenominator, {
-    reading: 60_000,
-    scale: 'wire',
-    localEstimate: 250_000,
-    wirePerLocal: 1.2,
-  });
-
-  const nullDenominator = resolveTierReading({
-    wireTokens: 60_000,
-    currentRevision: 'rev_k',
-    tiers: { ...base, liveRevision: 'rev_k', wirePerLocal: 1.4 },
-    localEstimate: 50_000,
-    wireLocalEstimate: null,
-  });
-  assert.equal(nullDenominator.wirePerLocal, 1.4);
-
-  const zeroWireWithPrior = resolveTierReading({
-    wireTokens: 0,
-    currentRevision: 'rev_k',
-    tiers: { ...base, liveRevision: 'rev_k', wirePerLocal: 1.35 },
-    localEstimate: 50_000,
-    wireLocalEstimate: 50_000,
-  });
-  assert.deepEqual(zeroWireWithPrior, {
-    reading: 0,
-    scale: 'wire',
-    localEstimate: 50_000,
-    wirePerLocal: 1.35,
-  });
-
-  const zeroWireWithoutPrior = resolveTierReading({
-    wireTokens: 0,
-    currentRevision: 'rev_k',
-    tiers: { ...base, liveRevision: 'rev_k', wirePerLocal: null },
-    localEstimate: 50_000,
-    wireLocalEstimate: 50_000,
-  });
-  assert.equal(zeroWireWithoutPrior.wirePerLocal, null);
 });
 
 test('evaluateAndApplyTierBoundary is inert when windowTokens is null and refuses message-ids-absent', async () => {
@@ -480,7 +422,8 @@ test('evaluateAndApplyTierBoundary is inert when windowTokens is null and refuse
       tiers,
       windowTokens: null,
       pruneTrigger: trigger,
-      wireTokens: 150_000,
+      wireTokens: null,
+      localRequestTokens: 150_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -521,7 +464,8 @@ test('evaluateAndApplyTierBoundary is inert when windowTokens is null and refuse
       tiers,
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 120_000,
+      wireTokens: null,
+      localRequestTokens: 205_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -557,7 +501,8 @@ test('the tier-1 bar is not clamped to the 70% line on a small window', async ()
     tiers,
     windowTokens: 128_000,
     pruneTrigger: trigger,
-    wireTokens: 89_600,
+    wireTokens: null,
+    localRequestTokens: 89_600,
     currentRevision: 'rev_1',
     persistTiers: () => {},
     journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -598,7 +543,8 @@ test('evaluateAndApplyTierBoundary queues tier 2 at the post-T1 miss and fires o
     ...baseDeps,
     messages,
     tiers: t1InitialTiers,
-    wireTokens: 100_000,
+    wireTokens: null,
+    localRequestTokens: 100_000,
     currentRevision: 'rev_1',
   });
 
@@ -608,10 +554,8 @@ test('evaluateAndApplyTierBoundary queues tier 2 at the post-T1 miss and fires o
   assert.equal(t1Outcome.spliced, false);
   assert.equal(persisted.length, 1);
   assert.equal(t1Outcome.tiers.trigger.t1Count, 1);
-  assert.ok(
-    t1Outcome.tiers.wirePerLocal !== null && t1Outcome.tiers.wirePerLocal > 0,
-    'wirePerLocal recorded from fresh wire reading',
-  );
+  assert.equal(t1Outcome.tiers.wirePerLocal, null,
+    'provider usage does not establish a conversion ratio');
   const t1Journal = journaled.find(e => e.kind === 'prune-threshold');
   assert.ok(t1Journal !== undefined);
   assert.equal(t1Journal.fields['tier'], 't1');
@@ -628,7 +572,8 @@ test('evaluateAndApplyTierBoundary queues tier 2 at the post-T1 miss and fires o
     ...baseDeps,
     messages,
     tiers: { ...t1Outcome.tiers, liveRevision: 'rev_2' },
-    wireTokens: 95_000,
+    wireTokens: null,
+    localRequestTokens: 95_000,
     currentRevision: 'rev_2',
   });
   assert.equal(baselineOutcome.fired, false);
@@ -645,7 +590,8 @@ test('evaluateAndApplyTierBoundary queues tier 2 at the post-T1 miss and fires o
     ...baseDeps,
     messages,
     tiers: { ...baselineOutcome.tiers, liveRevision: 'rev_3' },
-    wireTokens: 105_000,
+    wireTokens: null,
+    localRequestTokens: 105_000,
     currentRevision: 'rev_3',
   });
 
@@ -702,7 +648,8 @@ test('a primed queue at a crossing fires tier 1 only and the ladder plans no fol
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 139_000,
+      wireTokens: null,
+      localRequestTokens: 139_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -748,7 +695,8 @@ test('at the 70% line with a bar below it the ladder stands down while the host 
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 145_000,
+      wireTokens: null,
+      localRequestTokens: 145_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -772,8 +720,8 @@ test('at the 70% line with a bar below it the ladder stands down while the host 
     assert.equal(threshold.fields['tierReason'], 'stood-down');
     assert.equal('t2Armed' in threshold.fields, false, 'the row names no arming path');
     assert.equal(threshold.fields['t2Queued'], false, 'and carries no armed queue');
-    assert.equal(threshold.fields['scale'], 'wire',
-      'the stand-down row carries the reading scale');
+    assert.equal(threshold.fields['scale'], 'local',
+      'the stand-down row carries the local reading scale');
     assert.equal(threshold.fields['t1Count'], 0, 'the stand-down gives no tier-1 count');
     assert.equal(threshold.fields['t2Count'], 1, 'and no tier-2 count');
     assert.equal(journaled.some(e => e.kind === 't3-summary-skipped'), false);
@@ -793,7 +741,8 @@ test('at the 70% line with a bar below it the ladder stands down while the host 
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 145_000,
+      wireTokens: null,
+      localRequestTokens: 145_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -826,7 +775,8 @@ test('at the 70% line with a bar below it the ladder stands down while the host 
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 130_000,
+      wireTokens: null,
+      localRequestTokens: 130_000,
       currentRevision: 'rev_1',
       persistTiers: () => {},
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -859,10 +809,11 @@ test('an at-line reading with no queue arms nothing and writes nothing',
     const outcome = await evaluateAndApplyTierBoundary({
       sessionId,
       messages,
-      tiers: { ...emptyTierState(), liveRevision: 'rev_1', wirePerLocal: ratio },
+      tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
       wireTokens: null,
+      localRequestTokens: reading,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -876,7 +827,7 @@ test('an at-line reading with no queue arms nothing and writes nothing',
     assert.equal(trigger.snapshot().lastFireUsage, null,
       'the reading is not consumed as a baseline');
     assert.equal(trigger.snapshot().belowSinceFire, false,
-      'and no excursion mark is written either way');
+      'the stand-down reading records no excursion');
     assert.equal(trigger.tierState.t1Failed45, false, 'no tier-1 pass ran');
     assert.equal(trigger.tierState.t1Count, 0, 'the stand-down gives no tier-1 count');
     assert.equal(trigger.tierState.t2Count, 0, 'and no tier-2 count');
@@ -901,14 +852,15 @@ test('a repeat at the same depth writes nothing and arms no queue', async () => 
   const persisted: DurableTierState[] = [];
   const journaled: JournalRecord[] = [];
   let tiers: DurableTierState = { ...emptyTierState(), liveRevision: 'rev_1' };
-  const observe = async (wireTokens: number) => {
+  const observe = async (localReading: number) => {
     const outcome = await evaluateAndApplyTierBoundary({
       sessionId,
       messages,
       tiers,
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens,
+      wireTokens: null,
+      localRequestTokens: localReading,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -970,7 +922,8 @@ test('a restart restores the stored queue without re-arming it', async () => {
     tiers: stored,
     windowTokens: WINDOW_TOKENS,
     pruneTrigger: restored,
-    wireTokens: 145_000,
+    wireTokens: null,
+    localRequestTokens: 145_000,
     currentRevision: 'rev_1',
     persistTiers: (next) => { afterRestart.push(next); },
     journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -1004,7 +957,8 @@ test('a held reading under the tier line journals the hold, not stood-down',
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
-      wireTokens: 139_999,
+      wireTokens: null,
+      localRequestTokens: 139_999,
       currentRevision: 'rev_1',
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -1035,14 +989,15 @@ test('a restart keeps the below-bar excursion that arms the next at-line reading
     const persisted: DurableTierState[] = [];
     let tiers: DurableTierState = { ...emptyTierState(), liveRevision: 'rev_1' };
     const journaled: JournalRecord[] = [];
-    const observe = async (wireTokens: number): Promise<void> => {
+    const observe = async (localReading: number): Promise<void> => {
       const outcome = await evaluateAndApplyTierBoundary({
         sessionId,
         messages,
         tiers,
         windowTokens: WINDOW_TOKENS,
         pruneTrigger: trigger,
-        wireTokens,
+        wireTokens: null,
+        localRequestTokens: localReading,
         currentRevision: 'rev_1',
         persistTiers: (next) => { persisted.push(next); },
         journal: (kind, fields) => { journaled.push({ kind, fields }); },
@@ -1056,15 +1011,15 @@ test('a restart keeps the below-bar excursion that arms the next at-line reading
     assert.equal(persisted.length, 1, 'the false->true transition is durable');
     const excursion = persisted[0];
     assert.equal(excursion?.trigger.belowSinceFire, true, 'the excursion is stored');
-    assert.equal(excursion?.trigger.lastFireUsage, 100,
-      'the below-bar reading is the low point, so it is the baseline now');
+    assert.equal(excursion?.trigger.lastFireUsage, 145_000,
+      'the local estimate marks the excursion without lowering the stored baseline');
     assert.equal(excursion?.trigger.t2Queued, false, 'the excursion arms nothing yet');
     await observe(100);
     assert.equal(persisted.length, 1, 'a repeated below-bar reading writes nothing');
 
     const restored = primedTrigger(excursion.trigger);
     assert.equal(restored.snapshot().belowSinceFire, true, 'the excursion survives the restart');
-    assert.equal(restored.snapshot().lastFireUsage, 100, 'and so does the lowered baseline');
+    assert.equal(restored.snapshot().lastFireUsage, 145_000, 'and so does the stored baseline');
     assert.equal(restored.tierTwoQueued, false);
 
     const firedPersists: DurableTierState[] = [];
@@ -1075,12 +1030,13 @@ test('a restart keeps the below-bar excursion that arms the next at-line reading
       tiers: excursion,
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: restored,
-      wireTokens: 120_000,
+      wireTokens: null,
+      localRequestTokens: 205_000,
       currentRevision: 'rev_1',
       persistTiers: (next) => { firedPersists.push(next); },
       journal: (kind, fields) => { firedJournal.push({ kind, fields }); },
     });
-    assert.equal(fired.fired, true, 'one bar of growth over the low fires tier 1');
+    assert.equal(fired.fired, true, 'one bar of growth over the stored baseline fires tier 1');
     assert.equal(fired.tier, 't1');
     const row = firedJournal.find(entry => entry.kind === 'prune-threshold');
     assert.equal(row?.fields['tierReason'], 't1');
@@ -1092,13 +1048,14 @@ test('a restart keeps the below-bar excursion that arms the next at-line reading
   });
 
 
-const WIRE_REVISION = 'rev_1';
+const LOCAL_REVISION = 'rev_1';
 
-async function observeWire(input: {
+async function observeLocal(input: {
   readonly trigger: PruneWindowTrigger;
   readonly messages: OpencodeMessage[];
   readonly tiers: DurableTierState;
-  readonly wireTokens: number;
+  readonly localReading: number;
+  readonly providerTokens?: number;
   readonly windowTokens?: number;
   readonly persisted: DurableTierState[];
   readonly journaled: JournalRecord[];
@@ -1109,24 +1066,25 @@ async function observeWire(input: {
     tiers: input.tiers,
     windowTokens: input.windowTokens ?? WINDOW_TOKENS,
     pruneTrigger: input.trigger,
-    wireTokens: input.wireTokens,
-    currentRevision: WIRE_REVISION,
+    wireTokens: input.providerTokens ?? null,
+    localRequestTokens: input.localReading,
+    currentRevision: LOCAL_REVISION,
     persistTiers: (next) => { input.persisted.push(next); },
     journal: (kind, fields) => { input.journaled.push({ kind, fields }); },
   });
 }
 
-function assertWireRow(row: JournalRecord | undefined, reading: number): void {
+function assertLocalRow(
+  row: JournalRecord | undefined, reading: number, providerTokens: number | null = null,
+): void {
   assert.ok(row !== undefined, 'the boundary journals its prune-threshold row');
   assert.equal(row.kind, 'prune-threshold');
-  assert.equal(row.fields['scale'], 'wire',
-    'the reading is the host/wire scale of the matching revision, not a local fallback');
+  assert.equal(row.fields['scale'], 'local');
   assert.equal(row.fields['estimatedTokens'], reading,
-    'the resolved reading is the host input count');
-  assert.equal(row.fields['wireTokens'], reading);
-  assert.equal(row.fields['currentRevision'], WIRE_REVISION);
-  assert.notEqual(row.fields['localEstimate'], reading,
-    'the local estimate differs from the host count, so the wire scale is load-bearing');
+    'the resolved reading comes from the local request estimate');
+  assert.equal(row.fields['wireTokens'], providerTokens);
+  assert.equal(row.fields['currentRevision'], LOCAL_REVISION);
+  assert.equal(row.fields['localEstimate'], reading);
 }
 
 test('a 200k 65% -> 80% jump fires at the host point',
@@ -1147,16 +1105,16 @@ test('a 200k 65% -> 80% jump fires at the host point',
     assert.equal(trigger.threshold, 100_000, 'the bar stays under the capped line');
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
-    let tiers: DurableTierState = { ...emptyTierState(), liveRevision: WIRE_REVISION };
+    let tiers: DurableTierState = { ...emptyTierState(), liveRevision: LOCAL_REVISION };
 
-    const low = await observeWire({
-      trigger, messages, tiers, wireTokens: 130_000, persisted, journaled,
+    const low = await observeLocal({
+      trigger, messages, tiers, localReading: 130_000, persisted, journaled,
     });
     tiers = low.tiers;
     assert.equal(low.fired, false, 'the 65% reading fires nothing');
     assert.equal(low.tier, null);
     const lowRow = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(lowRow, 130_000);
+    assertLocalRow(lowRow, 130_000);
     assert.equal(lowRow?.fields['tierReason'], 'no-growth');
     assert.equal('t2Armed' in (lowRow?.fields ?? {}), false);
     assert.equal(lowRow?.fields['t2Queued'], false);
@@ -1164,25 +1122,25 @@ test('a 200k 65% -> 80% jump fires at the host point',
     assert.equal(trigger.tierTwoQueued, false);
 
     journaled.length = 0;
-    const high = await observeWire({
-      trigger, messages, tiers, wireTokens: 160_000, persisted, journaled,
+    const high = await observeLocal({
+      trigger, messages, tiers, localReading: 160_000, persisted, journaled,
     });
-    assert.equal(high.fired, true, 'the 80% reading fires tier 1 at the point');
-    assert.equal(high.tier, 't1');
-    assert.equal(high.t1Crossed, true);
+    assert.equal(high.fired, false,
+      'a local reading cannot claim the provider host point over the stop line');
+    assert.equal(high.tier, null);
+    assert.equal(high.t1Crossed, false);
     assert.equal(high.spliced, false);
     const highRow = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(highRow, 160_000);
-    assert.equal(highRow?.fields['tierReason'], 't1',
-      'the host point is behind, so the stop line does not stand the fire down');
-    assert.equal(highRow?.fields['crossed'], true);
+    assertLocalRow(highRow, 160_000);
+    assert.equal(highRow?.fields['tierReason'], 'stood-down');
+    assert.equal(highRow?.fields['crossed'], false);
     assert.equal(highRow?.fields['t2Queued'], false, 'a fire arms nothing');
     assert.equal(trigger.tierTwoQueued, false);
-    assert.equal(trigger.snapshot().lastFireUsage, 160_000,
-      'the fired reading is the cycle baseline');
-    assert.equal(trigger.tierState.t1Count, 1, 'one tier-1 fire happened');
+    assert.equal(trigger.snapshot().lastFireUsage, 40_000,
+      'the local reading leaves the old baseline intact');
+    assert.equal(trigger.tierState.t1Count, 0, 'no tier-1 fire happened');
     assert.equal(trigger.tierState.t1Failed45, false);
-    assert.equal(persisted.length, 1, 'the fire is persisted');
+    assert.equal(persisted.length, 0, 'the stand-down writes nothing');
   });
 
 test('a 400k 320,000 reading at the host point queues for the armed fold',
@@ -1201,22 +1159,22 @@ test('a 400k 320,000 reading at the host point queues for the armed fold',
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
 
-    const outcome = await observeWire({
+    const outcome = await observeLocal({
       trigger,
       messages,
-      tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
+      tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
       windowTokens: 400_000,
-      wireTokens: 320_000,
+      localReading: 320_000,
       persisted,
       journaled,
     });
     assert.equal(outcome.fired, false, 'the armed fold holds the fire');
     assert.equal(outcome.tier, 't3', 'the fold\'s owed summary is the rung');
     assert.equal(outcome.t1Crossed, false);
-    assert.deepEqual(outcome.owedSummary, { reading: 320_000, scale: 'host' },
+    assert.deepEqual(outcome.owedSummary, { reading: 320_000, scale: 'local' },
       'and it is bought on this measured reading');
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(row, 320_000);
+    assertLocalRow(row, 320_000);
     assert.equal(row?.fields['window'], 400_000);
     assert.equal(row?.fields['skipAt'], 280_000,
       'the 70% stop line is the displayed target; the point caps nothing');
@@ -1246,9 +1204,9 @@ test('a fold at or under the line owes no summary', async () => {
     '100,000 is under the 180,001 line, so the hold is released');
   const persisted: DurableTierState[] = [];
   const journaled: JournalRecord[] = [];
-  const outcome = await observeWire({
-    trigger, messages, tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
-    windowTokens: 400_000, wireTokens: 100_000, persisted, journaled,
+  const outcome = await observeLocal({
+    trigger, messages, tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
+    windowTokens: 400_000, localReading: 100_000, persisted, journaled,
   });
   assert.equal(outcome.owedSummary, null, 'no summary is owed');
   assert.equal(outcome.tier, null, 'and no rung is named');
@@ -1271,9 +1229,9 @@ test('the summary a fold owes is spent once', async () => {
   trigger.noteT3HijackAttempted();
   const persisted: DurableTierState[] = [];
   const journaled: JournalRecord[] = [];
-  const outcome = await observeWire({
-    trigger, messages, tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
-    windowTokens: 400_000, wireTokens: 320_000, persisted, journaled,
+  const outcome = await observeLocal({
+    trigger, messages, tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
+    windowTokens: 400_000, localReading: 320_000, persisted, journaled,
   });
   assert.equal(outcome.owedSummary, null, 'the next request owes nothing');
   assert.equal(outcome.tier, 't1',
@@ -1300,17 +1258,17 @@ test('a cold or pass pending baseline at 140,000 arms nothing and writes nothing
       const persisted: DurableTierState[] = [];
       const journaled: JournalRecord[] = [];
 
-      const outcome = await observeWire({
+      const outcome = await observeLocal({
         trigger,
         messages,
-        tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
-        wireTokens: 140_000,
+        tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
+        localReading: 140_000,
         persisted,
         journaled,
       });
       assert.equal(outcome.spliced, false);
       const row = journaled.find(entry => entry.kind === 'prune-threshold');
-      assertWireRow(row, 140_000);
+      assertLocalRow(row, 140_000);
       assert.equal(trigger.tierTwoQueued, false);
       assert.equal(trigger.snapshot().lastFireUsage, 140_000,
         `${seam}: the pending baseline is the at-line reading`);
@@ -1331,13 +1289,13 @@ test('a cold or pass pending baseline at 140,000 arms nothing and writes nothing
         assert.equal(row?.fields['t2Queued'], false);
         assert.equal(row?.fields['t1Failed45'], false, 'cold: no tier-1 pass ran');
       } else {
-        assert.equal(outcome.fired, true, 'pass: a result at the line takes the turn');
-        assert.equal(outcome.tier, 't1', 'pass: tier 1 fires, never tier 2');
-        assert.equal(outcome.t1Crossed, true);
-        assert.equal(row?.fields['tierReason'], 't1', 'pass: the row names the fire');
-        assert.equal(row?.fields['t1Count'], 1);
-        assert.equal(trigger.tierState.t1Count, 1, 'pass: one tier-1 pass now runs');
-        assert.equal(persisted[0]?.trigger.t1Count, 1, 'pass: the fire is durable');
+        assert.equal(outcome.fired, false, 'pass: a local reading cannot claim the host point');
+        assert.equal(outcome.tier, null);
+        assert.equal(outcome.t1Crossed, false);
+        assert.equal(row?.fields['tierReason'], 'baseline');
+        assert.equal(row?.fields['t1Count'], 0);
+        assert.equal(trigger.tierState.t1Count, 0);
+        assert.equal(persisted[0]?.trigger.t1Count, 0);
       }
     }
   });
@@ -1359,36 +1317,36 @@ test('a fire over the stop line re-arms only on a bar of new growth',
     trigger.setHostPointTokens(134_464);
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
-    let tiers: DurableTierState = { ...emptyTierState(), liveRevision: WIRE_REVISION };
+    let tiers: DurableTierState = { ...emptyTierState(), liveRevision: LOCAL_REVISION };
 
-    const fired = await observeWire({
-      trigger, messages, tiers, wireTokens: 160_000, persisted, journaled,
+    const fired = await observeLocal({
+      trigger, messages, tiers, localReading: 160_000, persisted, journaled,
     });
     tiers = fired.tiers;
-    assert.equal(fired.fired, true, 'the 80% reading fires tier 1 at the point');
-    assert.equal(fired.tier, 't1');
+    assert.equal(fired.fired, false, 'a local reading cannot claim the provider host point');
+    assert.equal(fired.tier, null);
     assert.equal(trigger.tierTwoQueued, false, 'the fire arms no queue');
-    assert.equal(persisted.length, 1, 'the fire is persisted');
-    assert.equal(trigger.snapshot().lastFireUsage, 160_000,
-      'the fired reading is the cycle baseline');
+    assert.equal(persisted.length, 0, 'the stand-down is not persisted');
+    assert.equal(trigger.snapshot().lastFireUsage, 40_000,
+      'the provider point leaves the local baseline unchanged');
 
     journaled.length = 0;
-    const retry = await observeWire({
-      trigger, messages, tiers, wireTokens: 160_000, persisted, journaled,
+    const retry = await observeLocal({
+      trigger, messages, tiers, localReading: 160_000, persisted, journaled,
     });
     assert.equal(retry.fired, false, 'the same depth does not fire twice');
     assert.equal(retry.tier, null);
     assert.equal(retry.t1Crossed, false);
-    assertWireRow(journaled.find(entry => entry.kind === 'prune-threshold'), 160_000);
+    assertLocalRow(journaled.find(entry => entry.kind === 'prune-threshold'), 160_000);
     assert.equal(journaled[0]?.fields['tierReason'], 'stood-down',
       'the next fire waits a bar of growth above 160,000');
     assert.equal('t2Armed' in (journaled[0]?.fields ?? {}), false,
       'a same-depth retry carries no arm marker');
     assert.equal(journaled[0]?.fields['t2Queued'], false);
     assert.equal(trigger.tierTwoQueued, false, 'the retry arms nothing');
-    assert.equal(trigger.snapshot().lastFireUsage, 160_000,
-      'and keeps the fired baseline');
-    assert.equal(persisted.length, 1, 'a same-depth retry writes nothing');
+    assert.equal(trigger.snapshot().lastFireUsage, 40_000,
+      'and keeps the local baseline');
+    assert.equal(persisted.length, 0, 'a same-depth retry writes nothing');
   });
 
 test('a bar-is-line tier-1 fire needs one bar of growth above the baseline',
@@ -1415,11 +1373,11 @@ test('a bar-is-line tier-1 fire needs one bar of growth above the baseline',
       t2Queued: false,
       rebuildBaseline: true,
     });
-    const outcome = await observeWire({
+    const outcome = await observeLocal({
       trigger,
       messages,
-      tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
-      wireTokens: 139_000,
+      tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
+      localReading: 139_000,
       persisted,
       journaled,
     });
@@ -1427,7 +1385,7 @@ test('a bar-is-line tier-1 fire needs one bar of growth above the baseline',
     assert.equal(outcome.tier, 't1');
     assert.equal(outcome.t1Crossed, true);
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(row, 139_000);
+    assertLocalRow(row, 139_000);
     assert.equal(row?.fields['tierReason'], 't1-tier-line');
     assert.equal(row?.fields['t2Queued'], false,
       'the at-line fire writes no queue on its own row');
@@ -1439,18 +1397,18 @@ test('a bar-is-line tier-1 fire needs one bar of growth above the baseline',
 
     trigger.noteT1Completed();
     journaled.length = 0;
-    const afterPass = await observeWire({
+    const afterPass = await observeLocal({
       trigger,
       messages,
-      tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION },
-      wireTokens: 139_000,
+      tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
+      localReading: 139_000,
       persisted,
       journaled,
     });
     assert.equal(afterPass.fired, false, 'the post-pass reading is a baseline, not a fire');
     assert.equal(afterPass.tier, null);
     const postRow = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(postRow, 139_000);
+    assertLocalRow(postRow, 139_000);
     assert.equal(postRow?.fields['tierReason'], 'baseline');
     assert.equal(postRow?.fields['t2Queued'], true,
       'the post-pass reading over the tier-2 line arms the queue');
@@ -1462,11 +1420,10 @@ test('a bar-is-line tier-1 fire needs one bar of growth above the baseline',
   });
 
 
-test('a 200k host row re-bases a locally tagged baseline instead of firing',
+test('a provider row cannot re-base the local trigger baseline',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const localEstimate = estimateMessagesTokens(messages);
-    const localRatio = 80_000 / localEstimate;
     const trigger = primedTrigger({
       lastFireUsage: 80_000,
       belowSinceFire: true,
@@ -1482,48 +1439,45 @@ test('a 200k host row re-bases a locally tagged baseline instead of firing',
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
 
-    const outcome = await observeWire({
+    const outcome = await observeLocal({
       trigger,
       messages,
       tiers: {
         ...emptyTierState(),
-        liveRevision: WIRE_REVISION,
-        wirePerLocal: localRatio,
+        liveRevision: LOCAL_REVISION,
         baselineScale: 'local',
       },
-      wireTokens: 144_000,
+      localReading: localEstimate,
+      providerTokens: 144_000,
       persisted,
       journaled,
     });
 
-    assert.equal(outcome.fired, false, 'the first host row re-bases instead of firing');
+    assert.equal(outcome.fired, false, 'the provider row cannot fire tier 1');
     assert.equal(outcome.tier, null);
     assert.equal(outcome.t1Crossed, false);
     assert.equal(outcome.spliced, false);
-    assert.equal(trigger.snapshot().lastFireUsage, 144_000,
-      'the host row is the new baseline');
-    assert.equal(trigger.snapshot().belowSinceFire, false,
-      'a consumed baseline is not an excursion');
-    assert.equal(trigger.snapshot().baselinePending, false, 'the re-base is consumed by this observation');
-    assert.equal(trigger.snapshot().t2Queued, false, 'the at-line reading arms no queue');
+    assert.equal(trigger.snapshot().lastFireUsage, 80_000,
+      'the local reading leaves the stored baseline intact');
+    assert.equal(trigger.snapshot().belowSinceFire, true,
+      'the local reading records the below-bar excursion');
+    assert.equal(trigger.snapshot().baselinePending, false);
+    assert.equal(trigger.snapshot().t2Queued, false);
     assert.equal(trigger.tierState.t1Count, 0, 'no tier-1 pass ran');
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(row, 144_000);
-    assert.equal(row?.fields['tierReason'], 'baseline');
+    assertLocalRow(row, localEstimate, 144_000);
+    assert.equal(row?.fields['tierReason'], 'below-bar');
     assert.equal('t2Armed' in (row?.fields ?? {}), false, 'the row names no arming path');
     assert.equal(row?.fields['t2Queued'], false);
     assert.equal(row?.fields['postPassStopAt'], 90_001,
       'the tiered row journals the 45% soft line, not the single-tier 55%');
-    assert.equal(row?.fields['baselineScale'], 'host', 'the row names the new baseline scale');
-    assert.equal(row?.fields['rebased'], true, 'the row names the re-base');
-    assert.equal(outcome.tiers.baselineScale, 'host');
-    assert.equal(persisted.length, 1,
-      'the re-based baseline is durable; the at-line reading arms nothing on it');
-    assert.equal(persisted[0]?.trigger.t2Queued, false);
-    assert.equal(persisted[0]?.trigger.lastFireUsage, 144_000);
+    assert.equal(row?.fields['baselineScale'], 'local');
+    assert.equal(row?.fields['rebased'], false);
+    assert.equal(outcome.tiers.baselineScale, 'local');
+    assert.equal(persisted.length, 0, 'the repeated below-bar reading writes nothing');
   });
 
-test('a 400k host row re-bases a locally tagged baseline instead of firing',
+test('a large provider row cannot move a local baseline to the host scale',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const localEstimate = estimateMessagesTokens(messages);
@@ -1545,46 +1499,43 @@ test('a 400k host row re-bases a locally tagged baseline instead of firing',
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
 
-    const outcome = await observeWire({
+    const outcome = await observeLocal({
       trigger,
       messages,
       tiers: {
         ...emptyTierState(),
-        liveRevision: WIRE_REVISION,
-        wirePerLocal: 180_000 / localEstimate,
+        liveRevision: LOCAL_REVISION,
         baselineScale: 'local',
       },
-      wireTokens: 280_000,
+      localReading: localEstimate,
+      providerTokens: 280_000,
       windowTokens: 400_000,
       persisted,
       journaled,
     });
 
-    assert.equal(outcome.fired, false, 'the host row re-bases at 280,000 too');
+    assert.equal(outcome.fired, false, 'provider usage does not fire the ladder');
     assert.equal(outcome.tier, null);
     assert.equal(outcome.t1Crossed, false);
-    assert.equal(trigger.snapshot().lastFireUsage, 280_000);
-    assert.equal(trigger.snapshot().belowSinceFire, false);
+    assert.equal(trigger.snapshot().lastFireUsage, 180_000);
+    assert.equal(trigger.snapshot().belowSinceFire, true);
     assert.equal(trigger.snapshot().t2Queued, false, 'the at-line reading arms no queue');
     assert.equal(trigger.tierState.t1Count, 0);
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(row, 280_000);
+    assertLocalRow(row, localEstimate, 280_000);
     assert.equal(row?.fields['window'], 400_000);
-    assert.equal(row?.fields['tierReason'], 'baseline');
+    assert.equal(row?.fields['tierReason'], 'below-bar');
     assert.equal('t2Armed' in (row?.fields ?? {}), false, 'the row names no arming path');
     assert.equal(row?.fields['postPassStopAt'], 180_001,
       'the 400k tiered row journals the 45% soft line');
-    assert.equal(row?.fields['baselineScale'], 'host');
-    assert.equal(row?.fields['rebased'], true);
-    assert.equal(outcome.tiers.baselineScale, 'host');
-    assert.equal(persisted.length, 1,
-      'the re-based baseline is durable; the at-line reading arms nothing on it');
-    assert.equal(persisted[0]?.trigger.t2Queued, false);
-    assert.equal(persisted[0]?.trigger.lastFireUsage, 280_000);
-    assert.equal(persisted[0]?.baselineScale, 'host');
+    assert.equal(row?.fields['baselineScale'], 'local');
+    assert.equal(row?.fields['rebased'], false);
+    assert.equal(outcome.tiers.baselineScale, 'local');
+    assert.equal(persisted.length, 0,
+      'the repeated below-bar reading writes nothing');
   });
 
-test('a host row re-bases a local baseline upward below the line',
+test('provider usage does not raise a local trigger baseline',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const localEstimate = estimateMessagesTokens(messages);
@@ -1602,37 +1553,34 @@ test('a host row re-bases a local baseline upward below the line',
     const persisted: DurableTierState[] = [];
     const journaled: JournalRecord[] = [];
 
-    const outcome = await observeWire({
+    const outcome = await observeLocal({
       trigger,
       messages,
       tiers: {
         ...emptyTierState(),
-        liveRevision: WIRE_REVISION,
-        wirePerLocal: 80_000 / localEstimate,
+        liveRevision: LOCAL_REVISION,
         baselineScale: 'local',
       },
-      wireTokens: 120_000,
+      localReading: localEstimate,
+      providerTokens: 120_000,
       persisted,
       journaled,
     });
 
     assert.equal(outcome.fired, false, 'no fire at 120,000 on a 100,000 bar');
     assert.equal(outcome.t1Crossed, false);
-    assert.equal(trigger.snapshot().lastFireUsage, 120_000,
-      'the host row replaced the estimate baseline, not lowered against it');
-    assert.equal(trigger.snapshot().baselineFromEstimate, undefined,
-      'and the baseline it left is a host one');
+    assert.equal(trigger.snapshot().lastFireUsage, 80_000,
+      'the local reading leaves the saved baseline intact');
+    assert.equal(trigger.snapshot().baselineFromEstimate, true);
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
-    assertWireRow(row, 120_000);
-    assert.equal(row?.fields['tierReason'], 'baseline');
-    assert.equal(row?.fields['rebased'], true, 'the row names the re-base');
-    assert.equal(row?.fields['baselineScale'], 'host');
-    assert.equal(persisted[0]?.trigger.lastFireUsage, 120_000,
-      'the re-based baseline is durable');
-    assert.equal(persisted[0]?.baselineScale, 'host');
+    assertLocalRow(row, localEstimate, 120_000);
+    assert.equal(row?.fields['tierReason'], 'below-bar');
+    assert.equal(row?.fields['rebased'], false);
+    assert.equal(row?.fields['baselineScale'], 'local');
+    assert.equal(persisted.length, 0, 'the existing local baseline is unchanged');
   });
 
-test('an untagged or host-tagged baseline fires at the 144,000 host row',
+test('provider usage cannot fire an untagged or host-tagged baseline',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const { baselineScale: _absent, ...untagged } = emptyTierState();
@@ -1653,36 +1601,33 @@ test('an untagged or host-tagged baseline fires at the 144,000 host row',
       const journaled: JournalRecord[] = [];
       const tiers: DurableTierState = {
         ...(tag === undefined ? untagged : { ...emptyTierState(), baselineScale: tag }),
-        liveRevision: WIRE_REVISION,
+        liveRevision: LOCAL_REVISION,
       };
 
-      const outcome = await observeWire({
-        trigger, messages, tiers, wireTokens: 144_000, persisted, journaled,
+      const localEstimate = estimateMessagesTokens(messages);
+      const outcome = await observeLocal({
+        trigger, messages, tiers, localReading: localEstimate,
+        providerTokens: 144_000, persisted, journaled,
       });
 
-      assert.equal(outcome.fired, true,
-        `${String(tag)}: no re-base, and the host point fires the turn`);
-      assert.equal(outcome.tier, 't1');
-      assert.equal(outcome.t1Crossed, true);
-      assert.equal(trigger.snapshot().lastFireUsage, 144_000,
-        'the fired reading is the cycle baseline');
+      assert.equal(outcome.fired, false, `${String(tag)}: local depth is below the bar`);
+      assert.equal(outcome.tier, null);
+      assert.equal(outcome.t1Crossed, false);
+      assert.equal(trigger.snapshot().lastFireUsage, 80_000);
       assert.equal(trigger.snapshot().t2Queued, false, 'the fire arms no queue');
-      assert.equal(trigger.tierState.t1Count, 1, 'one tier-1 pass ran');
+      assert.equal(trigger.tierState.t1Count, 0, 'provider usage ran no tier-1 pass');
       const row = journaled.find(entry => entry.kind === 'prune-threshold');
-      assertWireRow(row, 144_000);
-      assert.equal(row?.fields['tierReason'], 't1',
-        'the host point is behind, so the stop line does not stand the fire down');
+      assertLocalRow(row, localEstimate, 144_000);
+      assert.equal(row?.fields['tierReason'], 'below-bar');
       assert.equal('t2Armed' in (row?.fields ?? {}), false, 'the row names no arming path');
       assert.equal(row?.fields['t2Queued'], false);
       assert.equal(row?.fields['rebased'], false);
-      assert.equal(row?.fields['baselineScale'], 'host',
-        'the fire sets the host reading\'s own scale');
-      assert.equal(outcome.tiers.baselineScale, 'host');
-      assert.equal(persisted.length, 1, 'the fire is persisted');
+      assert.equal(row?.fields['baselineScale'], tag ?? null);
+      assert.equal(persisted.length, 0, 'the existing below-bar excursion is unchanged');
     }
   });
 
-test('Stale-row guard: a stale wire row is a local reading and teaches no ratio',
+test('provider rows never select or scale the tier reading',
   async () => {
     const readingTiers = {
       ...emptyTierState(), liveRevision: 'rev-1', wirePerLocal: 1.5,
@@ -1695,8 +1640,8 @@ test('Stale-row guard: a stale wire row is a local reading and teaches no ratio'
       localEstimate: 80_000,
     });
     assert.deepEqual(stale, {
-      reading: 120_000, scale: 'local', localEstimate: 80_000, wirePerLocal: 1.5,
-    }, 'the stale row is not the reading and does not learn the ratio');
+      reading: 80_000, scale: 'local', localEstimate: 80_000, wirePerLocal: null,
+    }, 'a stale provider row and saved ratio do not affect the local reading');
     const fresh = resolveTierReading({
       wireTokens: 144_000,
       currentRevision: 'rev-1',
@@ -1704,8 +1649,8 @@ test('Stale-row guard: a stale wire row is a local reading and teaches no ratio'
       localEstimate: 80_000,
     });
     assert.deepEqual(fresh, {
-      reading: 144_000, scale: 'wire', localEstimate: 80_000, wirePerLocal: 1.8,
-    }, 'the same row without the stale flag would be wire at 1.8');
+      reading: 80_000, scale: 'local', localEstimate: 80_000, wirePerLocal: null,
+    }, 'a fresh provider row does not affect the local reading either');
 
     const messages = makeShrinkableConversation(4, 2);
     const localEstimate = estimateMessagesTokens(messages);
@@ -1726,27 +1671,28 @@ test('Stale-row guard: a stale wire row is a local reading and teaches no ratio'
     const outcome = await evaluateAndApplyTierBoundary({
       sessionId,
       messages,
-      tiers: { ...emptyTierState(), liveRevision: WIRE_REVISION, wirePerLocal: 1.5 },
+      tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION, wirePerLocal: 1.5 },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
       wireTokens: 144_000,
+      localRequestTokens: localEstimate,
       wireRowStale: true,
-      currentRevision: WIRE_REVISION,
+      currentRevision: LOCAL_REVISION,
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
     });
 
-    assert.equal(outcome.fired, false, 'the stale row cannot reach the 134,464 cap');
+    assert.equal(outcome.fired, false, 'the provider row cannot reach the 134,464 cap');
     assert.equal(trigger.snapshot().lastFireUsage, 40_000,
-      'the stale row is not the baseline');
+      'the local reading is not the baseline');
     assert.equal(outcome.tiers.wirePerLocal, 1.5,
-      'the ratio is the stored one, not 144,000 / localEstimate');
+      'the prior ratio remains telemetry and does not change this decision');
     assert.equal(persisted.length, 0, 'nothing durable was written');
     const row = journaled.find(entry => entry.kind === 'prune-threshold');
     assert.ok(row !== undefined);
     assert.equal(row.fields['scale'], 'local');
-    assert.equal(row.fields['estimatedTokens'], Math.round(localEstimate * 1.5));
-    assert.equal(row.fields['wireTokens'], 144_000, 'the raw stale row stays in the row');
+    assert.equal(row.fields['estimatedTokens'], localEstimate);
+    assert.equal(row.fields['wireTokens'], 144_000, 'the provider row stays in telemetry');
     assert.equal(row.fields['wireRowStale'], true);
     assert.equal(row.fields['rebased'], false);
   });
@@ -1774,14 +1720,14 @@ test('a local reading after a host baseline is still observed',
       messages,
       tiers: {
         ...emptyTierState(),
-        liveRevision: WIRE_REVISION,
-        wirePerLocal: 123 / localEstimate,
+        liveRevision: LOCAL_REVISION,
         baselineScale: 'host',
       },
       windowTokens: WINDOW_TOKENS,
       pruneTrigger: trigger,
       wireTokens: null,
-      currentRevision: WIRE_REVISION,
+      localRequestTokens: 123,
+      currentRevision: LOCAL_REVISION,
       persistTiers: (next) => { persisted.push(next); },
       journal: (kind, fields) => { journaled.push({ kind, fields }); },
     });
@@ -1798,7 +1744,7 @@ test('a local reading after a host baseline is still observed',
     assert.equal(row.fields['scale'], 'local');
     assert.equal(row.fields['estimatedTokens'], 123);
     assert.equal(row.fields['tierReason'], 'below-bar');
-    assert.equal(row.fields['rebased'], false, 'only a wire reading can re-base');
+    assert.equal(row.fields['rebased'], false, 'a local reading does not re-base the baseline');
     assert.equal(row.fields['baselineScale'], 'host');
     assert.equal(persisted.length, 1, 'the excursion is durable');
     assert.equal(persisted[0]?.baselineScale, 'host', 'the persisted tag is unchanged');
@@ -1876,7 +1822,7 @@ test('the menu names the fire core will make, capped under the stop line', () =>
     }
   }
 });
-test('the re-base pends a baseline without releasing the fold a pass armed', async () => {
+test('a later local reading keeps the baseline and the fold armed by the pass', async () => {
   const ladder = Object.freeze({
     ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.4, tierLineRatio: 0.4, keepReasoningTurns: 2,
   });
@@ -1888,7 +1834,8 @@ test('the re-base pends a baseline without releasing the fold a pass armed', asy
     tiers: { ...emptyTierState(), liveRevision: 'rev_1', baselineScale: 'local' },
     windowTokens: 200_000,
     pruneTrigger: trigger,
-    wireTokens: reading,
+    wireTokens: null,
+    localRequestTokens: reading,
     currentRevision: 'rev_1',
     persistTiers: () => {},
     journal: () => {},
@@ -1898,9 +1845,9 @@ test('the re-base pends a baseline without releasing the fold a pass armed', asy
   assert.equal(first.fired, false, 'the pass result is a baseline, not a fire');
   assert.equal(trigger.tierTwoQueued, true, 'the post-pass reading over the line queues the fold');
   assert.equal(trigger.t1StoodDown, true, 'and the pass stood tier 1 down');
-  const rebased = await boundary(90_500);
-  assert.equal(rebased.fired, false, 'the re-base fires nothing');
-  assert.equal(trigger.snapshot().lastFireUsage, 90_500, 'the host reading became the baseline');
+  const stillQueued = await boundary(90_500);
+  assert.equal(stillQueued.fired, false, 'the later reading fires nothing');
+  assert.equal(trigger.snapshot().lastFireUsage, 90_000, 'the pass reading stays the baseline');
   assert.equal(trigger.tierTwoQueued, true, 'and the fold the pass armed is still queued');
   assert.equal(trigger.tierState.t1Failed45, true, 'with the miss that armed it');
   assert.equal(trigger.t1StoodDown, true, 'and the verdict the pass left stands');
@@ -1909,7 +1856,7 @@ test('the re-base pends a baseline without releasing the fold a pass armed', asy
 
 
 test(
-  'the row that follows a pass through a stale wire row arms no hold',
+  'the local post-pass reading arms the fold even when provider usage is stale',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const trigger = new PruneWindowTrigger(
@@ -1929,38 +1876,42 @@ test(
     const fired = await evaluateAndApplyTierBoundary({
       ...baseDeps,
       tiers: { ...emptyTierState(), liveRevision: "rev_1" },
-      wireTokens: 100_000,
+      wireTokens: null,
+      localRequestTokens: 100_000,
       currentRevision: "rev_1",
     });
-    assert.equal(fired.fired, true, "the pass fires on a billed row");
+    assert.equal(fired.fired, true, "the local reading fires tier 1");
     trigger.noteT1Completed();
     journaled.length = 0;
     const stale = await evaluateAndApplyTierBoundary({
       ...baseDeps,
       tiers: { ...fired.tiers, liveRevision: "rev_2" },
       wireTokens: 104_897,
+      localRequestTokens: 104_897,
       wireRowStale: true,
       currentRevision: "rev_2",
     });
     const row = journaled.find(e => e.kind === "prune-threshold");
     assert.ok(row !== undefined, "the boundary journaled its row");
-    assert.equal(row.fields["scale"], "local", "the row is an estimate, not a bill");
+    assert.equal(row.fields["scale"], "local", "the row names the local request estimate");
     assert.equal(row.fields["wireRowStale"], true, "its wire row is stale");
-    assert.ok(Number(row.fields["estimatedTokens"]) > 90_001,
-      "and the estimate is over the pass line");
+    assert.equal(row.fields["estimatedTokens"], 104_897,
+      "the local estimate is over the pass line");
     assert.equal(row.fields["tierReason"], "baseline", "the row is the pass result");
-    assert.equal(row.fields["t2Queued"], false, "an estimate arms no fold");
-    assert.equal(row.fields["t1Failed45"], false, "and stamps no post-pass verdict");
-    assert.equal(trigger.t1StoodDown, false, "and stands nothing down");
-    const billed = await evaluateAndApplyTierBoundary({
+    assert.equal(row.fields["t2Queued"], true, "the local miss queues the fold");
+    assert.equal(row.fields["t1Failed45"], true, "the local reading records the post-pass miss");
+    assert.equal(trigger.t1StoodDown, true, "the post-pass verdict stands tier 1 down");
+    const lowerProviderReading = await evaluateAndApplyTierBoundary({
       ...baseDeps,
       tiers: { ...stale.tiers, liveRevision: "rev_3" },
       wireTokens: 74_643,
+      localRequestTokens: 74_643,
       currentRevision: "rev_3",
     });
-    assert.equal(billed.fired, false);
-    assert.equal(trigger.tierTwoQueued, false, "the billed result arms nothing either");
-    assert.equal(trigger.snapshot().lastFireUsage, 74_643, "and it is the measured baseline");
+    assert.equal(lowerProviderReading.fired, false);
+    assert.equal(trigger.tierTwoQueued, true, "provider usage does not clear the local queue");
+    assert.equal(trigger.snapshot().lastFireUsage, 104_897,
+      "provider usage does not replace the local baseline");
   },
 );
 
@@ -1979,7 +1930,8 @@ test('the armed fold holds the request-time tier-1 crossing, and off fires it', 
       tiers: { ...emptyTierState(), liveRevision: 'rev_1' },
       windowTokens: 200_000,
       pruneTrigger: trigger,
-      wireTokens: reading,
+      wireTokens: null,
+      localRequestTokens: reading,
       currentRevision: 'rev_1',
       persistTiers: persist,
       journal: () => {},

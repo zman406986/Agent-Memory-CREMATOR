@@ -762,7 +762,10 @@ test('a retried rebuild block drops the parked billed row', async () => {
     assert.ok(controlThreshold !== undefined);
     assert.equal(controlThreshold['billedPromptTokens'], 50_000,
       'a block that landed nothing keeps the parked row');
-    assert.equal(controlThreshold['barReading'], 'host-billed-prompt');
+    assert.equal(controlThreshold['barReading'], 'local-estimate');
+    assert.equal(controlThreshold['estimatedTokens'],
+      Number(controlThreshold['contentTokens']) + Number(controlThreshold['prefixTokens']),
+      'the trigger reads the current harness context');
     assert.equal(controlThreshold['crossed'], false, 'the un-removed surface fires nothing');
     console.log('the retried apply dropped the row; the refused control kept it');
     await store.flush(main);

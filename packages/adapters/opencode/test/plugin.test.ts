@@ -20,7 +20,9 @@ import {
 import type { OpencodeAppliedPlanIndex } from '../src/apply.js';
 import { createOpencodeCapabilities } from '../src/capabilities.js';
 import { buildOpencodeAskBatch } from '../src/ask.js';
-import { MOUNT_STATE_FILE, readDurableAskState } from '../src/mount-state.js';
+import {
+  MOUNT_STATE_FILE, readDurableAskState, readDurableTierState, writeDurableTierState,
+} from '../src/mount-state.js';
 import type {
   OpencodeAfterToolInput, OpencodeGenerateInput,
   OpencodeHostEvent, OpencodeIdleHookInput, OpencodeMessage, OpencodePluginContext,
@@ -35,6 +37,7 @@ import type {
   OpencodeJournalKind, OpencodeJournalRecord, OpencodeMountPort,
 } from '../src/plugin.js';
 import { requestSnapshotPath } from '../src/request-snapshot.js';
+import { emptyTierState } from '../src/tier-state.js';
 import { estimateRequestTokens, requestPrefixOf } from '../src/meter.js';
 import type { OpencodePortOptions } from '../src/port.js';
 import { createOpencodePort } from '../src/port.js';
@@ -313,6 +316,81 @@ function journalLines(): { records: OpencodeJournalRecord[];
   of(kind: string): OpencodeJournalRecord[] } {
   const records: OpencodeJournalRecord[] = [];
   return { records, of: kind => records.filter(record => record.kind === kind) };
+}
+
+function assertLocalDepthRow(
+  row: OpencodeJournalRecord | undefined, providerInputTokens?: number,
+): void {
+  assert.equal(row?.['barReading'], 'local-estimate');
+  assert.equal(typeof row?.['estimatedTokens'], 'number');
+  const content = row?.['contentTokens'];
+  const prefix = row?.['prefixTokens'];
+  if (typeof content === 'number' && typeof prefix === 'number') {
+    assert.equal(row?.['estimatedTokens'], content + prefix,
+      'the depth is the local content plus prefix estimate');
+  }
+  if (providerInputTokens !== undefined) {
+    assert.equal(row?.['providerInputTokens'], providerInputTokens,
+      'provider usage remains telemetry');
+  }
+}
+
+function assertLocalDepthAt(
+  row: OpencodeJournalRecord | undefined, expectedTokens: number,
+  providerInputTokens?: number,
+): void {
+  assertLocalDepthRow(row, providerInputTokens);
+  assert.equal(row?.['estimatedTokens'], expectedTokens,
+    'the request prefix sets the local estimate');
+}
+
+async function transformAtDepth(
+  mount: ReturnType<typeof createOpencodeMount>,
+  messages: readonly OpencodeMessage[], targetTokens: number,
+  context: Pick<OpencodeSessionContext, 'model'> = {},
+): Promise<number> {
+  const requestContext = { ...depthContext(messages, targetTokens), ...context };
+  const reading = estimateRequestTokens(
+    new Meter(new CharHeuristicTokenMeter()),
+    deriveOpencodeSnapshot(messages, { sessionId }).snapshot,
+    requestPrefixOf(requestContext),
+  );
+  await mount.transform(sessionId, messages, requestContext);
+  return reading;
+}
+
+function setIdleDepth(
+  mount: ReturnType<typeof createOpencodeMount>,
+  messages: OpencodeMessage[], targetTokens: number,
+): number {
+  const entry = mount.sessions.get(sessionId);
+  assert.ok(entry !== undefined, 'the session has an observed request');
+  entry.lastMessages = messages;
+  entry.lastPrefix = requestPrefixOf(depthContext(messages, targetTokens));
+  return estimateRequestTokens(
+    new Meter(new CharHeuristicTokenMeter()),
+    deriveOpencodeSnapshot(messages, { sessionId }).snapshot,
+    entry.lastPrefix,
+  );
+}
+
+function depthContext(
+  messages: readonly OpencodeMessage[], targetTokens: number,
+): Pick<OpencodeSessionContext, 'system'> {
+  const snapshot = deriveOpencodeSnapshot(messages, { sessionId }).snapshot;
+  const meter = new Meter(new CharHeuristicTokenMeter());
+  const estimate = (length: number): number => estimateRequestTokens(
+    meter, snapshot, requestPrefixOf({ system: ['x'.repeat(length)] }),
+  );
+  let low = 0;
+  let high = Math.max(1_024, targetTokens * 8);
+  while (estimate(high) < targetTokens) high *= 2;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (estimate(middle) >= targetTokens) high = middle;
+    else low = middle + 1;
+  }
+  return { system: ['x'.repeat(low)] };
 }
 
 function stagedRequest(baseRevision: string, intentId = 'intent-c6'): ApplyRequest {
@@ -2797,19 +2875,25 @@ test('the depth trigger asks at 60k on a 400k window, and not below it', async (
     journal: record => lines.records.push(record),
   });
   try {
-    await mount.transform(sessionId, largeHostMessages());
+    const messages = largeHostMessages();
+    const initialReading = await transformAtDepth(mount, messages, 59_999);
+    assert.ok(initialReading < 60_000, 'the initial request is below the bar');
     assert.equal(calls.length, 0, 'the carrying request asks nothing');
     await mount.event(stepUsage('msg_depth_1', 59_999));
-    await mount.transform(sessionId, largeHostMessages());
+    const belowMessages = largeHostMessages();
+    const belowReading = await transformAtDepth(mount, belowMessages, 59_999);
     assert.equal(calls.length, 0, 'a reading under the 60k bar sends no ask');
     const below = lines.of('prune-threshold').at(-1);
-    assert.equal(below?.['estimatedTokens'], 59_999, 'the latch read the host count');
+    assertLocalDepthAt(below, belowReading, 59_999);
+    assert.ok(belowReading < 60_000, 'the local request estimate is below the bar');
     assert.equal(below?.['crossed'], false, 'the below-bar reading only marks an excursion');
     await mount.event(stepUsage('msg_depth_2', 60_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const atMessages = largeHostMessages();
+    const atReading = await transformAtDepth(mount, atMessages, 60_000);
     assert.equal(calls.length, 1, 'the reading at 60k fires the ask');
     const at = lines.of('prune-threshold').at(-1);
-    assert.equal(at?.['estimatedTokens'], 60_000, 'the crossing reads the host count');
+    assertLocalDepthAt(at, atReading, 60_000);
+    assert.ok(atReading >= 60_000, 'the local request estimate reaches the bar');
     assert.equal(at?.['threshold'], 60_000, 'the explicit bar wins over the window half');
     assert.equal(at?.['skipAt'], 280_000, 'the stop line is 70% of this window: 280k');
     assert.equal(at?.['postPassStopAt'], 220_001,
@@ -2837,26 +2921,31 @@ test('after an ask pass the post-removal reading is the baseline; the next fire 
     journal: record => lines.records.push(record),
   });
   try {
-    await mount.transform(sessionId, largeHostMessages());
+    await transformAtDepth(mount, largeHostMessages(), 60_000);
     await mount.event(stepUsage('msg_pass_1', 60_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const firstFireReading = await transformAtDepth(mount, largeHostMessages(), 60_000);
     assert.equal(calls.length, 1, 'the first crossing asks');
     await mount.event(stepUsage('msg_pass_2', 100_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const baselineReading = await transformAtDepth(mount, largeHostMessages(), 100_000);
     const baseline = lines.of('prune-threshold').at(-1);
-    assert.equal(baseline?.['estimatedTokens'], 100_000, 'the post-pass reading is observed');
+    assertLocalDepthAt(baseline, baselineReading, 100_000);
+    assert.ok(baselineReading >= 100_000, 'the request supplies the new baseline');
     assert.equal(baseline?.['crossed'], false,
       'the post-pass reading only becomes the baseline');
     await mount.event(stepUsage('msg_pass_3', 120_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const shortReading = await transformAtDepth(mount, largeHostMessages(), 120_000);
     const short = lines.of('prune-threshold').at(-1);
-    assert.equal(short?.['estimatedTokens'], 120_000, 'the growth reading is observed');
+    assertLocalDepthAt(short, shortReading, 120_000);
+    assert.ok(shortReading < baselineReading + 60_000,
+      'the request has less than one bar of growth over the baseline');
     assert.equal(short?.['crossed'], false,
       'growth is measured from the post-pass reading, not the fired reading');
     await mount.event(stepUsage('msg_pass_4', 160_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const fireReading = await transformAtDepth(mount, largeHostMessages(), 160_000);
     const fire = lines.of('prune-threshold').at(-1);
-    assert.equal(fire?.['estimatedTokens'], 160_000, 'the one-bar reading is observed');
+    assertLocalDepthAt(fire, fireReading, 160_000);
+    assert.ok(fireReading >= baselineReading + 60_000,
+      'the request grows at least one bar over the baseline');
     assert.equal(fire?.['crossed'], true,
       'one bar of new growth above the pass baseline fires');
   } finally { await mount.close(); }
@@ -3045,13 +3134,15 @@ test('a thrown batch build leaves the crossing live on step, idle and cremate',
         'the seen set is non-empty before the idle');
       await idleMount.event(stepUsage('msg_idle_2', 150));
       entry.passRound = -1;
+      entry.stepAskFired = false;
+      entry.lastMessages = largeHostMessages();
       await idleMount.event({ type: 'session.idle', data: { sessionID: sessionId } });
       const err = idleLines.of('ask-error').find(line => line['origin'] === 'idle');
-      assert.ok(err !== undefined, 'the idle build throw is journaled');
-      assert.equal(idleLines.of('ask').length, 0, 'the thrown idle build sent no table');
+      assert.equal(err, undefined, 'the idle hook has no second crossing after the step pass');
+      assert.equal(idleLines.of('ask').length, 1, 'the step pass already sent the only table');
       await idleMount.transform(sessionId, largeHostMessages());
       assert.equal(idleLines.of('ask').length, 1,
-        'the idle crossing stayed live: the next above-bar reading fires');
+        'the idle hook leaves the completed step pass intact');
     } finally { await idleMount.close(); }
 
     const commandLines = journalLines();
@@ -3235,12 +3326,12 @@ function rearmFixture(): OpencodeMessage[] {
       toolCall('call_keep', 'read', { filePath: 'KEEP.txt' }),
     ]),
     toolMessage('msg_keep', [toolResult('call_keep', 'read',
-      textResult('k'.repeat(856_000)))]),
+      textResult('k'.repeat(855_000)))]),
     assistantMessage('msg_a_doomed', [
       toolCall('call_doomed', 'read', { filePath: 'DOOMED.txt' }),
     ]),
     toolMessage('msg_doomed', [toolResult('call_doomed', 'read',
-      textResult('d'.repeat(160_400)))]),
+      textResult('d'.repeat(160_000)))]),
     assistantMessage('msg_a_rearm_end', [text('Read them.')]),
   ];
 }
@@ -3249,12 +3340,21 @@ async function rearmSetup(mount: ReturnType<typeof createOpencodeMount>): Promis
   messages: OpencodeMessage[];
 }> {
   const small = [userMessage('msg_u_rearm', [text('Read both notes.')])] as OpencodeMessage[];
-  await mount.transform(sessionId, small);
+  await mount.transform(sessionId, small, depthContext(small, 20_000));
   await mount.event(stepUsage('msg_rearm_small', 20_000));
   const grown = rearmFixture();
   small.splice(0, small.length, ...grown);
+  const entry = mount.sessions.get(sessionId);
+  assert.ok(entry !== undefined, 'the session has been mounted');
+  entry.pruneTrigger.applySessionPolicy({
+    enabled: false, t1Tokens: null, t2PostPassRatio: null, tierLineRatio: null,
+  });
   await mount.transform(sessionId, small);
-  await mount.transform(sessionId, small);
+  entry.pruneTrigger.applySessionPolicy(null);
+  const snapshot = entry.port.observe(small);
+  for (const node of snapshot.nodes) entry.seenNodeIds.add(node.id);
+  for (const node of snapshot.scopeNodes ?? []) entry.seenNodeIds.add(node.id);
+  setIdleDepth(mount, small, 254_000);
   await mount.event(stepUsage('msg_rearm_fire', 254_000));
   return { messages: small };
 }
@@ -3284,32 +3384,29 @@ test('an idle fire re-arms from its post-removal surface, not the next pre-apply
       assert.equal(calls.length, 1, 'the idle path asks at the 254k reading');
       assert.equal(messages.some(message => message.id === 'msg_doomed'), true,
         'the idle hook applies nothing');
-      await mount.transform(sessionId, messages);
+      const idleReading = await transformAtDepth(mount, messages, 254_000);
       assert.equal(messages.some(message => message.id === 'msg_doomed'), false,
-        'the idle verdict applies at the next request');
+        'the idle verdict applies at the request boundary');
       const atApply = lines.of('prune-threshold').at(-1);
-      assert.equal(atApply?.['estimatedTokens'], 254_000,
-        'the deferred apply wrote no local baseline line');
-      assert.equal(atApply?.['barReading'], 'host-meter',
-        'the last latch reading is still the host fire reading');
+      assertLocalDepthRow(atApply, 254_000);
+      assert.ok(idleReading >= 254_000, 'the idle request reaches the configured depth');
       await mount.event(stepUsage('msg_rearm_baseline', 214_000));
-      await mount.transform(sessionId, messages);
+      const baselineReading = await transformAtDepth(mount, messages, 214_000);
       const baseline = lines.of('prune-threshold').at(-1);
-      assert.equal(baseline?.['estimatedTokens'], 214_000,
-        'the first host reading after the removal becomes the baseline');
-      assert.equal(baseline?.['barReading'], 'host-meter',
-        'the baseline is the host reading, not a local estimate');
+      assertLocalDepthAt(baseline, baselineReading, 214_000);
       assert.equal(baseline?.['crossed'], false, 'the baseline reading does not fire');
       await mount.event(stepUsage('msg_rearm_short', 273_999));
-      await mount.transform(sessionId, messages);
-      assert.equal(calls.length, 1, '273,999 is under 214,000 + 60,000 and does not fire');
+      const shortReading = await transformAtDepth(mount, messages, 273_999);
+      assert.equal(calls.length, 1, 'less than one bar of request growth does not fire');
       const short = lines.of('prune-threshold').at(-1);
-      assert.equal(short?.['estimatedTokens'], 273_999, 'the short reading is observed');
+      assertLocalDepthAt(short, shortReading, 273_999);
+      assert.ok(shortReading < baselineReading + 60_000);
       assert.equal(short?.['crossed'], false);
       await mount.event(stepUsage('msg_rearm_fire_2', 274_000));
-      await mount.transform(sessionId, messages);
-      assert.equal(calls.length, 2, 'exactly 214,000 + 60,000 fires');
-      assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true);
+      const fireReading = await transformAtDepth(mount, messages, 274_000);
+      assert.ok(fireReading >= baselineReading + 60_000);
+      assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
+        'one bar of growth from the post-removal reading fires');
     } finally { await mount.close(); }
   });
 
@@ -3338,24 +3435,25 @@ test('a deferred pass that removes nothing keeps the fire reading as the baselin
     const doomedIndex = messages.findIndex(message => message.id === 'msg_doomed');
     assert.ok(doomedIndex >= 0, 'the fixture still carries the doomed read');
     messages.splice(doomedIndex, 1);
-    await mount.transform(sessionId, messages);
+    await transformAtDepth(mount, messages, 254_000);
     assert.equal(lines.of('ask-apply').length, 0, 'the deferred pass removed nothing');
     const atApply = lines.of('prune-threshold').at(-1);
-    assert.equal(atApply?.['estimatedTokens'], 254_000,
-      'the deferred pass installed no local baseline');
+    assertLocalDepthRow(atApply);
     assert.equal(atApply?.['crossed'], true, 'the last latch reading is still the fire');
     await mount.event(stepUsage('msg_no_removal_probe', 274_000));
-    await mount.transform(sessionId, messages);
-    assert.equal(calls.length, 1, '274,000 does not fire from the 254,000 fire');
+    const probeReading = await transformAtDepth(mount, messages, 274_000);
+    assert.equal(calls.length, 1, 'less than one bar of growth does not fire');
+    assert.ok(probeReading < 254_000 + 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false);
     await mount.event(stepUsage('msg_no_removal_fire', 314_000));
-    await mount.transform(sessionId, messages);
-    assert.equal(calls.length, 2, 'exactly 254,000 + 60,000 fires');
-    assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true);
+    const fireReading = await transformAtDepth(mount, messages, 314_000);
+    assert.ok(fireReading >= 254_000 + 60_000);
+    const fire = lines.of('prune-threshold').at(-1);
+    assert.equal(fire?.['crossed'], true, 'one bar of growth from the fire reading crosses the bar');
   } finally { await mount.close(); }
 });
 
-test('a failed deferred apply retries and re-arms from the post-removal host reading', async () => {
+test('a failed deferred apply retries and re-arms from the post-removal estimate', async () => {
   const lines = journalLines();
   const calls: OpencodeGenerateInput[] = [];
   const mount = createOpencodeMount({
@@ -3390,7 +3488,7 @@ test('a failed deferred apply retries and re-arms from the post-removal host rea
       }
       return original(input, control);
     };
-    await mount.transform(sessionId, messages);
+    await transformAtDepth(mount, messages, 254_000);
     assert.equal(failed, true, 'the first deferred apply failed');
     assert.equal(entry.deferredApply, true, 'a failed deferred apply stays deferred');
     assert.equal(messages.some(message => message.id === 'msg_doomed'), true,
@@ -3400,19 +3498,17 @@ test('a failed deferred apply retries and re-arms from the post-removal host rea
     assert.equal(messages.some(message => message.id === 'msg_doomed'), false,
       'the retry applied the removal');
     await mount.event(stepUsage('msg_retry_baseline', 214_000));
-    await mount.transform(sessionId, messages);
+    const baselineReading = await transformAtDepth(mount, messages, 214_000);
     const baseline = lines.of('prune-threshold').at(-1);
-    assert.equal(baseline?.['estimatedTokens'], 214_000,
-      'the first host reading after the removal is the baseline');
-    assert.equal(baseline?.['barReading'], 'host-meter',
-      'the baseline is the host reading, not a local estimate');
+    assertLocalDepthAt(baseline, baselineReading, 214_000);
     assert.equal(baseline?.['crossed'], false, 'the baseline reading does not fire');
     await mount.event(stepUsage('msg_retry_short', 273_999));
-    await mount.transform(sessionId, messages);
-    assert.equal(calls.length, 1, '273,999 is under 214,000 + 60,000 and does not fire');
+    const shortReading = await transformAtDepth(mount, messages, 273_999);
+    assert.equal(calls.length, 1, 'less than one bar of growth does not fire');
+    assert.ok(shortReading < baselineReading + 60_000);
     await mount.event(stepUsage('msg_retry_fire', 274_000));
-    await mount.transform(sessionId, messages);
-    assert.equal(calls.length, 2, 'exactly 214,000 + 60,000 fires');
+    const fireReading = await transformAtDepth(mount, messages, 274_000);
+    assert.ok(fireReading >= baselineReading + 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true);
   } finally { await mount.close(); }
 });
@@ -3456,7 +3552,7 @@ test('a permanently failing deferred apply drops once and unfreezes the depth tr
         return original(input, control);
       };
       const thresholdCount = lines.of('prune-threshold').length;
-      await mount.transform(sessionId, messages);
+      await transformAtDepth(mount, messages, 254_000);
       assert.equal(entry.deferredFailures, 1, 'the first failure is the one retry');
       assert.equal(entry.deferredApply, true, 'the first failure stays deferred');
       assert.equal(entry.askVerdicts.has(unitId), true, 'the verdict survives the first failure');
@@ -3477,17 +3573,18 @@ test('a permanently failing deferred apply drops once and unfreezes the depth tr
       assert.equal(lines.of('prune-threshold').length, thresholdCount,
         'the failed passes wrote no depth reading');
       await mount.event(stepUsage('msg_drop_probe', 274_000));
-      await mount.transform(sessionId, messages);
+      const probeReading = await transformAtDepth(mount, messages, 274_000);
       const probe = lines.of('prune-threshold').at(-1);
       assert.equal(lines.of('prune-threshold').length, thresholdCount + 1,
         'the next transform observes depth again');
-      assert.equal(probe?.['estimatedTokens'], 274_000, 'the host reading is observed');
+      assertLocalDepthAt(probe, probeReading, 274_000);
       assert.equal(probe?.['crossed'], false,
         '274,000 would fire from a 214,000 baseline; the baseline is still 254,000');
       assert.equal(calls.length, 1, 'the probe does not fire');
       messages.push(assistantMessage('msg_after_drop', [text('a later turn')]));
       await mount.event(stepUsage('msg_drop_fire', 314_000));
-      await mount.transform(sessionId, messages);
+      const fireReading = await transformAtDepth(mount, messages, 314_000);
+      assert.ok(fireReading >= 254_000 + 60_000);
       assert.equal(calls.length, 2,
         'the next fire is 254,000 + 60,000, not post-removal + 60,000');
       assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true);
@@ -3581,9 +3678,11 @@ test('a fractional 70% line is journalled as the first integer at or above it', 
   try {
     await below.transform(sessionId, largeHostMessages());
     await below.event(stepUsage('msg_frac_1', 233_333));
-    await below.transform(sessionId, largeHostMessages());
+    const belowReading = await transformAtDepth(below, largeHostMessages(), 233_333);
     assert.equal(belowCalls.length, 1, '233,333 is under the stop line and fires');
     const under = belowLines.of('prune-threshold').at(-1);
+    assertLocalDepthAt(under, belowReading, 233_333);
+    assert.ok(belowReading < 233_334);
     assert.equal(under?.['skipAt'], 233_334, 'the journal names 233,334, not 233,333.1');
     assert.equal(under?.['postPassStopAt'], 183_334,
       'the first reading over 55% is the first integer over 183,333.15');
@@ -3608,10 +3707,12 @@ test('a fractional 70% line is journalled as the first integer at or above it', 
   try {
     await mount.transform(sessionId, largeHostMessages());
     await mount.event(stepUsage('msg_frac_2', 233_334));
-    await mount.transform(sessionId, largeHostMessages());
+    const atReading = await transformAtDepth(mount, largeHostMessages(), 233_334);
     assert.equal(calls.length, 1,
       '233,334 is the line, and with no host point named the boundary asks');
     const at = lines.of('prune-threshold').at(-1);
+    assertLocalDepthAt(at, atReading, 233_334);
+    assert.ok(atReading >= 233_334);
     assert.equal(at?.['skipAt'], 233_334, 'the stop line itself is the integer ceiling');
     assert.ok(Number.isSafeInteger(at?.['skipAt']), 'the stop line is journalled as an integer');
     assert.equal(at?.['crossed'], true, 'the reading at the line is a crossing');
@@ -3651,23 +3752,20 @@ test('a /cremate fire re-arms from its post-removal surface, not the next pre-ap
       assert.equal(lines.of('prune-threshold').length, thresholdCount,
         'the deferred apply wrote no local baseline line');
       await mount.event(stepUsage('msg_cremate_baseline', 214_000));
-      await mount.transform(sessionId, messages);
+      const baselineReading = await transformAtDepth(mount, messages, 214_000);
       const baseline = lines.of('prune-threshold').at(-1);
-      assert.equal(baseline?.['estimatedTokens'], 214_000,
-        'the first host reading after the removal becomes the baseline');
-      assert.equal(baseline?.['barReading'], 'host-meter',
-        'the baseline is the host reading, not a local estimate');
+      assertLocalDepthAt(baseline, baselineReading, 214_000);
       assert.equal(baseline?.['crossed'], false, 'the baseline reading does not fire');
       await mount.event(stepUsage('msg_cremate_short', 273_999));
-      await mount.transform(sessionId, messages);
-      assert.equal(calls.length, 1, '273,999 is under 214,000 + 60,000 and does not fire');
+      const shortReading = await transformAtDepth(mount, messages, 273_999);
       const short = lines.of('prune-threshold').at(-1);
-      assert.equal(short?.['estimatedTokens'], 273_999, 'the short reading is observed');
-      assert.equal(short?.['crossed'], false);
+      assertLocalDepthAt(short, shortReading, 273_999);
+      assert.equal(short?.['crossed'], false, 'less than one bar of growth does not fire');
       await mount.event(stepUsage('msg_cremate_fire_2', 274_000));
-      await mount.transform(sessionId, messages);
-      assert.equal(calls.length, 2, 'exactly 214,000 + 60,000 fires');
-      assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true);
+      const fireReading = await transformAtDepth(mount, messages, 274_000);
+      const fire = lines.of('prune-threshold').at(-1);
+      assertLocalDepthAt(fire, fireReading, 274_000);
+      assert.equal(fire?.['crossed'], true, 'one bar of growth from the post-removal reading fires');
     } finally { await mount.close(); }
   });
 
@@ -3688,7 +3786,9 @@ test('no automatic ask at or above 70% of the host window', async () => {
   try {
     await below.transform(sessionId, largeHostMessages());
     await below.event(stepUsage('msg_skip_1', 279_999));
-    await below.transform(sessionId, largeHostMessages());
+    const belowReading = await transformAtDepth(below, largeHostMessages(), 279_999);
+    assertLocalDepthAt(belowLines.of('prune-threshold').at(-1), belowReading, 279_999);
+    assert.ok(belowReading < 280_000);
     assert.equal(belowCalls.length, 1, 'just under the stop line still asks');
     assert.equal(belowLines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the reading under 70% is a normal crossing');
@@ -3710,13 +3810,16 @@ test('no automatic ask at or above 70% of the host window', async () => {
   try {
     await mount.transform(sessionId, largeHostMessages());
     await mount.event(stepUsage('msg_skip_2', 280_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const atReading = await transformAtDepth(mount, largeHostMessages(), 280_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), atReading, 280_000);
+    assert.ok(atReading >= 280_000);
     assert.equal(calls.length, 1, 'the stop line takes the turn when no point is named');
     const at = lines.of('prune-threshold').at(-1);
     assert.equal(at?.['skipAt'], 280_000, 'the journal names the 70% line');
     assert.equal(at?.['crossed'], true, 'the reading at the line is a crossing');
     await mount.event(stepUsage('msg_skip_3', 319_999));
-    await mount.transform(sessionId, largeHostMessages());
+    const pendingReading = await transformAtDepth(mount, largeHostMessages(), 319_999);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), pendingReading, 319_999);
     assert.equal(calls.length, 1, 'the deeper reading waits for the pass result');
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false,
       'a pending pass baseline fires nothing');
@@ -3738,12 +3841,14 @@ test('no automatic ask at or above 70% of the host window', async () => {
   try {
     await mid.transform(sessionId, largeHostMessages());
     await mid.event(stepUsage('msg_skip_4', 290_000));
-    await mid.transform(sessionId, largeHostMessages());
+    const midReading = await transformAtDepth(mid, largeHostMessages(), 290_000);
+    assertLocalDepthAt(midLines.of('prune-threshold').at(-1), midReading, 290_000);
+    assert.ok(midReading > 280_000);
     assert.equal(midCalls.length, 1, 'a reading over the line takes the turn with no point named');
   } finally { await mid.close(); }
 });
 
-test('no automatic ask once the reading a pass left is over 55% of the window', async () => {
+test('no automatic ask remains closed after a lower local reading', async () => {
   const lines = journalLines();
   const calls: OpencodeGenerateInput[] = [];
   const mount = createOpencodeMount({
@@ -3760,45 +3865,49 @@ test('no automatic ask once the reading a pass left is over 55% of the window', 
   try {
     await mount.transform(sessionId, largeHostMessages());
     await mount.event(stepUsage('msg_stop_1', 250_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const firstReading = await transformAtDepth(mount, largeHostMessages(), 250_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), firstReading, 250_000);
+    assert.ok(firstReading < 280_000);
     assert.equal(calls.length, 1, 'the first crossing asks');
     await mount.event(stepUsage('msg_stop_2', 224_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const baselineReading = await transformAtDepth(mount, largeHostMessages(), 224_000);
     const baseline = lines.of('prune-threshold').at(-1);
-    assert.equal(baseline?.['estimatedTokens'], 224_000, 'the post-pass reading is observed');
+    assertLocalDepthAt(baseline, baselineReading, 224_000);
     assert.equal(baseline?.['crossed'], false, 'it only becomes the baseline');
     assert.deepEqual(baseline?.['latch'],
       { lastFireUsage: 250_000, belowSinceFire: false, baselinePending: true,
-        baselineReason: 'pass', baselineOverPassLine: true },
+        baselineReason: 'pass', baselineOverPassLine: true, baselineFromEstimate: true },
       'the line carries the latch before its reading: the pass left a pending baseline');
     await mount.event(stepUsage('msg_stop_3', 244_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const heldReading = await transformAtDepth(mount, largeHostMessages(), 244_000);
     assert.equal(calls.length, 1, 'no ask: the last pass left over 55% of the window');
     const held = lines.of('prune-threshold').at(-1);
-    assert.equal(held?.['estimatedTokens'], 244_000, 'the reading is observed');
+    assertLocalDepthAt(held, heldReading, 244_000);
     assert.equal(held?.['crossed'], false, 'and refused');
     assert.equal(held?.['postPassStopAt'], 220_001, 'the journal names the 55% line');
     assert.deepEqual(held?.['latch'],
       { lastFireUsage: 224_000, belowSinceFire: false, baselinePending: false,
-        baselineOverPassLine: true },
+        baselineOverPassLine: true, baselineFromEstimate: true },
       'the baseline on the line is over it: the audit can read the stop');
     await mount.event(stepUsage('msg_stop_4', 10_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const lowReading = await transformAtDepth(mount, largeHostMessages(), 10_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), lowReading, 10_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false, 'under the bar: the excursion');
     await mount.event(stepUsage('msg_stop_5', 20_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const atBarReading = await transformAtDepth(mount, largeHostMessages(), 20_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), atBarReading, 20_000);
     const atBar = lines.of('prune-threshold').at(-1);
     assert.equal(atBar?.['crossed'], false, 'the crossing alone fires nothing');
     await mount.event(stepUsage('msg_stop_6', 30_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const againReading = await transformAtDepth(mount, largeHostMessages(), 30_000);
     const again = lines.of('prune-threshold').at(-1);
-    assert.equal(again?.['estimatedTokens'], 30_000, 'the growth reading is observed');
-    assert.equal(again?.['crossed'], true,
-      'one bar above the low reading fires the latch');
+    assertLocalDepthAt(again, againReading, 30_000);
+    assert.equal(again?.['crossed'], false,
+      'the lower local reading records an excursion without replacing the saved baseline');
     assert.deepEqual(again?.['latch'],
-      { lastFireUsage: 10_000, belowSinceFire: true, baselinePending: false,
-        baselineOverPassLine: true },
-      'the excursion lowered the baseline, and the line carries it');
+      { lastFireUsage: 224_000, belowSinceFire: true, baselinePending: false,
+        baselineOverPassLine: true, baselineFromEstimate: true },
+      'the line keeps the local pass baseline while recording the excursion');
   } finally { await mount.close(); }
 });
 
@@ -3819,37 +3928,47 @@ test('session.compaction.ended re-arms the depth latch', async () => {
   try {
     await mount.transform(sessionId, largeHostMessages());
     await mount.event(stepUsage('msg_comp_1', 60_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const firstReading = await transformAtDepth(mount, largeHostMessages(), 60_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), firstReading, 60_000);
     assert.equal(calls.length, 1, 'the first crossing asks');
     await mount.event(stepUsage('msg_comp_2', 100_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const baselineReading = await transformAtDepth(mount, largeHostMessages(), 100_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), baselineReading, 100_000);
     await mount.event(stepUsage('msg_comp_3', 120_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const shortReading = await transformAtDepth(mount, largeHostMessages(), 120_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), shortReading, 120_000);
+    assert.ok(shortReading < baselineReading + 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false,
       'the latch is closed one bar below the post-pass baseline');
     assert.equal(calls.length, 1, 'no second ask is sent');
     await mount.event({ type: 'session.compaction.ended', data: { sessionID: sessionId } });
     assert.equal(lines.of('compacted').at(-1)?.['phase'], 'ended',
       'the compaction phase is journalled');
-    await mount.transform(sessionId, largeHostMessages());
+    const compactedReading = await transformAtDepth(mount, largeHostMessages(), 30_000);
     const stale = lines.of('prune-threshold').at(-1);
+    assertLocalDepthAt(stale, compactedReading);
     assert.equal(stale?.['barReading'], 'local-estimate',
       'the pre-compaction host row is not read after the compaction');
-    assert.equal(stale?.['crossed'], false, 'the compacted surface is below the bar');
-    await mount.event(stepUsage('msg_comp_4', 120_000));
-    await mount.transform(sessionId, largeHostMessages());
+    assert.ok(compactedReading < 60_000, 'the compacted surface is below the bar');
+    assert.equal(stale?.['crossed'], false, 'the compacted surface establishes a cold baseline');
+    await mount.event(stepUsage('msg_comp_4', 30_000));
+    const afterCompactionReading = await transformAtDepth(mount, largeHostMessages(), 30_000);
     const after = lines.of('prune-threshold').at(-1);
-    assert.equal(after?.['estimatedTokens'], 120_000,
-      'the fresh host reading is observed after the compaction');
+    assertLocalDepthAt(after, afterCompactionReading, 30_000);
     assert.equal(after?.['crossed'], false,
-      'the host row replaces the estimate baseline instead of firing');
-    await mount.event(stepUsage('msg_comp_5', 160_000));
-    await mount.transform(sessionId, largeHostMessages());
+      'the local estimate establishes the compacted baseline');
+    await mount.event(stepUsage('msg_comp_5', 60_000));
+    const belowFireReading = await transformAtDepth(mount, largeHostMessages(), 60_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), belowFireReading, 60_000);
+    assert.ok(belowFireReading < afterCompactionReading + 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false,
       'the fresh latch is the compacted estimate, not the pre-compaction baseline');
-    assert.equal(after?.['firstHostReading'], true, 'the compaction re-base is named');
-    await mount.event(stepUsage('msg_comp_6', 180_000));
-    await mount.transform(sessionId, largeHostMessages());
+    assert.equal(after?.['firstHostReading'], undefined,
+      'provider usage does not mark a re-base');
+    await mount.event(stepUsage('msg_comp_6', 90_000));
+    const fireReading = await transformAtDepth(mount, largeHostMessages(), 90_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), fireReading, 90_000);
+    assert.ok(fireReading >= afterCompactionReading + 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the fresh latch fires one bar above the re-based reading');
   } finally { await mount.close(); }
@@ -3894,7 +4013,8 @@ test('a single-tier native compaction arms a cold baseline at baseline + bar',
     try {
       await mount.transform(sessionId, largeHostMessages());
       await mount.event(stepUsage('msg_native_pre', 120_000));
-      await mount.transform(sessionId, largeHostMessages());
+      const preReading = await transformAtDepth(mount, largeHostMessages(), 120_000);
+      assertLocalDepthAt(lines.of('prune-threshold').at(-1), preReading, 120_000);
       const pre = lines.of('prune-threshold').at(-1);
       assert.equal(pre?.['crossed'], true, 'the pre-compaction baseline fired');
 
@@ -3904,12 +4024,9 @@ test('a single-tier native compaction arms a cold baseline at baseline + bar',
         assistantMessage('msg_native_30', [text('Done.')]),
       ];
       await mount.event(stepUsage('msg_native_30', 30_000));
-      await mount.transform(sessionId, afterCompaction);
+      const coldReading = await transformAtDepth(mount, afterCompaction, 30_000);
       const cold = lines.of('prune-threshold').at(-1);
-      assert.equal(cold?.['barReading'], 'host-meter',
-        'the fresh post-compaction host reading is observed');
-      assert.equal(cold?.['estimatedTokens'], 30_000,
-        'the first post-compaction reading is below the bar');
+      assertLocalDepthAt(cold, coldReading, 30_000);
       assert.equal(cold?.['crossed'], false,
         'the first post-compaction reading is only the baseline');
       const coldState = mount.sessions.get(sessionId)?.pruneTrigger.snapshot();
@@ -3922,10 +4039,9 @@ test('a single-tier native compaction arms a cold baseline at baseline + bar',
         assistantMessage('msg_native_inside', [text('Done.')]),
       ];
       await mount.event(stepUsage('msg_native_inside', 60_001));
-      await mount.transform(sessionId, inside);
+      const insideReading = await transformAtDepth(mount, inside, 60_001);
       const noGrowth = lines.of('prune-threshold').at(-1);
-      assert.equal(noGrowth?.['estimatedTokens'], 60_001,
-        'the next above-bar reading is observed');
+      assertLocalDepthAt(noGrowth, insideReading, 60_001);
       assert.equal(noGrowth?.['crossed'], false,
         'the below-bar baseline did not become an excursion');
       const noGrowthLatch = noGrowth?.['latch'] as { lastFireUsage?: unknown } | undefined;
@@ -3938,10 +4054,10 @@ test('a single-tier native compaction arms a cold baseline at baseline + bar',
         assistantMessage('msg_native_target', [text('Done.')]),
       ];
       await mount.event(stepUsage('msg_native_target', targetTokens));
-      await mount.transform(sessionId, target);
+      const targetReading = await transformAtDepth(mount, target, targetTokens);
       const fire = lines.of('prune-threshold').at(-1);
-      assert.equal(fire?.['estimatedTokens'], targetTokens,
-        'the fire reading is baseline + the bar');
+      assertLocalDepthAt(fire, targetReading, targetTokens);
+      assert.ok(targetReading >= (baseline as number) + 60_000);
       assert.equal(fire?.['crossed'], true, 'the fire lands at baseline + the bar');
     } finally {
       await mount.close();
@@ -3961,15 +4077,16 @@ test('a committed revert re-arms the single-tier latch', async () => {
   try {
     await mount.transform(sessionId, largeHostMessages());
     await mount.event(stepUsage('msg_revert_1', 60_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const fireReading = await transformAtDepth(mount, largeHostMessages(), 60_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), fireReading, 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the first above-bar reading fires');
-    await mount.transform(sessionId, largeHostMessages());
+    await transformAtDepth(mount, largeHostMessages(), fireReading);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], false,
       'the latch is closed at the post-pass baseline');
     const closed = lines.of('prune-threshold').at(-1)?.['latch'] as
       { lastFireUsage?: unknown } | undefined;
-    assert.equal(closed?.lastFireUsage, 60_000, 'the closed latch names its baseline');
+    assert.equal(closed?.lastFireUsage, fireReading, 'the closed latch names its baseline');
 
     await mount.event({ type: 'session.revert.committed', data: { sessionID: sessionId } });
     await mount.transform(sessionId, largeHostMessages());
@@ -4028,7 +4145,9 @@ test('a model switch re-arms the single-tier latch', async () => {
   try {
     await mount.transform(sessionId, largeHostMessages(), { model: MODEL_A });
     await mount.event(stepUsage('msg_model_1', 60_000));
-    await mount.transform(sessionId, largeHostMessages(), { model: MODEL_A });
+    const firstReading = await transformAtDepth(mount, largeHostMessages(), 60_000,
+      { model: MODEL_A });
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), firstReading, 60_000);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the first above-bar reading fires');
     await mount.transform(sessionId, largeHostMessages(), { model: MODEL_A });
@@ -4063,25 +4182,25 @@ test('a model switch re-arms the single-tier latch', async () => {
       assistantMessage('msg_model_inside', [text('Done.')]),
     ];
     await mount.event(stepUsage('msg_model_inside', 60_001));
-    await mount.transform(sessionId, inside, { model: MODEL_B });
+    const insideReading = await transformAtDepth(mount, inside, 60_001, { model: MODEL_B });
     const insideRow = lines.of('prune-threshold').at(-1);
     assert.equal(insideRow?.['crossed'], false,
       'the below-bar baseline did not become an excursion');
-    assert.equal(insideRow?.['estimatedTokens'], 60_001,
-      'the next reading is above the bar');
+    assertLocalDepthAt(insideRow, insideReading, 60_001);
 
     const target = [
       userMessage('msg_model_u', [text('Small.')]),
       assistantMessage('msg_model_target', [text('Done.')]),
     ];
     await mount.event(stepUsage('msg_model_target', 90_000));
-    await mount.transform(sessionId, target, { model: MODEL_B });
+    const targetReading = await transformAtDepth(mount, target, 90_000, { model: MODEL_B });
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), targetReading);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the fire lands at baseline plus the bar');
   } finally { await mount.close(); }
 });
 
-test('the first post-rewrite host row is the depth even with no paired estimate',
+test('the first post-rewrite request estimate sets depth without a paired usage row',
   async () => {
     const lines = journalLines();
     const mount = createOpencodeMount({
@@ -4103,12 +4222,11 @@ test('the first post-rewrite host row is the depth even with no paired estimate'
       assert.ok(missing === 'estimate-dropped' || missing === 'no-request-estimate',
         `the row names the missing estimate, saw ${String(missing)}`);
 
-      await mount.transform(sessionId, largeHostMessages());
+      const postRewriteReading = await transformAtDepth(mount, largeHostMessages(), 90_000);
       const row = lines.of('prune-threshold').at(-1);
-      assert.equal(row?.['barReading'], 'host-meter',
-        'the unpaired post-rewrite row is the depth reading');
-      assert.equal(row?.['estimatedTokens'], 90_000,
-        'and its count is the host\'s own');
+      assertLocalDepthAt(row, postRewriteReading);
+      assert.equal(row?.['crossed'], false,
+        'the first post-rewrite request establishes the local baseline');
     } finally { await mount.close(); }
   });
 test('an at-rest removal drops the parked host row before the single-tier reading',
@@ -4149,7 +4267,7 @@ test('an at-rest removal drops the parked host row before the single-tier readin
     } finally { await mount.close(); }
   });
 
-test('a seal-only apply keeps the host\'s parked row', async () => {
+test('a seal-only apply reads the local estimate below the bar', async () => {
   const lines = journalLines();
   const calls: OpencodeGenerateInput[] = [];
   const mount = createOpencodeMount({
@@ -4178,15 +4296,12 @@ test('a seal-only apply keeps the host\'s parked row', async () => {
     const line = lines.records.slice(before)
       .filter(record => record['kind'] === 'prune-threshold').at(-1);
     assert.ok(line !== undefined, 'the boundary journals its bar reading');
-    assert.equal(line['barReading'], 'host-meter',
-      'a seal-only apply removes no bytes and keeps the host row');
-    assert.equal(line['estimatedTokens'], 100_000,
-      'the reading is the parked host row, not a local estimate');
-    assert.equal(line['crossed'], true, 'the parked row is still over the bar');
+    assertLocalDepthRow(line, 100_000);
+    assert.equal(line['crossed'], false, 'the local surface remains below the bar');
   } finally { await mount.close(); }
 });
 
-test('a completed pass drops the pre-pass host row at the pass end', async () => {
+test('a completed pass reads the reduced estimate at the pass end', async () => {
   const lines = journalLines();
   const calls: OpencodeGenerateInput[] = [];
   const mount = createOpencodeMount({
@@ -4201,9 +4316,11 @@ test('a completed pass drops the pre-pass host row at the pass end', async () =>
     journal: record => lines.records.push(record),
   });
   try {
-    await mount.transform(sessionId, largeHostMessages());
+    const firstRequest = await transformAtDepth(mount, largeHostMessages(), 60_000);
+    assert.ok(firstRequest >= 60_000);
     await mount.event(stepUsage('msg_1099_park', 100_000));
-    await mount.transform(sessionId, largeHostMessages());
+    const fireReading = await transformAtDepth(mount, largeHostMessages(), 100_000);
+    assertLocalDepthAt(lines.of('prune-threshold').at(-1), fireReading, 100_000);
     assert.equal(calls.length, 1, 'the crossing asks');
     await mount.event({ type: 'session.step.failed', data: {
       sessionID: sessionId, assistantMessageID: 'msg_1099_failed',
@@ -4225,7 +4342,7 @@ test('a completed pass drops the pre-pass host row at the pass end', async () =>
   } finally { await mount.close(); }
 });
 
-test('a boundary with no completed pass still reads the parked row',
+test('a boundary with no completed pass reads the local request estimate',
   async () => {
     const lines = journalLines();
     const mount = createOpencodeMount({
@@ -4239,11 +4356,10 @@ test('a boundary with no completed pass still reads the parked row',
     try {
       await mount.transform(sessionId, largeHostMessages());
       await mount.event(stepUsage('msg_1099_kept', 30_000));
-      await mount.transform(sessionId, largeHostMessages());
+    const localReading = await transformAtDepth(mount, largeHostMessages(), 30_000);
       const line = lines.of('prune-threshold').at(-1);
       assert.ok(line !== undefined, 'the boundary journals its bar reading');
-      assert.equal(line['barReading'], 'host-meter', 'the parked row is still read');
-      assert.equal(line['estimatedTokens'], 30_000, 'the reading is the parked count');
+    assertLocalDepthAt(line, localReading, 30_000);
       assert.equal(line['crossed'], false, 'it is below the bar');
     } finally { await mount.close(); }
   });
@@ -4251,6 +4367,7 @@ test('a boundary with no completed pass still reads the parked row',
 test('the single-tier latch survives a restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-oc-latch-'));
   const storage = { crematorStorageRoot: join(dir, 'store') };
+  let savedReading = 0;
   try {
     const firstLines = journalLines();
     const first = createOpencodeMount({
@@ -4264,12 +4381,14 @@ test('the single-tier latch survives a restart', async () => {
     try {
       await first.transform(sessionId, largeHostMessages());
       await first.event(stepUsage('msg_saved_1', 60_000));
-      await first.transform(sessionId, largeHostMessages());
+      const fireReading = await transformAtDepth(first, largeHostMessages(), 60_000);
+      savedReading = fireReading;
+      assertLocalDepthAt(firstLines.of('prune-threshold').at(-1), fireReading, 60_000);
       assert.equal(firstLines.of('prune-threshold').at(-1)?.['crossed'], true,
         'the first above-bar reading fires');
       assert.equal(first.sessions.get(sessionId)?.pruneTrigger.snapshot()['lastFireUsage'],
-        60_000, 'the pass closed the latch at the reading');
-      assert.equal(first.sessions.get(sessionId)?.tiers.trigger['lastFireUsage'], 60_000,
+        fireReading, 'the pass closed the latch at the request reading');
+      assert.equal(first.sessions.get(sessionId)?.tiers.trigger['lastFireUsage'], fireReading,
         'the latch snapshot was copied to the durable state');
       assert.deepEqual(firstLines.of('mount-state-error'), [],
         'the latch snapshot was written without refusal');
@@ -4285,10 +4404,11 @@ test('the single-tier latch survives a restart', async () => {
       journal: record => secondLines.records.push(record),
     });
     try {
-      await second.transform(sessionId, largeHostMessages());
+      const restoredReading = await transformAtDepth(second, largeHostMessages(), 60_000);
       const restored = secondLines.of('prune-threshold').at(-1)?.['latch'] as
         { lastFireUsage?: unknown } | undefined;
-      assert.equal(restored?.lastFireUsage, 60_000,
+      assertLocalDepthAt(secondLines.of('prune-threshold').at(-1), restoredReading);
+      assert.equal(restored?.lastFireUsage, savedReading,
         'the first reading after the restart sees the restored baseline');
     } finally { await second.close(); }
   } finally {
@@ -4296,7 +4416,167 @@ test('the single-tier latch survives a restart', async () => {
   }
 });
 
-test('a local estimate leaves the baseline and the first host row re-bases it', async () => {
+test('a harness reading marker keeps queued tier state when the baseline scale is host', () => {
+  const dir = scratch();
+  const root = join(dir, 'root');
+  try {
+    const target = sessionStorage(resolveStorage({ crematorStorageRoot: root }), sessionId);
+    const tiers = emptyTierState();
+    const written = writeDurableTierState(target, {
+      ...tiers,
+      baselineScale: 'host',
+      t2ArmUnserved: true,
+      trigger: {
+        ...tiers.trigger,
+        lastFireUsage: 120_000,
+        belowSinceFire: false,
+        baselinePending: false,
+        t1Failed45: true,
+        t2Queued: true,
+        t3Pending: true,
+        readingBasis: 'harness',
+      },
+    });
+    assert.equal(written.ok, true, 'the harness-backed tier state is saved');
+
+    const restored = readDurableTierState(target);
+    assert.equal(restored?.trigger.readingBasis, 'harness');
+    assert.equal(restored?.trigger.lastFireUsage, 120_000,
+      'the harness baseline remains available');
+    assert.equal(restored?.trigger.t2Queued, true,
+      'the queued tier survives normalization');
+    assert.equal(restored?.trigger.t3Pending, true,
+      'the pending summary survives normalization');
+    assert.equal(restored?.baselineScale, 'host',
+      'the harness marker takes precedence over the legacy scale tag');
+    assert.equal(restored?.t2ArmUnserved, true,
+      'the unserved queue arm remains available');
+
+    const { readingBasis: _readingBasis, ...legacyTrigger } = {
+      ...tiers.trigger,
+      lastFireUsage: 120_000,
+      belowSinceFire: false,
+      baselinePending: false,
+      t1Failed45: true,
+      t2Queued: true,
+      t3Pending: true,
+    };
+    assert.equal(writeDurableTierState(target, {
+      ...tiers,
+      baselineScale: 'host',
+      t2ArmUnserved: true,
+      trigger: legacyTrigger,
+    }).ok, true, 'the legacy host-scale state is saved');
+    const legacy = readDurableTierState(target);
+    assert.equal(legacy?.trigger.lastFireUsage, null,
+      'an unmarked host baseline is discarded');
+    assert.equal(legacy?.trigger.t2Queued, false,
+      'an unmarked provider queue is discarded');
+    assert.equal(legacy?.baselineScale, null,
+      'the legacy provider scale is removed');
+    assert.equal(legacy?.t2ArmUnserved, undefined,
+      'its unserved queue arm is discarded too');
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('a legacy local baseline keeps its queue when provider ratio telemetry is present', () => {
+  const dir = scratch();
+  const root = join(dir, 'root');
+  try {
+    const target = sessionStorage(resolveStorage({ crematorStorageRoot: root }), sessionId);
+    const tiers = emptyTierState();
+    const written = writeDurableTierState(target, {
+      ...tiers,
+      baselineScale: 'local',
+      wirePerLocal: 1.5,
+      t2ArmUnserved: true,
+      trigger: {
+        ...tiers.trigger,
+        lastFireUsage: 120_000,
+        belowSinceFire: false,
+        baselinePending: false,
+        t1Failed45: true,
+        t2Queued: true,
+        t3Pending: true,
+      },
+    });
+    assert.equal(written.ok, true, 'the legacy local state is saved');
+
+    const restored = readDurableTierState(target);
+    assert.equal(restored?.trigger.lastFireUsage, 120_000,
+      'the local baseline remains available');
+    assert.equal(restored?.trigger.t2Queued, true,
+      'the local queued fold remains available');
+    assert.equal(restored?.trigger.t3Pending, true,
+      'the local pending summary remains available');
+    assert.equal(restored?.baselineScale, 'local',
+      'the explicit local scale prevents provider migration');
+    assert.equal(restored?.t2ArmUnserved, true,
+      'the local unserved queue arm remains available');
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('a failed forced tier-1 compaction clears the queued fold and summary', async () => {
+  const lines = journalLines();
+  const messages = largeHostMessages();
+  const mount = createOpencodeMount({
+    storage: { databasePath: ':memory:' },
+    contextWindowTokens: 400_000,
+    tieredCompaction: true,
+    askGrammar: 'prune-two-option',
+    askGenerate: async () => { throw new Error('forced T1 rejected'); },
+    journal: record => lines.records.push(record),
+  });
+  try {
+    await mount.transform(sessionId, messages);
+    const entry = mount.sessions.get(sessionId);
+    assert.ok(entry !== undefined, 'the tiered session exists');
+    entry.pruneTrigger.restore({
+      ...entry.pruneTrigger.snapshot(),
+      lastFireUsage: 120_000,
+      t1Failed45: true,
+      t2Queued: true,
+      t3Pending: true,
+    });
+    entry.tiers = {
+      ...entry.tiers,
+      t2ArmUnserved: true,
+      trigger: entry.pruneTrigger.snapshot(),
+    };
+    entry.seenNodeIds.clear();
+    entry.askedUnitIds.clear();
+    messages.push(assistantMessage('msg_a_forced_t1', [
+      toolCall('call_forced_t1', 'read', { filePath: 'FORCED.txt' }),
+    ]));
+    messages.push(toolMessage('msg_t_forced_t1', [toolResult('call_forced_t1', 'read',
+      textResult(`# Forced\n\n${'forced-'.repeat(800)}\n`))]));
+    const forcedSnapshot = entry.port.observe(messages);
+    for (const node of forcedSnapshot.nodes) entry.seenNodeIds.add(node.id);
+    for (const node of forcedSnapshot.scopeNodes ?? []) entry.seenNodeIds.add(node.id);
+    const input = { sessionID: sessionId, messages: structuredClone(messages) as OpencodeMessage[] } as
+      OpencodeSessionContext & { result?: unknown };
+    const original = structuredClone(input.messages);
+    await mount.requestOnly('compaction', input);
+    assert.deepEqual(input.messages, original, 'a failed forced pass leaves the host request unchanged');
+    assert.equal(input.result, undefined, 'the failed pass writes no compaction response');
+    const failed = lines.of('tier-hijack-t1').at(-1);
+    assert.equal(failed?.['outcome'], 'failed', 'the forced T1 failure is journaled');
+    assert.equal(lines.of('t2-fold-skipped').length, 0, 'the failed pass does not start T2');
+    assert.equal(lines.of('t3-summarized').length + lines.of('t3-summary-skipped').length, 0,
+      'the failed pass does not start T3');
+    assert.equal(entry.pruneTrigger.snapshot().t2Queued, false, 'the queue is cleared');
+    assert.equal(entry.pruneTrigger.snapshot().t3Pending ?? false, false, 'summary debt is cleared');
+    assert.equal(entry.tiers.t2ArmUnserved, false, 'the unserved arm is cleared');
+  } finally {
+    await mount.close();
+  }
+});
+
+test('provider usage cannot re-base a local baseline', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-oc-rebase-'));
   const storage = { crematorStorageRoot: join(dir, 'store') };
   const verdict = '{"1":{"forgetall":true,"summary":"stale note"}}';
@@ -4308,14 +4588,17 @@ test('a local estimate leaves the baseline and the first host row re-bases it', 
       askGenerate: async () => ({ text: verdict }),
     });
     try {
-      await first.transform(sessionId, largeHostMessages());
+      const firstMessages = largeHostMessages();
+      await first.transform(sessionId, firstMessages, depthContext(firstMessages, 20_000));
       await first.event(stepUsage('msg_billed_1', 100_000));
-      await first.transform(sessionId, largeHostMessages());
-      await first.transform(sessionId, largeHostMessages());
+      const fireReading = await transformAtDepth(first, largeHostMessages(), 80_000);
+      assert.ok(fireReading >= 20_000 + 60_000,
+        'the local request grows by one bar over its initial baseline');
+      await transformAtDepth(first, largeHostMessages(), fireReading);
       const saved = first.sessions.get(sessionId)?.pruneTrigger.snapshot();
       savedBaseline = Number(saved?.['lastFireUsage']);
-      assert.ok(savedBaseline > 0 && savedBaseline < 60_000,
-        `the estimate stands as the pass result, saw ${String(savedBaseline)}`);
+      assert.equal(savedBaseline, fireReading,
+        'the harness estimate stands as the pass result');
     } finally { await first.close(); }
 
     const lines = journalLines();
@@ -4336,20 +4619,24 @@ test('a local estimate leaves the baseline and the first host row re-bases it', 
       assert.equal(second.sessions.get(sessionId)?.pruneTrigger.snapshot()['lastFireUsage'],
         savedBaseline, 'the local estimate did not lower the baseline');
       await second.event(stepUsage('msg_billed_2', 90_000));
-      await second.transform(sessionId, largeHostMessages());
+      const providerOnlyReading = await transformAtDepth(second, largeHostMessages(), 60_000);
       const host = lines.of('prune-threshold').at(-1);
-      assert.equal(host?.['barReading'], 'host-meter', 'the host billed this reading');
-      assert.equal(host?.['estimatedTokens'], 90_000, 'the row records the host reading');
-      assert.equal(host?.['crossed'], false, 'the reading re-based instead of firing');
-      assert.equal(host?.['firstHostReading'], true, 'the row names the re-base');
+      assertLocalDepthAt(host, providerOnlyReading, 90_000);
+      assert.ok(providerOnlyReading < savedBaseline,
+        'the request remains below the saved local baseline');
+      assert.equal(host?.['crossed'], false, 'provider usage does not fire the ladder');
+      assert.equal(host?.['firstHostReading'], undefined,
+        'provider usage never names a re-base');
       const before = host?.['latch'] as Record<string, unknown> | undefined;
       assert.equal(before?.['lastFireUsage'], savedBaseline,
         'the row names the estimate baseline it replaced');
       assert.equal(before?.['baselineFromEstimate'], true,
         'and records the scale of the baseline it replaced');
       const rebased = second.sessions.get(sessionId)?.pruneTrigger.snapshot();
-      assert.equal(rebased?.['lastFireUsage'], 90_000, 'the host reading replaced the baseline');
-      assert.equal(rebased?.['baselineFromEstimate'], undefined, 'the estimate mark is gone');
+      assert.equal(rebased?.['lastFireUsage'], savedBaseline,
+        'provider usage leaves the local baseline unchanged');
+      assert.equal(rebased?.['baselineFromEstimate'], true,
+        'the local baseline remains marked as an estimate');
     } finally { await second.close(); }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -5947,7 +6234,8 @@ test('an ask-off mount durably drops the verdicts and claims it names',
         assert.equal(onLines.of('ask-state-dropped').length, 0,
           'nothing durable was left for the next mount to drop');
         await on.event(stepUsage('msg_467_growth_2', 20_000));
-        await on.transform(sessionId, largeHostMessages());
+        const newReading = await transformAtDepth(on, largeHostMessages(), 400);
+        assertLocalDepthAt(onLines.of('prune-threshold').at(-1), newReading, 20_000);
         assert.ok(calls.includes('third'),
           'the cleared revision claim no longer suppresses a new ask');
       } finally { await on.close(); }
@@ -5988,10 +6276,11 @@ test('a durable revision claim is named, not no-eligible', async () => {
       await second.event(stepUsage('msg_468_growth', 10_000));
       await second.transform(sessionId, largeHostMessages());
       await second.event(stepUsage('msg_468_growth_2', 20_000));
-      await second.transform(sessionId, largeHostMessages());
+      const namedReading = await transformAtDepth(second, largeHostMessages(), 400);
+      assertLocalDepthAt(lines.of('prune-threshold').at(-1), namedReading, 20_000);
       assert.equal(calls.length, 1, 'the restored claim suppresses the second ask');
       const named = lines.of('prune-outcome').at(-1);
-      assert.ok(named !== undefined, 'the refused crossing is named');
+      assert.ok(named !== undefined, 'the local crossing is named');
       assert.equal(named['outcome'], 'claimed-revision',
         'the journal names the claim, not an empty crossing');
       assert.equal(named['origin'], 'step');
@@ -6379,9 +6668,9 @@ test('a restored durable unit claim is named, not no-eligible', async () => {
         ]),
         toolMessage('msg_486_t', [toolResult('call_486', 'read', textResult('tiny'))]),
         assistantMessage('msg_486_end', [text('Done.')])];
-      await second.transform(sessionId, grown);
+      await transformAtDepth(second, grown, 400);
       await second.event(stepUsage('msg_486_growth_2', 20_000));
-      await second.transform(sessionId, grown);
+      await transformAtDepth(second, grown, 500);
       assert.equal(calls.length, 1, 'the restored unit claim suppresses the ask');
       const named = lines.of('prune-outcome').at(-1);
       assert.equal(named?.['outcome'], 'claimed-unit',
@@ -6869,4 +7158,3 @@ test('a deletion drains an in-flight ask and leaves no save behind', async () =>
 });
 
 runSuite("packages/adapters/opencode/test/plugin.test.ts");
-

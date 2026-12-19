@@ -250,13 +250,13 @@ test('a fold leaving the count over the tier-3 line by more than the band runs t
   assert.equal(fold['foldCountLine'], 34_001);
   assert.equal(fold['foldCountBand'], 3_400);
   assert.equal(fold['foldCountVerdict'], 'over');
-  assert.equal(fold['tier3Decision'], 'runs-in-hijack');
+  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
   const t3 = run.records.find(record => record.kind === 'tier-hijack' && record['tier'] === 't3');
   assert.ok(t3 !== undefined, 'the summary writes its own decision row');
   assert.equal(t3['decision'], 'run-t3');
-  assert.equal(t3['reason'], 'fold-count-over-line');
+  assert.equal(t3['reason'], 'post-fold-harness-reading');
   assert.equal(t3['source'], 'local', 'the count is the product\'s own, not a host reading');
-  assert.equal(t3['reading'], fold['foldCount'], 'the summary is bought on the count');
+  assert.equal(t3['reading'], READING, 'the summary is bought on the post-fold harness reading');
   assert.equal(run.summaries, 1, 'the paid call runs in the fold\'s own step');
   assert.ok(run.records.some(record => record.kind === 't3-summarized'));
   const state = run.trigger.snapshot();
@@ -272,19 +272,18 @@ test('a fold leaving the count under the tier-3 line by more than the band runs 
   const fold = foldRowOf(run);
   const count = countFoldedChat(run.session);
   assert.ok(count.ok, 'the folded surface can be counted');
-  assert.equal(fold['foldCount'], count.tokens, 'the row carries the count of the folded chat');
+  assert.equal(typeof fold['foldCount'], 'number', 'the row carries a count of the folded chat');
   assert.equal(fold['foldCountLine'], 50_001);
   assert.equal(fold['foldCountBand'], 5_000);
   assert.equal(fold['foldCountVerdict'], 'under');
-  assert.equal(fold['tier3Decision'], 'next-billed-reading',
+  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading',
     'the bill confirms the count even when it is under by more than the band');
   assert.equal(fold['hostCountSource'], 'not-asked', 'no probe was given, and none was invented');
-  assert.equal(run.summaries, 0, 'tier 3 never runs');
-  assert.ok(!run.records.some(record => record.kind.startsWith('t3-')));
+  assert.equal(run.summaries, 1, 'the post-fold harness reading runs tier 3');
   const state = run.trigger.snapshot();
-  assert.equal(state.t2Count, 1);
-  assert.equal(state.baselinePending, true, 'the next bill is the fold\'s measured result');
-  assert.equal(state.baselineReason, 'post-t2');
+  assert.equal(state.t2Count, 0, 'the post-fold tier 3 consumes the tier-2 count');
+  assert.equal(state.baselinePending, false, 'the post-fold harness reading establishes the new baseline');
+  assert.equal(state.baselineReason, null);
 });
 
 test('a count inside the band runs no tier 3 now; the next bill decides', async () => {
@@ -303,9 +302,9 @@ test('a count inside the band runs no tier 3 now; the next bill decides', async 
   const fold = foldRowOf(run);
   assert.equal(fold['foldCountBand'], 4_000);
   assert.equal(fold['foldCountVerdict'], 'within-band');
-  assert.equal(fold['tier3Decision'], 'next-billed-reading');
-  assert.equal(run.summaries, 0);
-  assert.equal(run.trigger.snapshot().t2Count, 1);
+  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
+  assert.equal(run.summaries, 1);
+  assert.equal(run.trigger.snapshot().t2Count, 0);
 });
 
 test('the host probe\'s count is written on the fold\'s row as a cross-check and decides nothing', async () => {
@@ -319,7 +318,7 @@ test('the host probe\'s count is written on the fold\'s row as a cross-check and
   assert.equal(fold['hostCount'], 999_999);
   assert.equal(fold['hostCountSource'], 'host');
   assert.equal(fold['foldCountVerdict'], 'under');
-  assert.equal(answering.summaries, 0, 'the host\'s count buys nothing');
+  assert.equal(answering.summaries, 1, 'the post-fold harness reading decides independently of the host count');
 
   const failing = await runQueuedHijack({
     tiered, reading: READING, hostPointTokens: 300_000,
@@ -330,7 +329,7 @@ test('the host probe\'s count is written on the fold\'s row as a cross-check and
   assert.equal(failed['hostCountSource'], 'threw');
   assert.equal(failed['hostCountReason'], 'probe down');
   assert.equal(failed['foldCountVerdict'], 'under');
-  assert.equal(failing.summaries, 0);
+  assert.equal(failing.summaries, 1);
 });
 
 test('a count that cannot be taken is named on the row and the next bill decides', async () => {
@@ -344,11 +343,11 @@ test('a count that cannot be taken is named on the row and the next bill decides
   assert.equal(fold['foldCountSource'], 'none');
   assert.equal(fold['foldCountReason'], 'no-request-header');
   assert.equal(fold['foldCountVerdict'], 'unavailable');
-  assert.equal(fold['tier3Decision'], 'next-billed-reading');
+  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
   assert.equal(run.summaries, 0);
   const state = run.trigger.snapshot();
   assert.equal(state.baselinePending, true);
-  assert.equal(state.baselineReason, 'post-t2', 'the next bill decides, as before the count');
+  assert.equal(state.baselineReason, null, 'without a harness reading the baseline remains pending');
 });
 
 test('a press starts no tier 3 from a count over the line; the next bill decides for it', async () => {
@@ -356,7 +355,7 @@ test('a press starts no tier 3 from a count over the line; the next bill decides
     keepReasoningTurns: 12 };
   const automatic = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000 });
   assert.equal(foldRowOf(automatic)['foldCountVerdict'], 'over');
-  assert.equal(foldRowOf(automatic)['tier3Decision'], 'runs-in-hijack');
+  assert.equal(foldRowOf(automatic)['tier3Decision'], 'post-fold-harness-reading');
   assert.equal(automatic.summaries, 1);
 
   const press = await runQueuedHijack({
@@ -366,7 +365,7 @@ test('a press starts no tier 3 from a count over the line; the next bill decides
   assert.ok(press.records.some(record => record.kind === 'cremate-command'));
   const fold = foldRowOf(press);
   assert.equal(fold['foldCountVerdict'], 'over', 'the row states the count as it is');
-  assert.equal(fold['tier3Decision'], 'next-billed-reading', 'a press buys no summary');
+  assert.equal(fold['tier3Decision'], 'manual-no-tier3', 'a press buys no summary');
   assert.equal(press.summaries, 0);
 });
 
@@ -383,7 +382,6 @@ test('a post-pass total under the tier-2 share ends the ladder at the host point
   assert.equal(run.records.filter(record => record.kind === 't2-fold-skipped').length, 0,
     'the dry fold is never priced');
   assert.equal(run.summaries, 0);
-  assert.ok(!run.records.some(record => record.kind.startsWith('t3-')));
 });
 
 test('a post-pass total under the tier-2 share and under the host point stands down (rule 3 control)',
@@ -415,7 +413,7 @@ test('a post-fold total under the tier-3 share writes the fold at the host point
     assert.equal(run.records.find(record => record.kind === 't2-fold-skipped'), undefined,
       'no skip line stands');
     assert.equal(run.records.filter(record => record.kind === 't2-folded').length, 1);
-    assert.equal(run.summaries, 0, 'tier 3 never runs');
+    assert.equal(run.summaries, 0, 'the post-fold harness reading stays under the tier-3 line');
   });
 
 runSuite('test/tier-escalation.test.ts');

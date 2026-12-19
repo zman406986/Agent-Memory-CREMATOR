@@ -922,6 +922,7 @@ function durableTierStateOf(entry: OpencodeSessionEntry): DurableTierState {
       ? null
       : { windowTokens: entry.windowTokens, model: modelKeyOf(entry.observedModel) });
   const next: { -readonly [K in keyof DurableTierState]: DurableTierState[K] } = { ...entry.tiers };
+  next.trigger = { ...entry.pruneTrigger.snapshot(), readingBasis: 'harness' };
   delete next.windowTokens;
   delete next.windowModel;
   if (stamp === null) return next;
@@ -1904,40 +1905,33 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     prefix: RequestPrefix | null = entry.lastPrefix,
   ): boolean {
     if (entry.windowTokens === null) return false;
-    const unpaired = entry.meterRowStale ? null : entry.meterRowStaleInputTokens;
-    const measured = unpaired === null && !entry.meterRowStale ? entry.meter.latest() : null;
     let local = 0;
     let contentTokens: number | null = null;
     let prefixTokens: number | null = null;
-    if (measured === null) {
-      if (snapshot !== undefined && snapshot !== null) {
-        const split = estimateRequestSplit(estimateMeter, snapshot, prefix);
-        local = split.totalTokens;
-        contentTokens = split.contentTokens;
-        prefixTokens = split.prefixTokens;
-      } else {
-        for (let i = entry.pendingEstimates.length - 1; i >= 0; i -= 1) {
-          const estimate = entry.pendingEstimates[i];
-          if (estimate !== null && estimate !== undefined) {
-            local = estimate.inputTokens;
-            break;
-          }
+    if (snapshot !== undefined && snapshot !== null) {
+      const split = estimateRequestSplit(estimateMeter, snapshot, prefix);
+      local = split.totalTokens;
+      contentTokens = split.contentTokens;
+      prefixTokens = split.prefixTokens;
+    } else {
+      for (let i = entry.pendingEstimates.length - 1; i >= 0; i -= 1) {
+        const estimate = entry.pendingEstimates[i];
+        if (estimate !== null && estimate !== undefined) {
+          local = estimate.inputTokens;
+          break;
         }
       }
     }
-    const reading = unpaired ?? measured?.inputTokens ?? local;
-    const billed = unpaired !== null || measured !== null;
+    const reading = local;
     const latch = entry.pruneTrigger.snapshot();
-    const decision = entry.pruneTrigger.observeTier(reading, { billed });
+    const decision = entry.pruneTrigger.observeTier(reading, {
+      billed: false, armFromEstimate: true,
+    });
     const crossed = decision.fired;
-    const firstHostReading = billed && latch.baselineFromEstimate === true
-      && decision.reason === 'baseline';
     journal('prune-threshold', {
       sessionId: entry.sessionId, estimatedTokens: reading,
-      barReading: measured === null && unpaired === null ? 'local-estimate' : 'host-meter',
-      ...(firstHostReading ? { firstHostReading: true } : {}),
-      estimate: measured === null && unpaired === null
-        ? (prefix === null ? 'content' : 'content+prefix') : 'host-meter',
+      barReading: 'local-estimate',
+      estimate: prefix === null ? 'content' : 'content+prefix',
       ...(contentTokens === null ? {} : { contentTokens, prefixTokens }),
       threshold: entry.pruneTrigger.threshold,
       bar: entry.pruneTrigger.threshold,
@@ -1947,6 +1941,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       window: entry.windowTokens,
       derivedFrom: entry.parametersDerivedFrom,
       crossed,
+      providerInputTokens: entry.meter.latest()?.inputTokens ?? entry.meterRowStaleInputTokens,
     });
     return crossed;
   }
@@ -2303,6 +2298,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
                 + 'settles' });
           } else {
             const wire = tierWireFields(entry.meter.latest(), entry.tiers.liveRevision);
+            const localRequestTokens = estimateRequestSplit(
+              estimateMeter, observeRequest(messages), prefix,
+            ).totalTokens;
             const queuedBeforeBoundary = entry.tiers.trigger.t2Queued;
             let observedAtLine = false;
             const outcome = await evaluateAndApplyTierBoundary({
@@ -2314,6 +2312,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               wireTokens: wire.wireTokens,
               ...(wire.wireRowStale === true ? { wireRowStale: true } : {}),
               wireLocalEstimate: entry.lastShippedLocalEstimate,
+              localRequestTokens,
               currentRevision: entry.lastShippedRevision,
               persistTiers: (next) => {
                 if (!entry.tiers.trigger.t2Queued && next.trigger.t2Queued) {
@@ -2645,7 +2644,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       shippedRevision = shipped.revision;
       entry.lastShippedRevision = shipped.revision;
       entry.lastShippedLocalEstimate = tiered === null
-        ? null : estimateMessagesTokens(messages);
+        ? null : estimateRequestSplit(estimateMeter, shipped, prefix).totalTokens;
       recordShippedNodes(entry, shipped);
       entry.pendingEstimates.push({ revision: shipped.revision,
         inputTokens: estimateRequestTokens(estimateMeter, shipped, prefix) });
@@ -2893,11 +2892,14 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const nextTiers = recordT3Summary(messages, entry.tiers, cut.cutMsgIdx, part,
       summary.text, cut.startMsgIdx);
     if (nextTiers === null) return skip('anchor-failed');
-    const afterLocal = Math.max(0,
-      estimateMessagesTokens(messages) - shadowedTokenCount + replacementTokenCount);
-    const afterScaled = Math.round(afterLocal * (nextTiers.wirePerLocal ?? 1));
+    const afterMessages = [...messages];
+    afterMessages.splice(cut.startMsgIdx, cut.cutMsgIdx - cut.startMsgIdx, replacement);
+    const afterLocal = estimateRequestSplit(
+      estimateMeter, entry.port.observe(afterMessages), entry.lastPrefix,
+    ).totalTokens;
+    const afterScaled = afterLocal;
     entry.compactionGeneration += 1;
-    entry.pruneTrigger.noteTierSpliceCompleted(afterScaled);
+    entry.pruneTrigger.noteTierSpliceCompleted(afterScaled, false);
     entry.tiers = {
       ...nextTiers, trigger: entry.pruneTrigger.snapshot(), liveRevision: null,
     };
@@ -2958,26 +2960,32 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   }
 
   async function runForcedT1Pass(
-    entry: OpencodeSessionEntry, messages: OpencodeMessage[], scale: number,
+    entry: OpencodeSessionEntry, messages: OpencodeMessage[],
     prePassReading: number, startedHostCompactionGeneration: number,
     suppressAsk = false,
   ): Promise<{ readonly ok: boolean; readonly reading: number }> {
     const sessionId = entry.sessionId;
-    const localBefore = estimateMessagesTokens(messages);
+    const localBefore = estimateRequestSplit(
+      estimateMeter, entry.port.observe(messages), entry.lastPrefix,
+    ).totalTokens;
     const finish = (
       ok: boolean, reading: number, fields: Record<string, unknown>,
     ): { readonly ok: boolean; readonly reading: number } => {
-      const removedLocalTokens = Math.max(0, localBefore - estimateMessagesTokens(messages));
+      const localAfter = estimateRequestSplit(
+        estimateMeter, entry.port.observe(messages), entry.lastPrefix,
+      ).totalTokens;
+      const removedLocalTokens = Math.max(0, localBefore - localAfter);
       journal('tier-hijack-t1', {
         sessionId, requestKind: 'compaction', reason: 'hijack-forced',
         round: entry.passRound, outcome: ok ? 'finished' : 'failed',
         postPassReading: reading,
-        removedTokens: Math.round(removedLocalTokens * scale),
+        removedTokens: removedLocalTokens,
         removedLocalTokens,
         ...fields,
       });
       return { ok, reading };
     };
+    let passFinished = false;
     try {
       if (askGrammar === undefined || options.askGenerate === undefined) {
         return finish(false, prePassReading, { code: 'no-ask-lane' });
@@ -3008,7 +3016,8 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         });
       }
       if (batch === null) {
-        return finish(true, Math.round(localBefore * scale), { asked: false });
+        passFinished = true;
+        return finish(true, localBefore, { asked: false });
       }
 
       let answers: ReadonlyMap<UnitId, WireAnswer> = new Map();
@@ -3079,11 +3088,15 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         releaseApplyGate();
         settleCompactionRearm(entry);
       }
-      return finish(true, Math.round(estimateMessagesTokens(messages) * scale), {
+      const postPassReading = estimateRequestSplit(
+        estimateMeter, entry.port.observe(messages), entry.lastPrefix,
+      ).totalTokens;
+      passFinished = true;
+      return finish(true, postPassReading, {
           asked, rows: batch.rows.length, answers: answers.size,
         });
     } finally {
-      if (entry.hostCompactionGeneration === startedHostCompactionGeneration) {
+      if (passFinished && entry.hostCompactionGeneration === startedHostCompactionGeneration) {
         entry.pruneTrigger.noteT1Completed();
         entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
         entry.persistTierState();
@@ -3186,8 +3199,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const firstHookMessageId = hostMessages !== null && hostMessages[0] !== undefined
       && typeof hostMessages[0].id === 'string' && hostMessages[0].id.length > 0
       ? hostMessages[0].id : null;
-    const localEstimate = hostMessages === null ? 0 : estimateMessagesTokens(hostMessages);
-    const scale = entry.tiers.wirePerLocal ?? 1;
+    const localEstimate = hostMessages === null ? 0 : estimateRequestSplit(
+      estimateMeter,
+      entry.port.observe(hostMessages),
+      entry.lastPrefix,
+    ).totalTokens;
     const fallback = (reason: string): 'unchanged' => {
       journal('tier-hijack-fallback', {
         sessionId, requestKind: 'compaction', reason,
@@ -3203,8 +3219,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (hostMessages === null || hostMessages.length === 0 || localEstimate <= 0) {
       return fallback('no-reading');
     }
-    if (!(scale > 0) || !Number.isFinite(scale)) return fallback('no-scale');
-    const reading = Math.round(localEstimate * scale);
+    const reading = localEstimate;
     if (!(reading > 0)) return fallback('no-reading');
 
     const messages: OpencodeMessage[] = [...hostMessages];
@@ -3243,6 +3258,36 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     }
     if (!preludeOk) return fallback('prelude-failed');
     const manualFold = entry.tiers.manualT2 === true;
+    const pass = await runForcedT1Pass(
+      entry, messages, reading, startedHostCompactionGeneration,
+      entry.stepAskFired);
+    const stopAfterFailedT1 = (): void => {
+      entry.pruneTrigger.restore({
+        ...entry.pruneTrigger.snapshot(),
+        t1Failed45: false,
+        t2Queued: false,
+        t3Pending: false,
+      });
+      entry.tiers = {
+        ...entry.tiers,
+        t2ArmUnserved: false,
+        trigger: entry.pruneTrigger.snapshot(),
+      };
+      entry.persistTierState();
+    };
+    if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
+      if (!pass.ok) stopAfterFailedT1();
+      journal('tier-hijack-fallback', {
+        sessionId, requestKind: 'compaction', reason: 'compaction-stale',
+        generation: entry.hostCompactionGeneration,
+        startedGeneration: startedHostCompactionGeneration,
+      });
+      return pass.ok ? 'pass-applied' : 'unchanged';
+    }
+    if (!pass.ok) {
+      stopAfterFailedT1();
+      return 'unchanged';
+    }
     entry.pruneTrigger.consumeT2Queue();
     entry.queueArmedThisStep = false;
     if (manualFold) {
@@ -3255,19 +3300,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       trigger: entry.pruneTrigger.snapshot(),
     };
     entry.persistTierState();
-    const pass = await runForcedT1Pass(
-      entry, messages, scale, reading, startedHostCompactionGeneration,
-      entry.stepAskFired);
-    if (entry.hostCompactionGeneration !== startedHostCompactionGeneration) {
-      journal('tier-hijack-fallback', {
-        sessionId, requestKind: 'compaction', reason: 'compaction-stale',
-        generation: entry.hostCompactionGeneration,
-        startedGeneration: startedHostCompactionGeneration,
-      });
-      return pass.ok ? 'pass-applied' : 'unchanged';
-    }
     const postPassReading = pass.reading;
-    const postPassLocalEstimate = estimateMessagesTokens(messages);
+    const postPassLocalEstimate = estimateRequestSplit(
+      estimateMeter, entry.port.observe(messages), entry.lastPrefix,
+    ).totalTokens;
     let foldOnlyReason: 'prefix-call' | 'invalid-window' | null = null;
     let foldOnlyCall: 'full' | 'prefix' | null = null;
     let tierOneSufficed = false;
@@ -3281,7 +3317,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           sessionId, requestKind: 'compaction',
           decision: 't1-sufficient', answer: 'native', call: 'full',
           reading: postPassReading, prePassReading: reading,
-          scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
+          scale: 'local',
           localEstimate: postPassLocalEstimate,
           window: windowTokens, softLine, forcedT1: true,
         });
@@ -3348,18 +3384,21 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (replacementTokenCount >= shadowedTokenCount) {
     return concludeFold('no-shrink', { shadowedTokenCount, replacementTokenCount });
     }
-    const saving = Math.round((shadowedTokenCount - replacementTokenCount) * scale);
-    const postFoldTokens = Math.max(0, postPassReading - saving);
+    const saving = shadowedTokenCount - replacementTokenCount;
+    const foldedMessages = [...messages];
+    foldedMessages.splice(cut.startMsgIdx, cut.cutMsgIdx - cut.startMsgIdx, replacement);
+    const postFoldTokens = estimateRequestSplit(
+      estimateMeter, entry.port.observe(foldedMessages), entry.lastPrefix,
+    ).totalTokens;
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     journal('tier-hijack', {
       sessionId, requestKind: 'compaction',
       decision: 'write-t2',
-      ...(manualFold && t3SoftLine !== null
-        && postFoldTokens >= t3SoftLine ? { nextDecision: 'measured-reading' } : {}),
       reading: postPassReading, prePassReading: reading,
-      scale: entry.tiers.wirePerLocal === null ? 'local' : 'wire-scaled',
+      scale: 'local',
       localEstimate: postPassLocalEstimate, window: windowTokens, softLine, t3SoftLine,
-      shadowedTokenCount, replacementTokenCount, postFoldTokens,
+      shadowedTokenCount, replacementTokenCount, quotedSaving: saving,
+      postFoldTokens, postFoldScale: 'local',
       keepID, forcedT1: true,
       ...(foldOnlyReason === null && !tierOneSufficed ? {} : {
         t1Sufficient: true,
@@ -3374,6 +3413,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     }
     entry.compactionGeneration += 1;
     entry.pruneTrigger.noteT2FoldCompleted();
+    messages.splice(0, messages.length, ...foldedMessages);
+    entry.pruneTrigger.observeTier(postFoldTokens, {
+      billed: false, armFromEstimate: true,
+    });
     entry.tiers = {
       ...nextTiers, trigger: entry.pruneTrigger.snapshot(), liveRevision: null,
     };
@@ -3386,6 +3429,15 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       summary: text,
       metadata: { keepID, racoonsTier: 'folded' },
     };
+    if (entry.pruneTrigger.tierThreePending) {
+      const summarized = await summarizeAtHijack(
+        entry, input, messages, startedHostCompactionGeneration,
+      );
+      if (!summarized) {
+        entry.tiers = { ...entry.tiers, trigger: entry.pruneTrigger.snapshot() };
+        entry.persistTierState();
+      }
+    }
     return 'answered';
   }
 

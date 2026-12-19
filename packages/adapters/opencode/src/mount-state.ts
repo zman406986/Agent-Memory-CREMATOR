@@ -83,12 +83,16 @@ export interface DurableTierSummaryRecord extends DurableTierSpanRecord {
 
 export const TIER_STATE_VERSION = 1;
 
+export interface DurableTierTriggerState extends PruneWindowTriggerState {
+  readonly readingBasis?: 'harness';
+}
+
 export interface DurableTierState {
   readonly version: 1;
   readonly headAnchor: DurableTierAnchor | null;
   readonly summaries: readonly DurableTierSummaryRecord[];
   readonly fold: DurableTierSpanRecord | null;
-  readonly trigger: PruneWindowTriggerState;
+  readonly trigger: DurableTierTriggerState;
   readonly wirePerLocal: number | null;
   readonly liveRevision: string | null;
   readonly baselineScale?: 'host' | 'local' | null;
@@ -512,7 +516,7 @@ function isBaselineReason(value: unknown): value is NonNullable<BaselineReason> 
   return typeof value === 'string' && Object.hasOwn(BASELINE_REASON_ACCEPTED, value);
 }
 
-function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
+function triggerStateOf(value: unknown): DurableTierTriggerState | null {
   if (!isRecord(value)) return null;
   const lastFireUsage = value['lastFireUsage'];
   if (lastFireUsage !== null && !isCount(lastFireUsage)) return null;
@@ -552,6 +556,8 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
     && typeof baselineFromCompaction !== 'boolean') return null;
   const t3Pending = value['t3Pending'];
   if (t3Pending !== undefined && typeof t3Pending !== 'boolean') return null;
+  const readingBasis = value['readingBasis'];
+  if (readingBasis !== undefined && readingBasis !== 'harness') return null;
   return {
     lastFireUsage,
     belowSinceFire,
@@ -569,6 +575,7 @@ function triggerStateOf(value: unknown): PruneWindowTriggerState | null {
     ...(baselineOverPassLine === true ? { baselineOverPassLine: true } : {}),
     ...(baselineFromCompaction === true ? { baselineFromCompaction: true } : {}),
     ...(t3Pending === true ? { t3Pending: true } : {}),
+    ...(readingBasis === 'harness' ? { readingBasis } : {}),
   };
 }
 
@@ -672,6 +679,33 @@ function tierStateOf(value: unknown): DurableTierState | null {
   const rawBaselineScale = value['baselineScale'];
   const baselineScale = rawBaselineScale === 'host' || rawBaselineScale === 'local'
     ? rawBaselineScale : null;
+  const providerBaseline = trigger.readingBasis === undefined
+    && (baselineScale === 'host' || (baselineScale === null && wirePerLocal !== null));
+  const normalizedTrigger: DurableTierTriggerState = (() => {
+    if (!providerBaseline) return trigger;
+    const {
+      baselineFromEstimate: _baselineFromEstimate,
+      baselineOverPassLine: _baselineOverPassLine,
+      baselineReason: _baselineReason,
+      rebuildBaseline: _rebuildBaseline,
+      t1Failed45: _t1Failed45,
+      t2Queued: _t2Queued,
+      t3Pending: _t3Pending,
+      ...withoutProviderBaseline
+    } = trigger;
+    return {
+      ...withoutProviderBaseline,
+      lastFireUsage: null,
+      belowSinceFire: false,
+      baselinePending: true,
+      baselineReason: 'cold',
+      t1Failed45: false,
+      t2Queued: false,
+      t3Pending: false,
+      rebuildBaseline: false,
+      baselineFromCompaction: true,
+    };
+  })();
   const rawWindowTokens = value['windowTokens'];
   const windowTokens = isCount(rawWindowTokens) && rawWindowTokens > 0
     ? rawWindowTokens : undefined;
@@ -683,13 +717,13 @@ function tierStateOf(value: unknown): DurableTierState | null {
     headAnchor,
     summaries,
     fold,
-    trigger,
-    wirePerLocal,
-    liveRevision,
-    baselineScale,
+    trigger: normalizedTrigger,
+    wirePerLocal: null,
+    liveRevision: null,
+    baselineScale: providerBaseline ? null : baselineScale,
     ...(windowTokens === undefined ? {} : { windowTokens }),
     ...(windowModel === undefined ? {} : { windowModel }),
-    ...(t2ArmUnserved === undefined ? {} : { t2ArmUnserved }),
+    ...(providerBaseline || t2ArmUnserved === undefined ? {} : { t2ArmUnserved }),
     ...(rawManualT2 === true ? { manualT2: true } : {}),
   };
 }

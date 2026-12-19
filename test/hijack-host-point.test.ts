@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runSuite, test } from './support/cases.mjs';
-import { createRacoonsPlugin, pointReadingOf, resolveSessionStorage } from '../src/plugin.js';
+import { createRacoonsPlugin, resolveSessionStorage } from '../src/plugin.js';
 import type { RacoonsJournalRecord } from '../src/plugin.js';
 import { createDshHost } from './support/dsh-hijack-host.js';
 import type { CaseContext, Host, RealSession, Row } from './support/dsh-hijack-host.js';
@@ -42,6 +42,11 @@ const PLUGIN_CONFIG = {
 
 const HOST_WINDOW = { ...PLUGIN_CONFIG, contextWindowTokens: null };
 
+interface SeedOptions {
+  readonly inputTokens?: number;
+  readonly notes?: string;
+}
+
 async function hostOf(t: CaseContext, pruner = true, preset = false): Promise<Host | null> {
   return createDshHost(t, { provider: PROVIDER, pruner, preset,
     modelWindow: async () => {
@@ -69,7 +74,7 @@ function step(live: RealSession, turn: number, stepNumber: number, usage: Row, r
   live.append('step/end', at);
 }
 
-function seed(live: RealSession, preset = false): void {
+function seed(live: RealSession, preset = false, options: SeedOptions = {}): void {
   live.append('request/context', { provider: PROVIDER, model: MODEL, contextWindow: preset ? 400_000 : WINDOW });
   live.append('turn/start', { turn: 1 });
   live.append('step/start', { turn: 1, step: 1 });
@@ -80,8 +85,9 @@ function seed(live: RealSession, preset = false): void {
   live.append('user/message', { role: 'user', id: randomUUID(), source: { kind: 'user' },
     content: [{ type: 'text', text: 'Read the file.' }] }, { surfaceOp: 'append' });
   live.append('user/message', { role: 'user', id: randomUUID(), source: { kind: 'user' },
-    content: [{ type: 'text', text: 'Earlier notes. '.repeat(2_000) }] }, { surfaceOp: 'append' });
-  const inputTokens = preset ? 70_000 : 397_400;
+    content: [{ type: 'text', text: options.notes ?? 'Earlier notes. '.repeat(2_000) }] },
+  { surfaceOp: 'append' });
+  const inputTokens = options.inputTokens ?? (preset ? 70_000 : 397_400);
   step(live, 1, 1, { inputTokens, outputTokens: 200, totalTokens: inputTokens + 200, cacheReadTokens: 0 },
     preset ? 'small' : OVERSIZED, preset ? 256_000 : undefined);
   if (!preset) live.append('step/start', { turn: 1, step: 2 });
@@ -129,13 +135,14 @@ async function mountProduct(t: CaseContext, host: Host, home: string,
 async function withHost(t: CaseContext, body: (host: Host, journal: Row[], home: string) => Promise<void>,
   product = true, prepare?: (host: Host, home: string) => void,
   config: Row = PLUGIN_CONFIG,
-  pruner: 'present' | 'late' | 'absent' = 'present', preset = false): Promise<void> {
+  pruner: 'present' | 'late' | 'absent' = 'present', preset = false,
+  seedOptions: SeedOptions = {}): Promise<void> {
   routeHasWindow = true;
   answerAfterMs = 0;
   const host = await hostOf(t, pruner === 'present', preset);
   if (host === null) return;
   const { home } = host;
-  seed(host.live, preset);
+  seed(host.live, preset, seedOptions);
   prepare?.(host, home);
   const journal = product ? await mountProduct(t, host, home, config) : [];
   await body(host, journal, home);
@@ -161,14 +168,19 @@ test('the preset host point takes the jump before native compaction', async (t) 
     assert.equal(prune?.['source'], 'host');
     assert.equal(prune?.['thresholdTokens'], 78_464);
     assert.ok(host.meter() < 78_464);
-    assert.deepEqual(typesBetween(host.live, from), ['compaction/prune', 'tool/result']);
+    assert.deepEqual(typesBetween(host.live, from), [
+      'compaction/prune', 'tool/result', 'command/run', 'command/done',
+    ]);
     host.live.append('step/start', { turn: 1, step: 3 });
     step(host.live, 1, 3,
       { inputTokens: 79_000, outputTokens: 1_000, totalTokens: 80_000, cacheReadTokens: 0 },
       'small', 256_000);
     assert.ok(host.meter() >= 78_464 && host.meter() < 100_000);
     await preStep(host, 1, 4);
-    assert.equal(kinds(journal, 'tier-hijack').length, 1);
+    assert.equal(kinds(journal, 'tier-hijack').length, 2,
+      'each qualifying host point starts its own forced tier-1 chain');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 2,
+      'each qualifying host point attempts tier 1');
     const t1 = journal.findIndex(row => row['kind'] === 'tier-hijack-t1');
     const native = journal.findIndex(row => row['kind'] === 'native-compaction');
     assert.ok(t1 >= 0 && (native === -1 || t1 < native), 'tier 1 ran before any native compaction');
@@ -215,25 +227,54 @@ test('a model whose automatic cremate is off stands the whole chain out at the h
         "the host's own compaction ran on the boundary the chain stood out");
     }, true, undefined, config);
   });
-test('the product mounts its probe on the host meter: the reading over the point is host scale', async (t) => {
-  await withHost(t, async (host) => {
+test('the host meter crosses its point when fixed context exceeds low provider usage', async (t) => {
+  await withHost(t, async (host, journal) => {
     const reading = host.meter();
-    assert.ok(reading >= POINT, `the seeded reading ${reading} is at or over the point ${POINT}`);
+    let billedPromptTokens: number | null = null;
+    for (let seq = 0; seq < host.live.seq; seq += 1) {
+      const event = host.live.eventAt(seq);
+      const usage = event?.['data']?.['usage'];
+      if (event?.['type'] === 'assistant/message' && typeof usage?.['inputTokens'] === 'number') {
+        billedPromptTokens = usage['inputTokens'];
+      }
+    }
+    assert.ok(billedPromptTokens !== null, 'the seed records provider usage');
+    assert.equal(billedPromptTokens, 20_000, 'the provider usage row stays below the host point');
+    assert.ok(reading >= 78_464 && reading > billedPromptTokens,
+      `the DSH meter reading ${reading} crosses the host point above billed prompt ${billedPromptTokens}`);
+    const tokenMeter = host.ctx.get('tokenMeter') as Row;
+    const measurement = (tokenMeter['measure'] as (session: unknown, header?: unknown) => Row)(
+      host.live, (host.live as unknown as { requestHeader(): unknown }).requestHeader());
+    assert.equal(measurement['baseline']?.['kind'], 'estimated',
+      'the fixed transcript supplies the reading because usage is below its estimate');
+    await preStep(host, 1, 2);
+    await preStep(host, 1, 3);
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      'the host point starts the hijack with low provider usage');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1,
+      'the host point attempts tier 1 using the DSH reading');
+  }, true, undefined, HOST_WINDOW, 'absent', true, {
+    inputTokens: 20_000,
+    notes: 'Earlier notes. '.repeat(24_000),
   });
 });
 
-test('the boundary before the request: the product prunes the oversized result and stands down under the point', async (t) => {
+test('the boundary before the request keeps the host point after trimming and attempts tier 1', async (t) => {
   await withHost(t, async (host, journal) => {
     const before = host.meter();
     const seq = host.live.seq;
     await preStep(host, 1, 2);
     const prune = kinds(journal, 'tier-hijack-prune');
     assert.equal(prune.length, 1, `one prune row: before ${before}, after ${host.meter()}, rows ${typesBetween(host.live, seq).join(',')}, journal ${journal.map((row) => String(row['kind'])).join(',')}`);
-    assert.equal(prune[0]?.['decision'], 'stand-down');
+    assert.equal(prune[0]?.['decision'], 'proceed');
     assert.equal(prune[0]?.['source'], 'host');
+    assert.equal(prune[0]?.['reason'], 'host-point-reached-before-trim');
     assert.ok(Number(prune[0]?.['reading']) < POINT, 'the re-measured depth is under the point');
-    assert.equal(kinds(journal, 'tier-hijack').length, 0, 'no chain row: the chain did not start');
-    assert.deepEqual(typesBetween(host.live, seq), ['compaction/prune', 'tool/result']);
+    assert.equal(kinds(journal, 'tier-hijack').length, 1, 'the chain reached its forced tier-1 decision');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1, 'the forced tier-1 pass was attempted');
+    assert.deepEqual(typesBetween(host.live, seq), [
+      'compaction/prune', 'tool/result', 'command/run', 'command/done',
+    ]);
     assert.ok(before >= POINT);
   });
 });
@@ -246,12 +287,15 @@ test('a pruner published after the mount is used at the qualifying hijack', asyn
     const prune = kinds(journal, 'tier-hijack-prune');
     assert.equal(prune.length, 1,
       `one host prune row: before ${before}, after ${host.meter()}, journal ${journal.map((row) => String(row['kind'])).join(',')}`);
-    assert.equal(prune[0]?.['decision'], 'stand-down',
-      'the late pruner lowered the reading below the host point');
+    assert.equal(prune[0]?.['decision'], 'proceed',
+      'the pre-trim host point remains qualifying after the late pruner runs');
     assert.equal(prune[0]?.['source'], 'host', 'the row names the host pruner');
+    assert.equal(prune[0]?.['reason'], 'host-point-reached-before-trim');
     assert.ok(Number(prune[0]?.['reading']) < POINT, 'the re-measured depth is under the point');
-    assert.equal(kinds(journal, 'tier-hijack').length, 0,
-      'no tier 2 or tier 3 work followed the host prune');
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      'the retained host point starts the hijack');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1,
+      'the retained host point attempts forced tier 1');
   }, true, undefined, PLUGIN_CONFIG, 'late');
 });
 
@@ -274,11 +318,13 @@ test('the next boundary: prompt plus output over the point starts the chain befo
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point ${POINT}`);
     const seq = host.live.seq;
     await preStep(host, 1, 3);
-    assert.equal(kinds(journal, 'tier-hijack').length, 1, 'the chain started: its row stands');
+    assert.equal(kinds(journal, 'tier-hijack').length, 2,
+      'the second qualifying boundary started another chain');
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
     const rows = typesBetween(host.live, seq);
     assert.notEqual(rows[0], 'compaction/start', `rows after the chain: ${rows.join(',')}`);
-    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1, 'the forced tier-1 pass ran');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 2,
+      'each qualifying boundary ran a forced tier-1 pass');
   });
 });
 
@@ -309,7 +355,8 @@ test('a due host point the gate refuses is named: a typed manual request writes 
     assert.equal(off.length, 1, `one row names the refusal: ${JSON.stringify(journal.filter((row) => row['kind'] === 'tier-hijack-off')).slice(0, 500)}`);
     assert.equal(off[0]?.['reason'], 'manual-request');
     assert.equal(off[0]?.['source'], 'host');
-    assert.equal(kinds(journal, 'tier-hijack').length, 0, 'the chain did not start');
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      'the manual gate refused the second boundary after the earlier chain');
     assert.ok(typesBetween(host.live, seq).includes('compaction/start'),
       'the host compacted on the pre-step the gate refused');
   });
@@ -329,13 +376,25 @@ test('an automatic tier-1 pass that ends over the line does not silence the chai
     host.live.append('step/start', { turn: 1, step: 5 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
+    const beforeHijack = journal.length;
     await preStep(host, 1, 5);
-    assert.equal(kinds(journal, 'tier-hijack').length, 1, `the chain started after the pass: reading ${reading}, after the pass ${afterPass}, all ${journal.map((row) => String(row['kind'])).join(',')}`);
+    assert.equal(kinds(journal, 'tier-hijack').length, 2,
+      `the second chain started after the pass: reading ${reading}, after the pass ${afterPass}, all ${journal.map((row) => String(row['kind'])).join(',')}`);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
-    const held = journal.findIndex((row) => row['kind'] === 'prune-threshold'
-      && row['t1Failed45'] === true && row['t2Queued'] === true);
+    const hijackRows = journal.slice(beforeHijack);
+    const forcedPass = kinds(hijackRows, 'tier-hijack-t1').at(-1);
+    assert.ok(forcedPass !== undefined, 'the host point attempted a forced tier-1 pass');
+    assert.equal(forcedPass?.['outcome'], 'failed',
+      `the forced tier-1 pass failed: ${String(forcedPass?.['outcome'])}`);
+    assert.equal(kinds(hijackRows, 'tier-hijack').at(-1)?.['decision'], 't1-failed');
+    assert.equal(kinds(hijackRows, 'tier-hijack')
+      .some(row => row['tier'] === 't2' || row['tier'] === 't3'), false,
+    'no tier-2 or tier-3 decision followed the failed tier-1 pass');
+    assert.equal(hijackRows.some(row => ['t2-folded', 't2-fold-skipped', 't3-compact-ask',
+      't3-summary-skipped', 't3-summarized'].includes(String(row['kind']))), false,
+    'no tier-2 fold or tier-3 summary ran');
     const chain = journal.findIndex((row) => row['kind'] === 'tier-hijack');
-    assert.ok(held >= 0 && held < chain, `a pass ended over the line before the chain: held ${held}, chain ${chain}`);
+    assert.ok(chain >= 0, 'the failed forced pass is journaled at the host point');
   });
 });
 
@@ -456,15 +515,6 @@ test('the default plugin writes its journal into the session folder', async (t) 
   assert.ok(mountRows.some((row) => row['kind'] === 'mounted'), 'the mount line is in the mount journal');
   assert.ok(mountRows.every((row) => typeof row['sessionId'] !== 'string'),
     'no session row is in the mount journal');
-});
-
-test('the point is priced from the surface the host is about to send', () => {
-  assert.equal(pointReadingOf(398_865, 2_380, 164_537), 401_245,
-    'the billed prompt plus the output that request produced');
-  assert.equal(pointReadingOf(null, 2_380, 164_537), 164_537,
-    'a local estimate already describes the live surface, output included');
-  assert.equal(pointReadingOf(398_865, null, 164_537), 398_865,
-    'no output row yet: the billed prompt is all there is');
 });
 
 runSuite(import.meta.url);

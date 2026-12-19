@@ -568,8 +568,12 @@ test('a served press folds under the tier-2 line', async () => {
     assert.equal(hijack['decision'], 'write-t2',
       'a press folds whatever the fold can fold, whatever the line says');
     assert.equal(lines.of('t2-fold-skipped').length, 0, 'no dry miss is named');
-    assert.equal(lines.of('t3-summary-skipped').length + lines.of('t3-summarized').length,
-      0, 'a written fold buys no model call');
+    assert.equal(lines.of('t3-summary-skipped').length, 1,
+      'the post-fold local reading starts T3, whose empty reply is skipped');
+    assert.equal(lines.of('t3-summary-skipped').at(-1)?.['reason'], 'prefix-unconfirmed',
+      'the generate reply does not confirm the T3 prefix');
+    assert.equal(lines.of('t3-summarized').length, 0,
+      'the empty reply does not write a summary');
     const entry = mount.sessions.get(id);
     assert.notEqual(entry?.tiers.fold, undefined, 'the fold is recorded on the tier state');
     assert.equal(entry?.tiers.fold?.text.length !== 0, true, 'and carries the fold text');
@@ -603,8 +607,8 @@ test('a press writes a fold the tier-3 share would escalate', async () => {
       'a press writes the fold the tier-3 share would escalate');
     assert.equal('escalation' in hijack, false,
       'a written fold names no escalation: the rung is read off the fold\'s reading');
-    assert.equal(hijack['nextDecision'], 'measured-reading',
-      'the row says the measured reading decides tier 3 next');
+    assert.equal('nextDecision' in hijack, false,
+      'the row leaves the next tier to the post-fold reading');
     assert.equal(lines.of('t2-fold-skipped').length, 0, 'no dry miss is named');
     assert.equal(lines.of('t3-summary-skipped').length + lines.of('t3-summarized').length,
       0, 'a written fold starts no tier 3');

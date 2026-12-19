@@ -65,7 +65,7 @@ export interface RunTieredBoundaryInput {
   readonly firstHostReading?: boolean;
   readonly hostPointTokens?: number | null;
   readonly readingScale?: 'host' | 'local';
-  readonly readingSource?: 'local-estimate' | 'host-probe' | 'host-billed-prompt';
+  readonly readingSource?: 'local-estimate' | 'host-probe';
   readonly target: ResolvedRacoonsStorage | undefined;
   readonly journal: MountJournal;
 }
@@ -132,6 +132,7 @@ export interface HijackOutcome {
   readonly tier: 't2' | 't3' | null;
   readonly spliced: boolean;
   readonly estimate: ContentEstimate;
+  readonly t1Failed?: boolean;
   readonly manual?: ManualT2Report;
 }
 
@@ -228,7 +229,7 @@ export interface FoldCountRow {
   readonly foldCountLine: number | null;
   readonly foldCountBand: number | null;
   readonly foldCountVerdict: FoldedChatVerdict | 'unavailable' | 'no-line';
-  readonly tier3Decision: 'runs-in-hijack' | 'next-billed-reading';
+  readonly tier3Decision: 'post-fold-harness-reading' | 'manual-no-tier3';
   readonly hostCount: number | null;
   readonly hostCountSource: 'host' | 'fallback' | 'not-found' | 'threw' | 'not-asked';
   readonly hostCountReason?: string;
@@ -271,8 +272,8 @@ async function foldCountRowOf(
     foldCountLine: tierLine,
     foldCountBand: judged?.band ?? null,
     foldCountVerdict,
-    tier3Decision: countDecidesTier3 && foldCountVerdict === 'over'
-      ? 'runs-in-hijack' : 'next-billed-reading',
+    tier3Decision: countDecidesTier3
+      ? 'post-fold-harness-reading' : 'manual-no-tier3',
     hostCount,
     hostCountSource,
     ...(hostCountReason === undefined ? {} : { hostCountReason }),
@@ -528,7 +529,7 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
 
   const latch = entry.pruneTrigger.snapshot();
   const readingScale: 'host' | 'local' = input.readingScale
-    ?? (entry.billedPromptTokens === null ? 'local' : 'host');
+    ?? 'local';
   const decision: TierDecision = reading === null
     ? { fired: false, tier: null, reason: 'stood-down' }
     : entry.pruneTrigger.observeTier(reading, { billed: readingScale === 'host' });
@@ -548,8 +549,7 @@ export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<
     contentTokens: estimate.contentTokens,
     prefixTokens: estimate.prefixTokens,
     estimate: prefix === null ? 'content' : 'content+prefix',
-    barReading: input.readingSource ?? (readingScale === 'local' ? 'local-estimate'
-      : entry.billedPromptTokens === null ? 'host-probe' : 'host-billed-prompt'),
+    barReading: input.readingSource ?? (readingScale === 'local' ? 'local-estimate' : 'host-probe'),
     threshold: entry.pruneTrigger.threshold,
     window: entry.windowTokens,
     windowSource,
@@ -617,12 +617,18 @@ interface SpliceFinishInput {
   readonly journal: MountJournal;
   readonly syncPass: RunHijackPointInput['syncPass'];
   readonly measureRequest: RunHijackPointInput['measureRequest'];
+  readonly probeHostCount?: RunHijackPointInput['probeHostCount'];
+}
+
+interface SpliceFinishOutcome {
+  readonly estimate: ContentEstimate;
+  readonly reading: number;
+  readonly scale: 'host' | 'local';
 }
 
 async function finishHijackSplice(input: SpliceFinishInput,
   applied: Extract<TieredApplyResult, { readonly applied: true }>,
-  tier: 't2' | 't3',
-  reading: number, readingScale: 'host' | 'local'): Promise<ContentEstimate> {
+  tier: 't2' | 't3'): Promise<SpliceFinishOutcome> {
   const { session, entry, prefix, target, journal, syncPass, measureRequest } = input;
   entry.billedPromptTokens = null;
 
@@ -642,21 +648,31 @@ async function finishHijackSplice(input: SpliceFinishInput,
     postEstimate = measureRequest(entry, await entry.port.snapshot(), prefix);
   } catch {
   }
-  if (readingScale === 'host') entry.hostReadingSeen = true;
-  const saved = applied.shadowedTokenCount - applied.replacementTokenCount;
-  const postTokens = Math.max(0, Math.round(reading - saved));
+  let postReading = postEstimate.totalTokens;
+  let postScale: 'host' | 'local' = 'local';
+  if (input.probeHostCount !== undefined) {
+    try {
+      const measured = await input.probeHostCount(postEstimate.totalTokens);
+      if (measured.found && measured.source === 'host') {
+        postReading = measured.reading;
+        postScale = 'host';
+      }
+    } catch { }
+  }
+  if (postScale === 'host') entry.hostReadingSeen = true;
+  const postTokens = postReading;
   if (tier === 't2') {
     entry.pruneTrigger.noteT2FoldCompleted();
   } else {
-    const stored = entry.pruneTrigger.noteTierSpliceCompleted(postTokens);
-    if (stored) entry.latchBaselineScale = readingScale;
+    const stored = entry.pruneTrigger.noteTierSpliceCompleted(postTokens, postScale === 'host');
+    if (stored) entry.latchBaselineScale = postScale;
   }
   if (tier === 't3') {
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     if (t3SoftLine !== null && postTokens >= t3SoftLine) {
       entry.t3RetainedPrefixAboveHostPoint = true;
       entry.t3ArmWindowTokens = entry.windowTokens;
-      entry.pruneTrigger.noteT3ResultOverShare(postTokens);
+      entry.pruneTrigger.noteT3ResultOverShare(postTokens, postScale === 'host');
     }
   }
   if (target !== undefined) {
@@ -668,7 +684,7 @@ async function finishHijackSplice(input: SpliceFinishInput,
       storedTriggerOf(entry),
     );
   }
-  return postEstimate;
+  return { estimate: postEstimate, reading: postReading, scale: postScale };
 }
 
 export function retainedPrefixArmApplies(
@@ -721,18 +737,37 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
           softLine: null, t3SoftLine: null,
           written: false, reason: 'no-soft-line', tier3: null } };
     }
-    return { tier: null, spliced: false, estimate };
+    return { tier: null, spliced: false, estimate, t1Failed: true };
   }
   const t3SoftLine = entry.pruneTrigger.t3SoftLine;
 
-  const billedRowBeforePass = entry.billedPromptTokens !== null;
   const forced = input.runForcedT1 === undefined ? null : await input.runForcedT1();
+  const forcedFailed = forced !== null && !forced.ok;
+  const priorT1Unfinished = forced === null && input.t1PassFinished === false;
+  if (forcedFailed || priorT1Unfinished) {
+    entry.pruneTrigger.noteForcedT1Failed();
+    if (target !== undefined) {
+      writePruneRound(target, entry.pruneRounds, journal, sessionId,
+        storedTriggerOf(entry));
+    }
+    journal(manual === undefined ? 'tier-hijack' : 'cremate-command', {
+      sessionId, turn, step, tier: 't1', source,
+      reading: prePassReading, threshold: thresholdTokens, window: windowTokens,
+      ...(gateReading === undefined ? {} : { gateReading }),
+      decision: 't1-failed',
+      reason: forcedFailed ? 'the forced tier-1 pass did not finish'
+        : 'the tier-1 pass did not finish',
+      forcedT1: forcedFailed,
+      ...(manual === undefined ? {} : { item: manual.label, queued }),
+    });
+    return { tier: null, spliced: false, estimate, t1Failed: true };
+  }
   const postPassReading = forced !== null && forced.ok && forced.reading !== null
     ? forced.reading : null;
   const reading = postPassReading ?? prePassReading;
   const readingScale: 'host' | 'local' = postPassReading !== null
     ? (forced?.source === 'host' ? 'host' : 'local')
-    : (input.hijack.source === 'host' || billedRowBeforePass ? 'host' : 'local');
+    : input.hijack.source === 'host' ? 'host' : 'local';
 
   const t1Finished = forced !== null
     ? forced.ok && postPassReading !== null
@@ -826,14 +861,13 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     });
     if (applied.applied) {
-      const postEstimate = await finishHijackSplice(input, applied, 't3',
-        t3Reading, t3Scale);
+      const finished = await finishHijackSplice(input, applied, 't3');
       const summary = written === null || applied.chatCount === null ? written
         : { ...written,
             wholeChatTokens: applied.chatCount.tokens,
             wholeChatTokensSource: applied.chatCount.source,
             savedTokens: applied.shadowedTokenCount - applied.replacementTokenCount };
-      return { tier: 't3', spliced: true, estimate: postEstimate,
+      return { tier: 't3', spliced: true, estimate: finished.estimate,
         ...(summary === null ? {} : { manual: summary }) };
     }
     if (target !== undefined) {
@@ -873,20 +907,17 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(probeHost === undefined ? {} : { probeHostCount: probeHost }),
     });
     if (applied.applied) {
-      const postEstimate = await finishHijackSplice(input, applied, 't2',
-        reading, readingScale);
-      const foldCount = applied.foldCount;
-      if (foldCount !== null && foldCount.tier3Decision === 'runs-in-hijack') {
+      const finished = await finishHijackSplice(input, applied, 't2');
+      if (automatic && t3SoftLine !== null && finished.reading >= t3SoftLine) {
         journal('tier-hijack', {
-          sessionId, turn, step, tier: 't3', source: 'local',
-          reading: foldCount.foldCount, softLine, t3SoftLine,
-          foldCountBand: foldCount.foldCountBand,
+          sessionId, turn, step, tier: 't3', source: finished.scale,
+          reading: finished.reading, softLine, t3SoftLine,
           decision: 'run-t3',
-          reason: 'fold-count-over-line',
+          reason: 'post-fold-harness-reading',
         });
-        return runTierThree(foldCount.foldCount ?? reading, 'local', null, null, postEstimate);
+        return runTierThree(finished.reading, finished.scale, null, null, finished.estimate);
       }
-      return { tier: 't2', spliced: true, estimate: postEstimate,
+      return { tier: 't2', spliced: true, estimate: finished.estimate,
         ...(report === null ? {} : { manual: report }) };
     }
     if (report !== null) {
@@ -960,8 +991,8 @@ export async function runQueuedTierThree(input: RunTierThreeInput): Promise<Hija
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
   if (applied.applied) {
-    const postEstimate = await finishHijackSplice(input, applied, 't3', reading, readingScale);
-    return { tier: 't3', spliced: true, estimate: postEstimate };
+    const finished = await finishHijackSplice(input, applied, 't3');
+    return { tier: 't3', spliced: true, estimate: finished.estimate };
   }
   if (target !== undefined) {
     writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));

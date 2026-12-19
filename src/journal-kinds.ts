@@ -25,6 +25,7 @@ export const CREMATOR_JOURNAL_KINDS = [
   'rebuild-engine-row-backfilled', 'rebuild-engine-row-backfill-failed',
   'prune-round-error', 'prune-round-resumed',
   'prune-trigger-resumed',
+  'prune-trigger-rebased',
   'prune-apply', 'prune-apply-error', 'prune-apply-skipped',
   'native-compaction',
   'usage-reconciled', 'usage-missing',

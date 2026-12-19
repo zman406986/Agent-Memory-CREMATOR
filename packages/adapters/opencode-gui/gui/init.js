@@ -9,6 +9,8 @@ const menu = require("./session-menu.js");
 const STORE = "cremator-status";
 const POLICY_STORE = "cremator-policy";
 const EVENT_PREFIX = `rpc.${panel.RPC_ID}.`;
+const DEFAULT_T1_TOKENS = 100_000;
+const DEFAULT_T1_PERCENT = 50;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -137,7 +139,16 @@ module.exports = plugin.defineWindow((ctx) => {
   function step(sessionId, tier, delta) {
     const view = views.Get().byKey[sessionId] ?? null;
     if (view === null) return undefined;
-    const current = view.storedPercent?.[tier] ?? view.effectivePercent?.[tier];
+    const windowTokens = view.windowTokens;
+    const defaultPercent = view.defaultPercent?.[tier]
+      ?? (tier === "t1"
+        ? typeof windowTokens === "number" && Number.isFinite(windowTokens) && windowTokens > 0
+          ? menu.clamp(Math.round((view.t1BarTokens ?? DEFAULT_T1_TOKENS) / windowTokens * 100))
+          : DEFAULT_T1_PERCENT
+        : undefined);
+    const current = view.storedPercent?.[tier]
+      ?? view.effectivePercent?.[tier]
+      ?? defaultPercent;
     if (typeof current !== "number") return undefined;
     return set(sessionId, { [`${tier}Percent`]: menu.clamp(current + delta) });
   }

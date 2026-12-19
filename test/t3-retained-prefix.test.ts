@@ -162,14 +162,14 @@ async function issue1174CCase(): Promise<void> {
       'the folded chat counts every kept row at its density');
     assert.equal(fold['foldCountVerdict'], 'over',
       'the count is over the 160,001 line by more than the 16,000 band');
-    assert.equal(fold['tier3Decision'], 'runs-in-hijack',
-      'the count buys the tier 3 in the same hijack');
-    assert.equal(hijack[1]?.['reading'], 729_818,
-      'the tier-3 hijack reads the count, not the priced projection');
+    assert.equal(fold['tier3Decision'], 'post-fold-harness-reading',
+      'the changed harness reading decides whether tier 3 runs');
+    assert.equal(hijack[1]?.['reading'], 190_000,
+      'the tier-3 hijack reads the host meter after the fold');
     assert.equal(hijack[1]?.['decision'], 'run-t3',
-      `the counted folded chat decides tier 3 (journal: ${trace()})`);
-    assert.equal(hijack[1]?.['reason'], 'fold-count-over-line',
-      'the row names the count as the reason');
+      `the measured post-fold host reading decides tier 3 (journal: ${trace()})`);
+    assert.equal(hijack[1]?.['reason'], 'post-fold-harness-reading',
+      'the row names the measured post-fold reading as the reason');
     const t3 = beforeBase.filter(record => record.kind === 't3-summarized').at(-1);
     assert.ok(t3 !== undefined,
       `tier 3 replaces the fold node the fold left (journal: ${trace()})`);
@@ -235,7 +235,7 @@ async function issue1174CCase(): Promise<void> {
     assert.ok(triggerAtBase != null && crematedAtBase != null);
     assert.equal(triggerAtBase.lastFireUsage, post,
       `the splice's baseline is the measured post reading (${String(post)} tokens)`);
-    assert.equal(triggerAtBase.scale, 'local', 'the count reading is local scale');
+    assert.equal(triggerAtBase.scale, 'host', 'the host reading remains host scale');
     assert.equal(triggerAtBase.baselinePending, false, 'the splice publishes a baseline');
     assert.ok(crematedAtBase.t3.shadowed > 0 && crematedAtBase.t3.replacement > 0,
       'the cremated T3 sums are published');

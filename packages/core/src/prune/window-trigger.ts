@@ -685,10 +685,10 @@ export class PruneWindowTrigger {
     this.notePassCompleted();
   }
 
-  noteTierSpliceCompleted(postSpliceTokens: number): boolean {
+  noteTierSpliceCompleted(postSpliceTokens: number, billed = true): boolean {
     const bar = this.threshold;
     if (bar === null || !validReading(postSpliceTokens)) return false;
-    this.noteBaselineAt(postSpliceTokens);
+    this.noteBaselineAt(postSpliceTokens, billed);
     this.belowSinceFire = false;
     this.rebuildBaseline = true;
     this.baselinePending = false;
@@ -724,6 +724,13 @@ export class PruneWindowTrigger {
     this.baselineReason = null;
   }
 
+  noteForcedT1Failed(): void {
+    this.t1Failed45 = false;
+    this.t2Queued = false;
+    this.t3Pending = false;
+    this.baselineReason = null;
+  }
+
   notePassSkipped(): void {
     if (this.threshold === null) return;
     this.lastFireUsage = null;
@@ -739,10 +746,10 @@ export class PruneWindowTrigger {
     this.resetLadder();
   }
 
-  noteT3ResultOverShare(postSpliceTokens: number): boolean {
+  noteT3ResultOverShare(postSpliceTokens: number, billed = true): boolean {
     if (this.threshold === null || !validReading(postSpliceTokens)) return false;
     this.resetLadder();
-    this.noteBaselineAt(postSpliceTokens);
+    this.noteBaselineAt(postSpliceTokens, billed);
     this.rebuildBaseline = true;
     return true;
   }

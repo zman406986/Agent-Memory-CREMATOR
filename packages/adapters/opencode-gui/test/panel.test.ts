@@ -104,4 +104,29 @@ test('a tier step and a cremate from the menu reach the server with the field na
   assert.deepEqual(toasts, [{ title: 'CREMATOR', description: 'Cremation asked 1 row(s); removals apply at the next step.', variant: 'success' }]);
 });
 
+test('an unset tier step uses the policy default for both directions', async () => {
+  const pressUnset = async (key: string, expected: number, windowTokens: number | null = 200_000) => {
+    const { pills, calls, views } = loadPanel({ ok: true });
+    views.byKey.s1 = { ok: true, tiered: true,
+      ...(windowTokens === null ? {} : { windowTokens }) };
+    const nodes: Spec[] = [];
+    const walk = (node: unknown) => {
+      if (node === null || typeof node !== 'object') return;
+      nodes.push(node as Spec);
+      for (const child of (node as Spec).children ?? []) walk(child);
+    };
+    walk(pills[0]?.renderMenu({}, { sessionId: 's1', directory: root }));
+    const button = nodes.find((node) => node.props?.key === key);
+    await button?.props?.onPress();
+    assert.deepEqual(calls, [
+      ['cremator-opencode', 'policy.get', { sessionID: 's1' }],
+      ['cremator-opencode', 'policy.set', { sessionID: 's1', t1Percent: expected }],
+    ]);
+  };
+
+  await pressUnset('t1-up', 55);
+  await pressUnset('t1-down', 45);
+  await pressUnset('t1-up', 55, null);
+});
+
 runSuite('packages/adapters/opencode-gui/test/panel.test.ts');
