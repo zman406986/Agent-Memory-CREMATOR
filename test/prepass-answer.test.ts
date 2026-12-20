@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
 import type { DshLlmChunk, DshLlmService, DshLlmStreamOptions } from '../src/plugin.js';
@@ -10,18 +9,18 @@ import type { JournalLine } from './support/fake-session.js';
 import { ESTIMATE_MESSAGE, ROUTE, fakeSession, oversizedBody, step, text }
   from './support/fake-session.js';
 import { cleanup, kinds } from './support/fake-mount.js';
-import { dispatchOrdered, emitIssueUsage, follow, orderedMount } from './support/ordered-mount.js';
+import { dispatchOrdered, follow, orderedMount } from './support/ordered-mount.js';
 
-test('a tier-1 pass under the host point must not erase the due pre-pass answer', async () => {
+test('a queued tier-2 fold runs when the forced tier-1 pass drops below the host point', async () => {
   await issue1189Case(false);
 });
 
-test('control: a not-due pre-pass answer still lets the host compact, with no spurious T3',
+test('a probe below the host point lets the host compact without running the ladder',
   async () => {
     await issue1189Case(true);
   });
 
-function issue1189Llm(): DshLlmService {
+function issue1189Llm(window = 200_000): DshLlmService {
   return {
     async *stream(options: DshLlmStreamOptions): AsyncIterable<DshLlmChunk> {
       if (options['purpose'] === 'compaction') {
@@ -44,23 +43,24 @@ function issue1189Llm(): DshLlmService {
       yield { type: 'finish', reason: 'stop' };
     },
     async resolveModelInfo() {
-      return { context: { contextWindow: 200_000 }, defaultMaxTokens: 0 };
+      return { context: { contextWindow: window }, defaultMaxTokens: 0 };
     },
   };
 }
 
 async function issue1189Case(control: boolean): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'racoons-prepass-'));
+  mkdirSync('scratchpad', { recursive: true });
+  const dir = mkdtempSync(join(process.cwd(), 'scratchpad', 'cremator-prepass-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
   const session = fakeSession('session-prepass', ROUTE);
   const trace = (): string => journal.map(record => record.kind).join(',');
   writePruneRound(resolveSessionStorage(root, session.id), 1, () => {}, session.id,
     withTriggerScale({
-      lastFireUsage: 60_000,
+      lastFireUsage: 95_000,
       belowSinceFire: false, baselinePending: false, baselineReason: null,
-      t1Count: 1, t2Count: 0, t1Failed45: false, t2Queued: true, rebuildBaseline: false,
-    }, 'local'));
+      t1Count: 1, t2Count: 0, t1Failed45: true, t2Queued: true, rebuildBaseline: false,
+    }, 'host'));
   const probe = { value: control ? 130_000 : 134_500 };
   const applied = { removal: 0 };
   let boundaryOpen = false;
@@ -145,12 +145,11 @@ async function issue1189Case(control: boolean): Promise<void> {
     assert.ok(boundary !== undefined, `the boundary journals its threshold row (journal: ${trace()})`);
     assert.equal(boundary['hostPoint'], 134_464,
       `the host point is the 80%/64KiB line (boundary: ${JSON.stringify(boundary)})`);
+    assert.equal(boundary['barReading'], 'host-probe');
+    assert.equal(boundary['crossed'], false, 'the boundary fires no ordinary tier-1 pass');
+    assert.equal(boundary['tierReason'], 'queued-tier-2');
+    assert.equal(boundary['t2Queued'], true, 'the queue armed before the step still waits');
     if (control) {
-      assert.equal(boundary['barReading'], 'local-estimate',
-        'the not-due probe did not raise the boundary reading');
-      assert.equal(boundary['crossed'], false, 'the boundary fires no tier-1 pass');
-      assert.equal(boundary['tierReason'], 'no-growth',
-        'the local reading is under baseline + bar, so it waits');
       assert.equal(kinds(journal, 'prune-apply').length, 0,
         `no tier-1 pass applies on a not-due pre-pass answer (journal: ${trace()})`);
       assert.equal(kinds(journal, 'tier-hijack-t1').length, 0,
@@ -168,11 +167,6 @@ async function issue1189Case(control: boolean): Promise<void> {
         'one host compaction/start');
       return;
     }
-    assert.equal(boundary['crossed'], false,
-      `the host point fires no tier-1 pass (boundary: ${JSON.stringify(boundary)})`);
-    assert.equal(boundary['tierReason'], 'no-growth',
-      'the reading is under baseline + bar, so it waits whatever the point says');
-    assert.equal(boundary['t2Queued'], true, 'the queue armed before the step still waits');
     const hijack = kinds(journal, 'tier-hijack');
     assert.equal(hijack.length, 1,
       `the gate runs the hijack on the armed queue (journal: ${trace()})`);
@@ -196,16 +190,14 @@ async function issue1189Case(control: boolean): Promise<void> {
       'the fold prices the post-pass surface, not the pre-pass one');
     assert.equal(hijack[0]?.['source'], 'host', 'the post-pass reading carries the host scale');
     assert.equal(hijack[0]?.['softLine'], 90_001, 'the 45% line is the post-pass measurement');
-    assert.ok(hijack[0]?.['decision'] === 'write-t2' || hijack[0]?.['decision'] === 'run-t3',
-      `the hijack reaches the fold or the summary (journal: ${trace()})`);
-    const lane = [...kinds(journal, 't2-folded'), ...kinds(journal, 't3-summarized')];
-    assert.equal(lane.length, 1,
-      `exactly one ladder row lands before the host's own chance (journal: ${trace()})`);
-    const ladderRow = lane[0]!;
-    assert.equal(hostStartsAtJournalLine[journal.indexOf(ladderRow)], 0,
-      `${ladderRow.kind} lands before any host compaction`);
-    const foldStarts = session.log.filter(event => event.type === 'compaction/start');
+    assert.equal(hijack[0]?.['decision'], 'write-t2');
     const foldRows = kinds(journal, 't2-folded');
+    assert.equal(foldRows.length, 1, `one tier-2 fold lands (journal: ${trace()})`);
+    assert.equal(hostStartsAtJournalLine[journal.indexOf(foldRows[0]!)], 0,
+      'the fold lands before any host compaction');
+    assert.equal(kinds(journal, 't3-summarized').length, 0,
+      'the post-fold meter stays below the tier-3 line');
+    const foldStarts = session.log.filter(event => event.type === 'compaction/start');
     assert.equal(foldStarts.length, foldRows.length,
       'every compaction start is a fold bracket, not a host compaction');
     assert.ok(foldRows.every(row => foldStarts.some(event => event.seq === row['startSeq'])),
@@ -217,6 +209,87 @@ async function issue1189Case(control: boolean): Promise<void> {
     cleanup(dir);
   }
 }
+
+test('an ordinary tier-1 pass records where the proposed step reaches DSH', async () => {
+  mkdirSync('scratchpad', { recursive: true });
+  const dir = mkdtempSync(join(process.cwd(), 'scratchpad', 'cremator-handoff-'));
+  try {
+    for (const outcome of ['enter', 'reject', 'throw'] as const) {
+      const journal: JournalLine[] = [];
+      const session = fakeSession(`handoff-${outcome}`, ROUTE);
+      const phaseRows = () => kinds(journal, 'prune-handoff');
+      const phases = () => phaseRows().map(row => row['phase']);
+      let reading = 50_000;
+      const mount = orderedMount(join(dir, outcome), journal, {
+        estimateMessage: ESTIMATE_MESSAGE,
+        llm: issue1189Llm(1_048_576),
+        config: { contextWindowTokens: 1_048_576, tieredCompaction: true,
+          pruneAskScope: 'results', pruneAskGrammar: '3option' },
+        services: name => name === 'tokenMeter'
+          ? { measure: () => ({ totalTokens: reading }) }
+          : name === 'compaction'
+            ? { config: { thresholdRatio: 0.8, headroomTokens: 65_536 } }
+            : undefined,
+      });
+      const payload = { agent: { session }, messages: [], turn: 2, step: 2,
+        signal: new AbortController().signal };
+      let enterDownstream!: () => void;
+      const entered = new Promise<void>(resolve => { enterDownstream = resolve; });
+      let releaseDownstream!: () => void;
+      const pending = new Promise<void>(resolve => { releaseDownstream = resolve; });
+      try {
+        await mount.apply();
+        follow(mount, session);
+        step(session, oversizedBody(18_104), 'forget-me', 'forget-me.txt', 1);
+        session.append('turn/end', { turn: 1 });
+        await dispatchOrdered(mount.events, 'llm/stream', {
+          sessionId: session.id, ...ROUTE, system: 'System',
+          tools: [{ name: 'read', description: 'read a file', parameters: { type: 'object' } }],
+          messages: [{ role: 'user', content: [text('read forget-me.txt')] }],
+        }, () => (async function* empty() {})());
+        const decision = { kind: 'enter', messages: [] };
+        await dispatchOrdered(mount.events, 'agent/pre-step', { ...payload, step: 1 }, () => decision);
+        assert.deepEqual(phases(), []);
+
+        reading = 530_000;
+        const result = { ...decision, kind: outcome };
+        const failure = new Error('downstream error');
+        const boundary = dispatchOrdered(mount.events, 'agent/pre-step', payload, async () => {
+          enterDownstream();
+          await pending;
+          if (outcome === 'throw') throw failure;
+          return result;
+        });
+        const failed = outcome === 'throw' ? assert.rejects(boundary, error => error === failure)
+          : undefined;
+        await entered;
+        assert.equal(kinds(journal, 'prune-apply').at(-1)?.['status'], 'applied',
+          JSON.stringify(journal));
+        assert.equal(kinds(journal, 'tier-hijack-t1').length, 0);
+        assert.deepEqual(phases(), ['next']);
+
+        releaseDownstream();
+        if (failed !== undefined) await failed;
+        else {
+          assert.equal(await boundary, result);
+          assert.equal(phaseRows().at(-1)?.['decision'], outcome);
+        }
+        if (outcome === 'enter') {
+          session.append('step/start', { turn: 2, step: 2 });
+          await dispatchOrdered(mount.events, 'agent/request', payload, () => ({}));
+        }
+        session.append('turn/end', { turn: 2 });
+        assert.deepEqual(phases(), outcome === 'enter' ? ['next', 'returned', 'step/start', 'agent/request']
+          : ['next', outcome === 'throw' ? 'threw' : 'returned', 'turn/end']);
+      } finally {
+        releaseDownstream();
+        await mount.close();
+      }
+    }
+  } finally {
+    cleanup(dir);
+  }
+});
 
 runSuite("test/prepass-answer.test.ts");
 

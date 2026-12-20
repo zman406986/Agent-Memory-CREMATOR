@@ -26,7 +26,7 @@ export const CREMATOR_JOURNAL_KINDS = [
   'prune-round-error', 'prune-round-resumed',
   'prune-trigger-resumed',
   'prune-trigger-rebased',
-  'prune-apply', 'prune-apply-error', 'prune-apply-skipped',
+  'prune-apply', 'prune-apply-error', 'prune-apply-skipped', 'prune-handoff',
   'native-compaction',
   'usage-reconciled', 'usage-missing',
   'forget', 'forget-error',

@@ -336,6 +336,22 @@ test('readers left out refuse as precheck-unavailable before anything is written
   assert.equal(ledger.state.begins, 0, 'no begin row: the refusal sits before it');
 });
 
+test('a surface that changed during next() is refused before the ledger begins', async () => {
+  const host = fakeHost(SURFACE);
+  const ledger = fakeLedger();
+  const result = await commitRebuild(baseInput(host, ledger.hooks), async () => {
+    await Promise.resolve();
+    host.moveTail();
+    return CONFIG;
+  });
+
+  assert.equal(result.config, CONFIG);
+  assert.equal(host.appended.length, 0);
+  assert.equal(ledger.state.begins, 0);
+  assert.deepEqual(result.outcome,
+    { kind: 'refused', reason: 'tail-moved', final: false, withheld: [] });
+});
+
 test('a surface that changed after the last wait is refused as tail-moved', async () => {
   const host = fakeHost(SURFACE);
   const ledger = fakeLedger();
@@ -414,6 +430,27 @@ test('an aborted signal appends nothing', async () => {
   assert.equal(host.appended.length, 0);
   assert.equal(host.nextCalls, 1);
   assert.equal(ledger.state.begins, 0);
+});
+
+test('cancellation while the ledger begins appends nothing', async () => {
+  const host = fakeHost(SURFACE);
+  const ledger = fakeLedger();
+  const controller = new AbortController();
+  const hooks: RebuildLedgerHooks = {
+    ...ledger.hooks,
+    begin: async event => {
+      await ledger.hooks.begin(event);
+      controller.abort();
+    },
+  };
+  const result = await commitRebuild(
+    baseInput(host, hooks, { signal: controller.signal }), fakeNext(host.calls));
+
+  assert.equal(result.config, CONFIG);
+  assert.deepEqual(host.calls, ['next']);
+  assert.equal(result.outcome.kind, 'aborted');
+  assert.equal(ledger.state.begins, 1);
+  assert.equal(ledger.state.finishes, 0);
 });
 
 test('no surviving verdict writes nothing and refuses nothing', async () => {

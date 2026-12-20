@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,7 +10,7 @@ import { createRacoonsPlugin, resolveSessionStorage, resolveStorage } from '../s
 import type { DshMountContext, RacoonsJournalRecord, RebuildHandoff } from '../src/plugin.js';
 import { openLedger } from '../src/storage.js';
 import type { DshToolHost } from '../src/tools.js';
-import { writeRebuildBegin } from '../src/mount-state.js';
+import { readRebuildRows, writeRebuildBegin } from '../src/mount-state.js';
 import type { RebuildBeginRecord } from '../src/mount-state.js';
 import type { RebuildPendingVerdict } from '../src/rebuild-plan.js';
 import type { RebuildRemovedUnit } from '../src/rebuild-events.js';
@@ -774,6 +774,129 @@ test('a retried rebuild block drops the parked billed row', async () => {
     for (const ledger of ledgers) {
       try { await ledger.close(); } catch {  }
     }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('joined holders rebuild once for one request on their shared event bus', async () => {
+  const tree = installedDshTree();
+  const load = (path: string): Promise<unknown> =>
+    import(pathToFileURL(join(tree.packages, path)).href);
+  const { Context } = await load('cordis/lib/index.js') as {
+    Context: new () => WaterfallContext & {
+      fiber: { dispose(): Promise<void> };
+      plugin(plugin: unknown): { await(): Promise<void>; dispose(): Promise<void> };
+      provide(name: string, service: unknown): unknown;
+    };
+  };
+  const { createUserMessage, createAssistantMessage, createToolResultMessage } =
+    await load('dsh-llm/lib/index.js') as {
+      createUserMessage(input: unknown): unknown;
+      createAssistantMessage(input: unknown): unknown;
+      createToolResultMessage(input: unknown): unknown;
+    };
+  const { scopeTarget } = await load('dsh-scope/lib/index.js') as {
+    scopeTarget(target: unknown, agent: unknown): unknown;
+  };
+
+  mkdirSync('scratchpad', { recursive: true });
+  const home = mkdtempSync(join(process.cwd(), 'scratchpad', 'dsh-rebuild-joined-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const ctx = new Context();
+  try {
+    ctx.provide('llm', {});
+    ctx.provide('commands', {});
+    const { live } = await openDshSession<RebuildTestSession>(ctx, {
+      id: 'rebuild-joined-session', cwd: home, packages: tree.packages,
+    });
+    const ordinals = { turn: 1, step: 1 };
+    live.append('turn/start', { turn: 1 });
+    live.append('step/start', ordinals);
+    live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Read a.ts.' }],
+      source: { kind: 'user' } }), { surfaceOp: 'append' });
+    const toolCall = { id: 'call_1', name: 'read_file', arguments: ARGS };
+    const assistant = live.append('assistant/message', { ...ordinals, stream: [],
+      message: createAssistantMessage({ source: MODEL_SOURCE,
+        content: [{ type: 'tool-call', ...toolCall }] }),
+    }, { surfaceOp: 'append' });
+    const call = live.append('tool/call', { ...ordinals, callId: toolCall.id,
+      name: toolCall.name, arguments: toolCall.arguments });
+    live.append('tool/result', { ...ordinals, message: createToolResultMessage({ callId: toolCall.id,
+      content: [{ type: 'text', text: 'export const a = 1;' }], isError: false }),
+    }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] });
+    live.append('step/end', ordinals);
+
+    const root = join(home, 'storage');
+    const sink: RacoonsJournalRecord[] = [];
+    const handoffs = new Map<string, RebuildHandoff>();
+    const otherHandoffs = new Map<string, RebuildHandoff>();
+    const observed: unknown[] = [];
+    const mountHolder = async (rebuildHandoffs: Map<string, RebuildHandoff>) => {
+      const plugin = createRacoonsPlugin({ storage: { root }, rebuildHostBase: tree.packages,
+        rebuildHandoffs, journal: record => sink.push(record) });
+      const fiber = ctx.plugin({ inject: plugin.inject, async apply(scope: DshMountContext) {
+        scope.on('agent/request', (payload: unknown, next: () => unknown) => {
+          observed.push(payload);
+          return next();
+        });
+        await plugin.apply(scope, {});
+      } });
+      await fiber.await();
+      return fiber;
+    };
+    await mountHolder(handoffs);
+    const secondHolder = await mountHolder(otherHandoffs);
+    assert.equal(sink.filter(row => row.kind === 'mount-shared').length, 1);
+
+    const agent = { session: live, options: {} };
+    const preStep = (step: number) => ctx.waterfall(scopeTarget(agent, agent), 'agent/pre-step',
+      { agent, turn: 1, step, messages: [] }, async () => ({ kind: 'enter' }));
+    await preStep(2);
+    const atRestCount = () => sink.filter(row => row.kind === 'at-rest').length;
+    const firstAtRestCount = atRestCount();
+    live.append('step/start', { turn: 1, step: 2 });
+
+    const unit: RebuildRemovedUnit = { kind: 'tool-call-arguments', unitId: 'args',
+      nodeId: `dsh:${live.id}:arguments:${toolCall.id}`, bytes: toBytes(ARGS),
+      callId: toolCall.id, callOrdinal: 1, toolName: toolCall.name };
+    const handoff: RebuildHandoff = { verdicts: [{ unitId: unit.unitId, kind: unit.kind,
+      action: 'forgetall', nodeSeq: assistant.seq, digest: sha256Sync(unit.bytes) }],
+      removedUnits: new Map([[unit.unitId, unit]]) };
+    handoffs.set(live.id, handoff);
+    otherHandoffs.set(live.id, handoff);
+
+    const payload = { agent, turn: 1, step: 2, signal: new AbortController().signal };
+    const dispatch = (next: () => Promise<unknown>) =>
+      ctx.waterfall(scopeTarget(agent, agent), 'agent/request', payload, next);
+    await assert.rejects(dispatch(async () => { throw new Error('request refused'); }),
+      { message: 'request refused' });
+    assert.equal(handoffs.has(live.id), true, 'a request error leaves the handoff available');
+    observed.length = 0;
+    const request = { provider: MODEL_SOURCE.provider, model: MODEL_SOURCE.model };
+    let nextCalls = 0;
+    const config = await dispatch(async () => { nextCalls += 1; return request; });
+    assert.equal(config, request);
+    assert.equal(nextCalls, 1);
+    assert.equal(observed.length, 2);
+    assert.ok(observed.every(value => value === payload));
+    assert.equal(sink.filter(row => row.kind === 'rebuild-applied').length, 1);
+
+    const target = resolveSessionStorage(resolveStorage({ root }, undefined).root ?? root, live.id);
+    const rows = readRebuildRows(target, live.seq, () => {}, live.id);
+    assert.deepEqual(rows.map(row => row.open), [false], 'one request leaves one closed rebuild row');
+    assert.equal(handoffs.has(live.id), false, 'the shared mount spends the first holder\'s handoff');
+    assert.equal(otherHandoffs.get(live.id), handoff, 'the second holder does not own the handoff');
+    assert.equal(firstAtRestCount, 1, 'one pre-step runs the shared mount once');
+
+    await secondHolder.dispose();
+    live.append('step/end', { turn: 1, step: 2 });
+    await preStep(3);
+    assert.equal(atRestCount(), 2, 'the first holder still serves after the second unloads');
+  } finally {
+    await ctx.fiber.dispose();
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
     rmSync(home, { recursive: true, force: true });
   }
 });

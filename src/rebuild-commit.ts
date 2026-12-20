@@ -148,6 +148,11 @@ export async function commitRebuild(input: RebuildCommitInput,
       final: false, withheld: [] } };
   }
 
+  if (!sameSeqs(input.session.surfaceNodes(), input.surfaceSeqs)) {
+    return { config, withheld, outcome: { kind: 'refused', reason: 'tail-moved',
+      final: false, withheld: [] } };
+  }
+
   try {
     await (input.ledger ?? NO_LEDGER).begin({
       sessionId: input.sessionId, plan: planned.plan, block: prepared.block,
@@ -158,6 +163,10 @@ export async function commitRebuild(input: RebuildCommitInput,
   } catch (error) {
     return { config, withheld, outcome: { kind: 'refused', reason: messageOf(error),
       final: false, withheld: [] } };
+  }
+
+  if (input.signal?.aborted) {
+    return { config, withheld, outcome: { kind: 'aborted' } };
   }
 
   if (!sameSeqs(input.session.surfaceNodes(), input.surfaceSeqs)) {

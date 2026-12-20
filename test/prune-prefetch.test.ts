@@ -510,13 +510,15 @@ test('a ready prefetch is committed at the next step safe point without asking a
     const entry = await h.mount.sessionFor(h.session.id, h.session);
     h.hostReading = 82_000;
     entry.latchBaselineScale = 'host';
-    await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    const start = await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    assert.equal(start.automaticTierOnePass, undefined);
     await waitFor(() => h.llm.calls.length === 1);
     h.llm.release(0);
     await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
 
     h.hostReading = 95_000;
     const step = await h.mount.runStep(h.session, { turn: 3, step: 1 });
+    assert.equal(step.automaticTierOnePass, true);
     assert.equal(h.llm.calls.length, 1, 'no second judge ask is sent');
     const applied = kinds(h.journal, 'prune-prefetch-applied');
     assert.equal(applied.length, 1);

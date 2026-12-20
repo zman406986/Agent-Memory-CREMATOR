@@ -5,12 +5,22 @@ import { join } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
 import { resolveSessionStorage } from '../src/plugin.js';
 import { withTriggerScale, writePruneRound } from '../src/prune-round-store.js';
-import type { JournalLine } from './support/fake-session.js';
+import type { FakeSession, JournalLine } from './support/fake-session.js';
 import { ESTIMATE_MESSAGE, ROUTE, fakeSession, oversizedBody, step, text }
   from './support/fake-session.js';
 import { cleanup, kinds } from './support/fake-mount.js';
 import { dispatchOrdered, emitIssueUsage, follow, issueTieredLlm, orderedMount }
   from './support/ordered-mount.js';
+
+function updateMeterAfterFold(session: FakeSession, meter: { value: number }, reading: number): void {
+  session.on((_session, event) => {
+    if (event.type !== 'user/message') return;
+    const message = event.data as { source?: { plugin?: string; form?: string } } | undefined;
+    if (message?.source?.plugin === 'cremator' && message.source.form === 'fold') {
+      meter.value = reading;
+    }
+  });
+}
 
 async function issue1174Case(freshBilledRow: boolean): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-host-point-'));
@@ -25,6 +35,7 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
       t2Queued: false, rebuildBaseline: true,
     }, 'host'));
   const hostReading = { value: 130_000 };
+  updateMeterAfterFold(session, hostReading, 90_000);
   let hostStarts = 0;
   const hostStartsAtJournalLine: number[] = [];
   const mount = orderedMount(root, journal, {
@@ -46,11 +57,8 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
       }
       return undefined;
     },
-    onJournal: (record: JournalLine) => {
+    onJournal: () => {
       hostStartsAtJournalLine.push(hostStarts);
-      if (record.kind === 't2-folded' || record.kind === 't3-summarized') {
-        hostReading.value = 90_000;
-      }
     },
   });
   const hostCompaction = (): { kind: string; messages: never[] } => {
@@ -87,6 +95,12 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
       agent: { session }, messages: [], turn: 15, step: 2,
       signal: new AbortController().signal,
     }, hostCompaction);
+    const firstBoundary = kinds(journal, 'prune-threshold')[0];
+    assert.equal(firstBoundary?.['barReading'], 'host-probe');
+    assert.equal(firstBoundary?.['estimatedTokens'], 130_000,
+      'the first boundary reads the host meter before a billed usage row arrives');
+    assert.equal(firstBoundary?.['crossed'], false,
+      'the first meter reading is below the tier-1 growth point');
     emitIssueUsage(session, 130_000, 15, 2);
     step(session, oversizedBody(115_000), 'big-16', 'big-16.txt', 16);
     session.append('turn/end', { turn: 16 });
@@ -122,24 +136,21 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
     assert.equal(hijack[0]?.['threshold'], 134_464, 'the hijack reads the host point');
     assert.equal(hijack[0]?.['source'], 'host', 'the host probe supplied the reading');
     assert.equal(hijack[0]?.['decision'], 'write-t2',
-      `the counted folded chat is inside the band, so the fold is written `
-      + `(journal: ${trace()})`);
-    assert.ok((hijack[0]?.['postFoldTokens'] as number) > 90_001,
-      'the fold\'s priced total is still over the 45% line');
-    assert.ok((hijack[0]?.['wholeChatTokens'] as number) < 90_001,
-      'the counted folded chat is what decides, and it is under the line');
+      `the forced pass leaves the meter over the post-pass line (journal: ${trace()})`);
     assert.equal(boundary['tier'], 't1',
       'the boundary decides tier 1; the hijack runs the forced pass and the fold');
-    assert.equal(kinds(journal, 't2-folded').length, 1, 'the fold is written on the surface');
-    assert.equal(kinds(journal, 't3-summarized').length, 0,
-      'tier 3 is not paid: the count is inside the band');
+    const foldRows = kinds(journal, 't2-folded');
+    assert.equal(foldRows.length, 1, 'the fold is written on the surface');
+    assert.equal(foldRows[0]?.['hostCountSource'], 'host');
+    assert.equal(foldRows[0]?.['hostCount'], 90_000, 'the meter measures the folded context');
+    assert.equal(kinds(journal, 't3-compact-ask').length, 0,
+      'the post-fold host reading is below the tier-3 line');
     assert.equal(kinds(journal, 'native-compaction').length, 0,
       'no host compaction row: the ladder landed before the base listener');
     assert.equal(journal.filter(record =>
       record['exception'] === 't3-retained-prefix-above-point').length, 0,
       'the T3 retained-prefix exception labels no row when the host never compacts');
     const foldStarts = session.log.filter(event => event.type === 'compaction/start');
-    const foldRows = kinds(journal, 't2-folded');
     assert.equal(foldStarts.length, foldRows.length,
       'every compaction start is a fold bracket, not a host compaction');
     assert.ok(foldRows.every(row => foldStarts.some(event => event.seq === row['startSeq'])),
@@ -150,8 +161,6 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
       assert.equal(hostStartsAtJournalLine[journal.indexOf(row)], 0,
         `${kind} lands before any host compaction`);
     }
-    assert.equal(kinds(journal, 'prune-threshold')[0]?.['deferred'], 'awaiting-host-reading',
-      'the first boundary waits for the restored host-scale latch');
   } finally {
     await mount.close();
     cleanup(dir);
@@ -175,6 +184,7 @@ async function issue1174A2Case(): Promise<void> {
       t2Queued: false, rebuildBaseline: true,
     }, 'host'));
   const hostReading = { value: 90_000 };
+  updateMeterAfterFold(session, hostReading, 90_000);
   let hostStarts = 0;
   const hostStartsAtJournalLine: number[] = [];
   const baseEntryJournalLens: number[] = [];
@@ -196,14 +206,8 @@ async function issue1174A2Case(): Promise<void> {
       }
       return undefined;
     },
-    onJournal: (record: JournalLine) => {
+    onJournal: () => {
       hostStartsAtJournalLine.push(hostStarts);
-      if (record.kind === 't2-folded' || record.kind === 't3-summarized') {
-        hostReading.value = 90_000;
-      }
-      if (record.kind === 'tier-hijack' && record['decision'] === 't1-sufficient') {
-        hostReading.value = 90_000;
-      }
     },
   });
   const hostCompaction = (): { kind: string; messages: never[] } => {
@@ -341,6 +345,7 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
   const point = scoped ? 100_000 : 134_464;
   const lowReading = scoped ? 90_000 : 128_028;
   const jumpReading = scoped ? 128_028 : 140_500;
+  const postFoldReading = 75_000;
   const scopedCompaction = { config: { thresholdRatio: 0.5, headroomTokens: 65_536 } };
   const trace = (): string => journal.map(record => record.kind).join(',');
   writePruneRound(resolveSessionStorage(root, session.id), 1, () => {}, session.id,
@@ -350,6 +355,7 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
       t2Queued: false, rebuildBaseline: true, baselineFromCompaction: true,
     }, 'host'));
   const hostReading = { value: lowReading };
+  updateMeterAfterFold(session, hostReading, postFoldReading);
   let hostStarts = 0;
   const mount = orderedMount(root, journal, {
     llm: issueTieredLlm(),
@@ -374,11 +380,6 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
         return { config: { thresholdRatio: 0.8, headroomTokens: 65_536 } };
       }
       return undefined;
-    },
-    onJournal: (record: JournalLine) => {
-      if (record.kind === 't2-folded' || record.kind === 't3-summarized') {
-        hostReading.value = 90_000;
-      }
     },
   });
   const hostCompaction = (): { kind: string; messages: never[] } => {
@@ -446,7 +447,7 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
       `the tier decision at the ${String(point)} host point (journal: ${trace()})`);
     assert.equal(boundary['hostPoint'], point,
       `the boundary sees the ${String(point)} host point (journal: ${trace()})`);
-    const hijack = stepRows.filter(record => record.kind === 'tier-hijack').at(-1);
+    const hijack = stepRows.find(record => record.kind === 'tier-hijack');
     assert.ok(hijack !== undefined,
       `the boundary runs the hijack (journal: ${trace()})`);
     assert.equal(hijack['threshold'], point,
@@ -458,8 +459,12 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
       + `(journal: ${trace()})`);
     assert.equal(hijack['reading'], jumpReading,
       `the hijack prices the ${String(jumpReading)} surface (journal: ${trace()})`);
-    assert.equal(kinds(journal, 't2-folded').length, 1,
-      `the fold is written (journal: ${trace()})`);
+    const folds = kinds(stepRows, 't2-folded');
+    assert.equal(folds.length, 1, `one fold is written (journal: ${trace()})`);
+    assert.equal(folds[0]?.['hostCountSource'], 'host');
+    assert.equal(folds[0]?.['hostCount'], postFoldReading, 'the meter measures the folded context');
+    assert.equal(kinds(stepRows, 't3-compact-ask').length, 0,
+      `the post-fold host reading is below the tier-3 line (journal: ${trace()})`);
     assert.equal(hostStarts, 0,
       `the host never reaches its own compaction (journal: ${trace()})`);
     assert.equal(session.log.some(event => event.type === 'compaction/start'
@@ -495,6 +500,7 @@ test('a queued tier 2 runs before native compaction at the host point', async ()
       t2Queued: true, rebuildBaseline: true,
     }, 'host'));
   const hostReading = { value: 130_000 };
+  updateMeterAfterFold(session, hostReading, 90_000);
   let hostStarts = 0;
   let nextAtJournalIndex = -1;
   const mount = orderedMount(root, journal, {
@@ -513,11 +519,6 @@ test('a queued tier 2 runs before native compaction at the host point', async ()
         return { config: { thresholdRatio: 0.8, headroomTokens: 65_536 } };
       }
       return undefined;
-    },
-    onJournal: (record: JournalLine) => {
-      if (record.kind === 't2-folded' || record.kind === 't3-summarized') {
-        hostReading.value = 90_000;
-      }
     },
   });
   const nativeCompaction = (): { kind: string; messages: never[] } => {

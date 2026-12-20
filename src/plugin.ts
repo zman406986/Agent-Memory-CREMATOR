@@ -567,6 +567,7 @@ export interface StepOutcome {
   readonly entry: RacoonsSessionEntry;
   readonly atRest: EngineResult | null;
   readonly appendRequest: RacoonsApplicationRequest | null;
+  readonly automaticTierOnePass?: true;
 }
 
 export interface TurnEndOutcome {
@@ -3925,6 +3926,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     const pendingT1 = tieredOutcome?.pendingT1 === true;
     let prunePassRan = false;
     let prunePassFinished = false;
+    let automaticTierOnePass = false;
     if (config.tieredCompaction === null) {
       const observing = entry.pruneTrigger.autoEnabled;
       let hostReading: HostCompactionPoint | null = null;
@@ -4020,6 +4022,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         prefetchFinished = consumed.finished;
       }
       if (prefetchApplied) {
+        automaticTierOnePass = cremateMessageId === undefined;
         prunePassRan = true;
         prunePassFinished = prefetchFinished;
         entry.forcedT1Failed = !prefetchFinished;
@@ -4111,6 +4114,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       prunePassRan = true;
       try {
         const pass = await runPrunePass(session, entry, signal, cremateMessageId, pendingT1);
+        automaticTierOnePass = pass.outcome !== null && !manualRequested
+          && cremateMessageId === undefined && (crossed || pendingT1);
         prunePassFinished = pass.result.status === 'finished';
         entry.forcedT1Failed = !prunePassFinished;
         const afterPrune = await entry.port.snapshot();
@@ -4368,7 +4373,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         }
       }
     }
-    return { entry, atRest, appendRequest };
+    return { entry, atRest, appendRequest, ...(automaticTierOnePass ? { automaticTierOnePass } : {}) };
   }
 
   async function runTurnEnd(session: DshMountSession, turn: number): Promise<TurnEndOutcome> {
@@ -5114,8 +5119,40 @@ export function recallAnswerBlocks(value: unknown): readonly {
 interface ActivePluginMount {
   readonly mount: RacoonsMount;
   readonly config: ResolvedRacoonsConfig;
+  readonly hooks: MountHookState;
   shares: number;
   command?: CommandSurfaceState;
+}
+
+interface MountHookState {
+  readonly preStep: WeakSet<object>;
+  readonly request: WeakSet<object>;
+  readonly requestError: WeakSet<object>;
+  readonly seenAgents: Map<string, unknown>;
+  readonly rebuildHandoffs: Map<string, RebuildHandoff> | undefined;
+  readonly openedRebuildSteps: WeakMap<DshMountSession, {
+    handoff: WeakRef<RebuildHandoff>;
+    turn: number;
+    step: number;
+  }>;
+  readonly reportedMissingRebuildHooks: WeakSet<RebuildHandoff>;
+  readonly rebuiltSteps: WeakMap<DshMountSession, { stepKey: string; lastSeqBeforeBlock: number }>;
+  readonly pruneHandoffs: WeakMap<DshMountSession, {
+    readonly turn: number;
+    readonly step: number;
+    started: boolean;
+  }>;
+}
+
+function oncePerDispatch<Payload extends object>(active: WeakSet<object>,
+  listener: (payload: Payload, next: () => unknown) => unknown):
+  (payload: Payload, next: () => unknown) => Promise<unknown> {
+  return async (payload, next) => {
+    if (active.has(payload)) return next();
+    active.add(payload);
+    try { return await listener(payload, next); }
+    finally { active.delete(payload); }
+  };
 }
 
 interface CommandSurfaceState {
@@ -5857,7 +5894,19 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       }
       const hostBase = options.rebuildHostBase ?? process.argv[1] ?? '';
       const cachedHostMeter = loadHostRebuildMeter(hostBase);
-      const seenAgents = new Map<string, unknown>();
+      const hooks: MountHookState = joined?.hooks ?? {
+        preStep: new WeakSet(),
+        request: new WeakSet(),
+        requestError: new WeakSet(),
+        seenAgents: new Map(),
+        rebuildHandoffs: options.rebuildHandoffs,
+        openedRebuildSteps: new WeakMap(),
+        reportedMissingRebuildHooks: new WeakSet(),
+        rebuiltSteps: new WeakMap(),
+        pruneHandoffs: new WeakMap(),
+      };
+      const { seenAgents, rebuildHandoffs, openedRebuildSteps, reportedMissingRebuildHooks,
+        rebuiltSteps, pruneHandoffs } = hooks;
       const hostCompaction = createHostCompactionProbe(ctx, llm,
         (provider, model) => mount.storedWindowOf(provider, model),
         (provider, model) => mount.storedCompletionDefaultOf(provider, model),
@@ -5897,8 +5946,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             subagentParents.get(sessionId) ?? null,
           ...llm === undefined ? {} : { llm },
           ...options.judgeRoute === undefined ? {} : { judgeRoute: options.judgeRoute },
-          ...options.rebuildHandoffs === undefined
-            ? {} : { rebuildHandoffs: options.rebuildHandoffs },
+          ...(rebuildHandoffs === undefined ? {} : { rebuildHandoffs }),
           ...options.openLedger === undefined ? {} : { openLedger: options.openLedger },
           ...journalSink === undefined ? {} : { journal: journalSink },
           ...flushSession === undefined ? {} : { flush: flushSession },
@@ -5910,7 +5958,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           warn });
         wiringConfig = config;
         if (registryKey !== null) {
-          activePluginMounts.set(registryKey, { mount, config, shares: 1 });
+          activePluginMounts.set(registryKey, { mount, config, hooks, shares: 1 });
         }
       }
       if (wiringConfig.enforcement === 'record-only') {
@@ -6138,6 +6186,32 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       };
 
       ctx.on('session/event', (session: DshMountSession, event: DshMountEvent) => {
+        if (event?.type === 'step/start' && isRecord(event.data)) {
+          const { turn, step } = event.data;
+          const pruneHandoff = pruneHandoffs.get(session);
+          if (pruneHandoff !== undefined && !pruneHandoff.started
+            && pruneHandoff.turn === turn && pruneHandoff.step === step) {
+            pruneHandoff.started = true;
+            mount.emitJournal('prune-handoff', { sessionId: session.id, turn, step,
+              seq: event.seq, phase: 'step/start' });
+          }
+          const handoff = rebuildHandoffs?.get(session.id);
+          if (handoff !== undefined && handoff.verdicts.length > 0
+            && isCount(turn) && isCount(step)) {
+            openedRebuildSteps.set(session, { handoff: new WeakRef(handoff), turn, step });
+          }
+        } else if (event?.type === 'turn/end') {
+          const handoff = pruneHandoffs.get(session);
+          pruneHandoffs.delete(session);
+          if (handoff !== undefined && !handoff.started && isRecord(event.data)
+            && event.data['turn'] === handoff.turn) {
+            mount.emitJournal('prune-handoff', { sessionId: session.id, turn: handoff.turn,
+              step: handoff.step, seq: event.seq, phase: 'turn/end' });
+          }
+        } else if (event?.type === 'session/end') {
+          openedRebuildSteps.delete(session);
+          pruneHandoffs.delete(session);
+        }
         try { mount.observe(session, event); }
         catch (error) {
           warn(`observe ${String(event?.type)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -6174,6 +6248,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         const session = payload?.agent?.session;
         if (session === undefined) return;
         const sessionId = String(session.id);
+        openedRebuildSteps.delete(session);
+        pruneHandoffs.delete(session);
         if (seenAgents.get(sessionId) === payload.agent) seenAgents.delete(sessionId);
         mount.abandonCremateWaits(sessionId,
           'the agent was disposed before the cremation pass ran');
@@ -6182,6 +6258,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       });
       ctx.on('session/disposed', (session: DshMountSession) => {
         if (session === undefined || typeof session.id !== 'string') return;
+        openedRebuildSteps.delete(session);
+        pruneHandoffs.delete(session);
         seenAgents.delete(session.id);
         void mount.endSession(session, 'session/disposed');
       });
@@ -6205,14 +6283,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         return next();
       });
 
-      const hookWatch = new Map<string, {
-        handoff: RebuildHandoff;
-        opened: boolean;
-        dispatched: boolean;
-        journaled: boolean;
-      }>();
-
-      ctx.on('agent/pre-step', async (payload: {
+      ctx.on('agent/pre-step', oncePerDispatch(hooks.preStep, async (payload: {
         agent?: {
           session?: DshMountSession;
           inbox?: { prepend?(target: string, message: unknown): void };
@@ -6234,17 +6305,19 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           }
         }
         if (session === undefined) return next();
+        pruneHandoffs.delete(session);
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
-        const hookState = hookWatch.get(session.id);
-        if (hookState !== undefined) {
-          if (!hookState.journaled && hookState.opened && !hookState.dispatched
-            && (options.rebuildHandoffs?.get(session.id)?.verdicts.length ?? 0) > 0) {
+        const opened = openedRebuildSteps.get(session);
+        if (opened !== undefined) {
+          openedRebuildSteps.delete(session);
+          const handoff = rebuildHandoffs?.get(session.id);
+          if (handoff !== undefined && handoff.verdicts.length > 0
+            && opened.handoff.deref() === handoff && !reportedMissingRebuildHooks.has(handoff)) {
+            reportedMissingRebuildHooks.add(handoff);
             wiringJournal('rebuild-hook-missing', { sessionId: session.id, turn, step });
-            hookState.journaled = true;
           }
-          hookState.dispatched = false;
         }
         const marker = cremateMarkerOf(payload.messages);
         if (storage.root !== undefined) {
@@ -6261,11 +6334,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             if (openRow !== undefined) {
               wiringJournal('prune-off', { sessionId: session.id, turn, step,
                 reason: 'rebuild-open' });
-              if (marker === undefined) {
-                const openState = hookWatch.get(session.id);
-                if (openState !== undefined) openState.opened = true;
-                return next();
-              }
+              if (marker === undefined) return next();
               mount.cancelCremate(String(session.id), marker.id,
                 'the pass did not run because a stored rebuild row is open', 'failed');
               restoreClaimed(payload.agent, payload.messages, marker.id);
@@ -6273,10 +6342,12 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             }
           }
         }
+        let automaticTierOnePass = false;
         try {
           const stepResult = await mount.runStep(session,
             { turn, step },
             signal, marker?.id, marker?.tier);
+          automaticTierOnePass = stepResult.automaticTierOnePass === true;
           if (stepResult.appendRequest !== null) {
             try { flushAppends(session, stepResult.entry, wiringConfig, wiringJournal); }
             catch (error) {
@@ -6295,31 +6366,29 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               source: 'pre-step', message });
           }
         }
-        const armedHandoff = options.rebuildHandoffs?.get(session.id);
-        let armedState = hookWatch.get(session.id);
-        if (armedHandoff !== undefined && armedHandoff.verdicts.length > 0
-          && armedHandoff !== armedState?.handoff) {
-          armedState = { handoff: armedHandoff, opened: false, dispatched: false,
-            journaled: false };
-          hookWatch.set(session.id, armedState);
+        if (marker !== undefined) {
+          restoreClaimed(payload.agent, payload.messages, marker.id);
+          return { kind: 'reject' };
         }
-        if (armedState !== undefined && marker === undefined) armedState.opened = true;
-        if (marker === undefined) return next();
-        restoreClaimed(payload.agent, payload.messages, marker.id);
-        return { kind: 'reject' };
-      }, { prepend: true });
+        if (!automaticTierOnePass) return next();
+        pruneHandoffs.set(session, { turn, step, started: false });
+        const fields = { sessionId: session.id, turn, step, seq: session.seq ?? null };
+        mount.emitJournal('prune-handoff', { ...fields, phase: 'next' });
+        let result: unknown;
+        try {
+          result = await next();
+        } catch (error) {
+          mount.emitJournal('prune-handoff', { ...fields, phase: 'threw' });
+          throw error;
+        }
+        let decision: unknown;
+        try { decision = isRecord(result) ? result['kind'] : undefined; } catch { }
+        mount.emitJournal('prune-handoff', { ...fields, phase: 'returned',
+          ...(decision === 'enter' || decision === 'reject' ? { decision } : {}) });
+        return result;
+      }), { prepend: true });
 
-      ctx.on('agent/request', (payload: {
-        agent?: { session?: DshMountSession };
-      }, next: () => unknown) => {
-        const marked = payload.agent?.session;
-        const markedState = marked === undefined ? undefined : hookWatch.get(marked.id);
-        if (markedState !== undefined) markedState.dispatched = true;
-        return next();
-      });
-
-      const rebuiltSteps = new Map<string, { stepKey: string; lastSeqBeforeBlock: number }>();
-      ctx.on('agent/request', async (payload: {
+      ctx.on('agent/request', oncePerDispatch(hooks.request, async (payload: {
         agent?: { session?: DshMountSession };
         turn?: number;
         step?: number;
@@ -6329,6 +6398,14 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         if (session === undefined) return next();
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
+        const pruneHandoff = pruneHandoffs.get(session);
+        if (pruneHandoff?.turn === turn && pruneHandoff.step === step) {
+          pruneHandoffs.delete(session);
+          mount.emitJournal('prune-handoff', { sessionId: session.id, turn, step,
+            seq: session.seq ?? null, phase: 'agent/request' });
+        }
+        const opened = openedRebuildSteps.get(session);
+        if (opened?.turn === turn && opened.step === step) openedRebuildSteps.delete(session);
         let sessionEntry = mount.sessions.get(session.id);
         if (sessionEntry === undefined) {
           try {
@@ -6362,7 +6439,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               begin: openRow.begin,
               nodes: repairLog.nodes,
               origins: repairLog.origins,
-              removedUnits: options.rebuildHandoffs?.get(session.id)?.removedUnits
+              removedUnits: rebuildHandoffs?.get(session.id)?.removedUnits
                 ?? new Map<string, RebuildRemovedUnit>(),
               newMessageId: randomUUID,
               turn, step,
@@ -6422,13 +6499,13 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           }
         }
         const stepKey = `${String(turn)}:${String(step)}`;
-        const rebuilt = rebuiltSteps.get(session.id);
+        const rebuilt = rebuiltSteps.get(session);
         if (rebuilt !== undefined && rebuilt.stepKey === stepKey) {
           wiringJournal('rebuild-skipped', { sessionId: session.id, turn, step,
             reason: 'same-step' });
           return next();
         }
-        const handoff = options.rebuildHandoffs?.get(session.id);
+        const handoff = rebuildHandoffs?.get(session.id);
         if (handoff === undefined || handoff.verdicts.length === 0) return next();
         if (sessionEntry === undefined || repairStorage === null) {
           const reason = sessionEntry === undefined
@@ -6442,7 +6519,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                   unitId: verdict.unitId, unitKind: verdict.kind, action: verdict.action,
                 })) : [] },
             }, wiringJournal);
-          if (final) options.rebuildHandoffs?.delete(session.id);
+          if (final) rebuildHandoffs?.delete(session.id);
           return next();
         }
         const entrySeq = typeof session.seq === 'number' ? session.seq : 0;
@@ -6492,7 +6569,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           : commitResult.outcome;
         const applied = journalRebuildOutcome(session.id, turn, step, entrySeq,
           { ...commitResult, outcome }, wiringJournal);
-        if (applied !== null) rebuiltSteps.set(session.id, { stepKey, ...applied });
+        if (applied !== null) rebuiltSteps.set(session, { stepKey, ...applied });
         if (commitResult.outcome.kind === 'applied') {
           const removedBytes = commitResult.outcome.block.archives.reduce((sum, archive) =>
             sum + archive.recall.parts.reduce((partSum, part) =>
@@ -6513,16 +6590,16 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         if (outcome.kind === 'applied'
           || outcome.kind === 'no-plan'
           || (outcome.kind === 'refused' && outcome.final)) {
-          options.rebuildHandoffs?.delete(session.id);
+          rebuildHandoffs?.delete(session.id);
           if (repairStorage !== null) {
             clearRebuildHandoff(repairStorage, session.id,
               handoff.verdicts.map(verdict => verdict.unitId), wiringJournal);
           }
         }
         return commitResult.config;
-      }, { prepend: true });
+      }), { prepend: true });
 
-      ctx.on('agent/request-error', async (payload: {
+      ctx.on('agent/request-error', oncePerDispatch(hooks.requestError, async (payload: {
         agent?: { session?: DshMountSession };
         turn?: number;
         step?: number;
@@ -6531,7 +6608,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         const session = payload.agent?.session;
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
-        const rebuilt = session === undefined ? undefined : rebuiltSteps.get(session.id);
+        const rebuilt = session === undefined ? undefined : rebuiltSteps.get(session);
         if (session !== undefined && rebuilt !== undefined
           && rebuilt.stepKey === `${String(turn)}:${String(step)}`) {
           wiringJournal('rebuild-request-failed', { sessionId: session.id, turn, step,
@@ -6539,7 +6616,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             ...(typeof payload.failure?.code === 'string' ? { code: payload.failure.code } : {}) });
         }
         return await next();
-      });
+      }));
       ctx.on('agent/turn-stopping', async (payload: {
         turn?: number;
         agent?: { session?: DshMountSession };

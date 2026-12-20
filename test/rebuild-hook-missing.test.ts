@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runSuite, test } from './support/cases.mjs';
@@ -20,6 +19,7 @@ interface MissingTestSession {
   readonly id: string;
   readonly seq: number;
   readonly header: unknown;
+  append(type: string, data: unknown): void;
 }
 
 interface OnContext {
@@ -42,7 +42,10 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
     scopeTarget: (target: unknown, agent: unknown) => unknown;
   };
 
-  const home = mkdtempSync(join(tmpdir(), 'dsh-rebuild-missing-'));
+  const scratch = join(process.cwd(), 'scratchpad');
+  mkdirSync(scratch, { recursive: true });
+  const home = mkdtempSync(join(scratch, 'dsh-rebuild-missing-'));
+  const outerHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const ledgers: Ledger[] = [];
   try {
@@ -52,11 +55,21 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
     });
 
     const agent = { session: live, options: {} };
-    const preStep = (turn: number, step: number, messages?: readonly unknown[]):
+    const preStep = (turn: number, step: number, messages: readonly unknown[] = [],
+      decision: 'enter' | 'reject' = 'enter'):
       Promise<unknown> => (ctx as OnContext).waterfall(
         scopeTarget(agent, agent), 'agent/pre-step',
-        { agent, messages: messages ?? [], turn, step, signal: new AbortController().signal },
-        async () => ({ kind: 'enter' }));
+        { agent, messages, turn, step, signal: new AbortController().signal },
+        async () => ({ kind: decision }));
+    const startTurn = (turn: number): void => live.append('turn/start', { turn });
+    const endTurn = (turn: number, kind: 'blocked' | 'completed' = 'completed'): void =>
+      live.append('turn/end', { turn, reason: { kind } });
+    const startStep = (turn: number, step: number): void => live.append('step/start', { turn, step });
+    const endStep = (turn: number, step: number): void => live.append('step/end', { turn, step });
+    const silentStep = (turn: number, step: number): void => {
+      startStep(turn, step);
+      endStep(turn, step);
+    };
 
     const root = join(home, 'storages', 'missing');
     const sink: RacoonsJournalRecord[] = [];
@@ -80,57 +93,63 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
 
     handoffs.set(live.id, { verdicts: [verdictOf('unit-missing-1')], removedUnits: new Map() });
     const marker = { id: 'marker-missing', source: { kind: 'cremator' } };
+    startTurn(1);
     const rejected = await preStep(1, 1, [marker]);
     assert.deepEqual(rejected, { kind: 'reject' }, 'the marker step was rejected');
+    endTurn(1, 'blocked');
+    startTurn(2);
+    assert.deepEqual(await preStep(2, 1, [], 'reject'), { kind: 'reject' });
     assert.equal(kindsOf(sink, 'rebuild-hook-missing').length, 0,
-      'a pending verdict with no step opened raises nothing');
-    await preStep(1, 2);
-    assert.equal(kindsOf(sink, 'rebuild-hook-missing').length, 0,
-      'no step had opened since the pass, so this pre-step raises nothing');
+      'a marker rejection raises nothing');
+    endTurn(2, 'blocked');
+    startTurn(3);
+    await preStep(3, 1);
+    silentStep(3, 1);
+    await preStep(3, 2);
+    silentStep(3, 2);
+    await preStep(3, 3);
+    endTurn(3);
 
-    await preStep(1, 3);
-    const first = kindsOf(sink, 'rebuild-hook-missing');
-    assert.equal(first.length, 1, `one silent step raised the line once (sink: ${
-      sink.map((record) => record.kind).join(', ')})`);
-    const firstRecord = first[0];
-    assert.ok(firstRecord !== undefined);
-    assert.equal(firstRecord['sessionId'], live.id);
-    assert.equal(firstRecord['turn'], 1);
-    assert.equal(firstRecord['step'], 3);
-
-    await preStep(1, 4);
-    assert.equal(kindsOf(sink, 'rebuild-hook-missing').length, 1,
-      'the same pass round journals once');
-
+    handoffs.set(live.id, { verdicts: [verdictOf('unit-replaced')], removedUnits: new Map() });
+    startTurn(4);
+    await preStep(4, 1);
+    silentStep(4, 1);
     handoffs.set(live.id, { verdicts: [verdictOf('unit-missing-2')], removedUnits: new Map() });
-    await preStep(2, 1);
-    await preStep(2, 2);
-    const rounds = kindsOf(sink, 'rebuild-hook-missing');
-    assert.equal(rounds.length, 2, 'a new pass round raises the line once');
-    assert.equal(rounds[1]?.['turn'], 2);
-    assert.equal(rounds[1]?.['step'], 2);
+    await preStep(4, 2);
+    silentStep(4, 2);
+    await preStep(4, 3);
+    endTurn(4);
 
     const seed = { provider: MODEL_SOURCE.provider, model: MODEL_SOURCE.model };
     handoffs.set(live.id, { verdicts: [verdictOf('unit-missing-3')], removedUnits: new Map() });
-    await preStep(3, 1);
+    startTurn(5);
+    await preStep(5, 1);
+    startStep(5, 1);
     const abortedRequest = new AbortController();
     abortedRequest.abort();
     await (ctx as OnContext).waterfall(
       scopeTarget(agent, agent), 'agent/request',
-      { agent, turn: 3, step: 1, signal: abortedRequest.signal },
+      { agent, turn: 5, step: 1, signal: abortedRequest.signal },
       async () => seed);
     const abortedSkips = kindsOf(sink, 'rebuild-skipped')
       .filter((record) => record['reason'] === 'aborted');
     assert.equal(abortedSkips.length, 1,
       'the dispatch reached the listener and the aborted request landed no block');
-    await preStep(3, 2);
-    assert.equal(kindsOf(sink, 'rebuild-hook-missing').length, 2,
-      'a step whose dispatch reached the listener raises nothing');
-    await preStep(3, 3);
-    const afterSilent = kindsOf(sink, 'rebuild-hook-missing');
-    assert.equal(afterSilent.length, 3, 'the next silent step raises the line once');
-    assert.equal(afterSilent[2]?.['turn'], 3);
-    assert.equal(afterSilent[2]?.['step'], 3);
+    endStep(5, 1);
+    endTurn(5);
+    startTurn(6);
+    assert.deepEqual(await preStep(6, 1, [], 'reject'), { kind: 'reject' });
+    endTurn(6, 'blocked');
+    startTurn(7);
+    await preStep(7, 1);
+    silentStep(7, 1);
+    await preStep(7, 2);
+    endTurn(7);
+
+    assert.deepEqual(kindsOf(sink, 'rebuild-hook-missing').map(record => [
+      record['sessionId'], record['turn'], record['step'],
+    ]), [[live.id, 3, 2], [live.id, 4, 3], [live.id, 7, 2]],
+    'only a step opened for the current batch without a dispatch raises the line, once per batch');
 
     handoffs.clear();
     const memorySink: RacoonsJournalRecord[] = [];
@@ -142,10 +161,12 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
       rebuildHandoffs: memoryHandoffs,
     }).apply(ctx as DshMountContext, {});
     memoryHandoffs.set(live.id, { verdicts: [verdictOf('unit-missing-4')], removedUnits: new Map() });
-    await preStep(4, 1);
+    startTurn(8);
+    await preStep(8, 1);
+    startStep(8, 1);
     await (ctx as OnContext).waterfall(
       scopeTarget(agent, agent), 'agent/request',
-      { agent, turn: 4, step: 1, signal: new AbortController().signal },
+      { agent, turn: 8, step: 1, signal: new AbortController().signal },
       async () => seed);
     const refused = memorySink.filter(
       (record) => record.kind === 'rebuild-refused') as readonly Record<string, unknown>[];
@@ -156,8 +177,11 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
     assert.equal(withheld.length, 1, 'the final refusal wrote one withheld line per verdict');
     assert.equal(withheld[0]?.['reason'], 'no-storage-root');
     assert.equal(memoryHandoffs.has(live.id), false, 'the final refusal spent the batch');
-    await preStep(4, 2);
-    await preStep(4, 3);
+    endStep(8, 1);
+    await preStep(8, 2);
+    silentStep(8, 2);
+    await preStep(8, 3);
+    endTurn(8);
     assert.equal(kindsOf(memorySink, 'rebuild-hook-missing').length, 0,
       'a spent batch leaves nothing for the watch to report');
 
@@ -166,6 +190,8 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
     for (const ledger of ledgers) {
       try { await ledger.close(); } catch {  }
     }
+    if (outerHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = outerHome;
     rmSync(home, { recursive: true, force: true });
   }
 });
