@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { installedDshTree } from '../dsh-tree.js';
@@ -50,8 +51,7 @@ export async function createDshHost(t: CaseContext, options: {
   const { LlmAdapter, LlmRuntime } = await load('dsh-llm/lib/index.js');
   const { ToolResultPruner } = await load('dsh-compaction-tool-result-pruner/lib/index.js');
   const { BasicCompactionEngine } = await load('dsh-compaction-basic/lib/index.js');
-  mkdirSync('scratchpad', { recursive: true });
-  const home = mkdtempSync(join(process.cwd(), 'scratchpad', 'cremator-hijack-host-point-'));
+  const home = mkdtempSync(join(tmpdir(), 'cremator-hijack-host-point-'));
   t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }));
   const ctx: Row = new Context();
   t.after(() => ctx.fiber.dispose());

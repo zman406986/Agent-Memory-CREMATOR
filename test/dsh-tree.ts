@@ -17,9 +17,7 @@ function npmGlobalRootViaFile(): string {
     const run = spawnSync('npm', ['root', '-g'], { shell: true, stdio: ['ignore', fd, 'ignore'] });
     if (run.error) {
       throw new Error(`cremator: \`npm root -g\` could not start (${run.error.message}). `
-        + 'This host refused both a piped child and a file-captured child (EPERM); under the '
-        + 'DSH Windows sandbox that is an environment limit, not a missing installed dsh tree. '
-        + 'Run the gate outside the sandbox.');
+        + 'This environment refused both a piped child and a file-captured child (EPERM).');
     }
     return readFileSync(out, 'utf8').trim();
   } finally {

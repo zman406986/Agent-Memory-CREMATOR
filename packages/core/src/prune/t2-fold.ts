@@ -14,7 +14,7 @@ export type FoldItem =
    */
   | { readonly kind: 'checkpoint'; readonly label: string; readonly text: string }
   /**
-   * Content an earlier removal chose to keep (ADR-0101). It is text inside the
+   * Content an earlier removal chose to keep. It is text inside the
    * fold, never a `tool/result` row: the dsh restore requires call and result
    * rows to stay paired in order, and the fold is one `user` message. `label`
    * is the content's own label — a result's action line, or a call's arguments

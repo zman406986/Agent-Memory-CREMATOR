@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
 import type { DshLlmChunk, DshLlmService, DshLlmStreamOptions } from '../src/plugin.js';
@@ -12,15 +13,15 @@ import { cleanup, kinds } from './support/fake-mount.js';
 import { dispatchOrdered, follow, orderedMount } from './support/ordered-mount.js';
 
 test('a queued tier-2 fold runs when the forced tier-1 pass drops below the host point', async () => {
-  await issue1189Case(false);
+  await prepassBoundaryCase(false);
 });
 
 test('a probe below the host point lets the host compact without running the ladder',
   async () => {
-    await issue1189Case(true);
+    await prepassBoundaryCase(true);
   });
 
-function issue1189Llm(window = 200_000): DshLlmService {
+function prepassResponseLlm(window = 200_000): DshLlmService {
   return {
     async *stream(options: DshLlmStreamOptions): AsyncIterable<DshLlmChunk> {
       if (options['purpose'] === 'compaction') {
@@ -48,9 +49,8 @@ function issue1189Llm(window = 200_000): DshLlmService {
   };
 }
 
-async function issue1189Case(control: boolean): Promise<void> {
-  mkdirSync('scratchpad', { recursive: true });
-  const dir = mkdtempSync(join(process.cwd(), 'scratchpad', 'cremator-prepass-'));
+async function prepassBoundaryCase(control: boolean): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'cremator-prepass-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
   const session = fakeSession('session-prepass', ROUTE);
@@ -69,7 +69,7 @@ async function issue1189Case(control: boolean): Promise<void> {
   let hostStarts = 0;
   const hostStartsAtJournalLine: number[] = [];
   const mount = orderedMount(root, journal, {
-    estimateMessage: ESTIMATE_MESSAGE, llm: issue1189Llm(),
+    estimateMessage: ESTIMATE_MESSAGE, llm: prepassResponseLlm(),
     config: {
       contextWindowTokens: 200_000,
       tieredCompaction: {

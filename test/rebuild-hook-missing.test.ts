@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runSuite, test } from './support/cases.mjs';
@@ -42,9 +43,7 @@ test('rebuild-hook-missing: one silent step raises the line once per pass round'
     scopeTarget: (target: unknown, agent: unknown) => unknown;
   };
 
-  const scratch = join(process.cwd(), 'scratchpad');
-  mkdirSync(scratch, { recursive: true });
-  const home = mkdtempSync(join(scratch, 'dsh-rebuild-missing-'));
+  const home = mkdtempSync(join(tmpdir(), 'dsh-rebuild-missing-'));
   const outerHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const ledgers: Ledger[] = [];

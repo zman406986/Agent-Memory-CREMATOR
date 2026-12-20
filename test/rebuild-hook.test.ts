@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -799,8 +799,7 @@ test('joined holders rebuild once for one request on their shared event bus', as
     scopeTarget(target: unknown, agent: unknown): unknown;
   };
 
-  mkdirSync('scratchpad', { recursive: true });
-  const home = mkdtempSync(join(process.cwd(), 'scratchpad', 'dsh-rebuild-joined-'));
+  const home = mkdtempSync(join(tmpdir(), 'dsh-rebuild-joined-'));
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const ctx = new Context();

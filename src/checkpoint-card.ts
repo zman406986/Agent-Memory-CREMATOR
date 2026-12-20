@@ -1,6 +1,6 @@
 /**
  * The one definition of a surface checkpoint card, shared by the harvest that
- * tables it and the rebuild log that resolves it (Issue #19).
+ * tables it and the rebuild log that resolves it.
  *
  * A checkpoint card is a `user/message` that REPLACED a surface range (or a
  * stored rebuild's append copy of one, marked `source.crematorCopy`) and

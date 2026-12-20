@@ -14,7 +14,7 @@ export interface UnitSpan {
 
 /**
  * The node kind a unit was cut from. A `tool-result` unit is removable; the
- * scope kinds are tableable but withheld on dsh (ADR-0079).
+ * scope kinds are tableable but withheld on dsh.
  */
 export const UNIT_KINDS = [
   "tool-result", "tool-call-arguments", "assistant-reasoning", "checkpoint-card",

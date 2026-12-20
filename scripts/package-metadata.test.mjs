@@ -184,7 +184,7 @@ test('the adapter never refuses a host by dsh version', () => {
   const range = root.peerDependencies?.[DSH_PACKAGE];
   assert.equal(range, '>=0.0.0-0', 'the @deepseek-ai/dsh peer range must stay open');
   assert.ok(!range.includes('<'),
-    'an upper bound on the @deepseek-ai/dsh peer range is the refusal the owner forbids');
+    'the @deepseek-ai/dsh peer range must not impose an upper bound');
   assert.equal(root.peerDependenciesMeta?.[DSH_PACKAGE]?.optional, true,
     'the @deepseek-ai/dsh peer must stay optional');
   const sources = collectSources(join(ROOT, 'src'));

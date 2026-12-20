@@ -6,22 +6,7 @@ is archived in the session trash ledger under a recall id and stays restorable b
 `necromancy` until a Tier 2 fold or Tier 3 summary covers its range. CREMATOR never summarizes
 except bounded Tier 3 checkpoints in tiered mode.
 
-The plugin never refuses a host by version: `cremator-opencode` targets OpenCode 2.4.0, `cremator-dsh`
-is tested against dsh `0.2.2-rc.1` and `0.2.3-alpha.3`, and behavior selects on probed capabilities
-with the dsh peer range left open (`>=0.0.0-0`).
-
-**Status: offline functional tests; live 2.4.0 verification pending.** Live 2.2.5
-runs and earlier 36-record runs (`1c`, `1i`, `2a`, `3b`) are withdrawn and not citable. The
-package targets `@opencode/cli` 2.4.0 (type-only devDependencies `@opencode/plugin@2.4.0`,
-`@opencode/ai@2.4.0`, `@opencode/schema@2.4.0`). All tiered ladder defaults (`100,000` / `40%` /
-`40%` / `20`) are configurable and remain unmeasured live on OpenCode.
-
-## Live-run warning
-
-A live route writes real host state (pilot `1d` altered `~/.local/share/opencode/opencode.db` and
-its `-wal`). Try a live route only on a host you can restore, keep the evidence outside this
-repository, and never commit it. Keep provider keys out of argv, config files, logs, and evidence.
-Runs carry a 200M-token soft cap.
+The plugin checks which features OpenCode provides and accepts any host version.
 
 ## Install
 
@@ -58,8 +43,8 @@ Setting `crematorTieredCompaction: true` turns on the three-tier ladder automati
 - **Tier 2 (fold):** deterministic chronological fold (no model call). A T1 pass that leaves usage
   above the configurable post-pass line (`t2PostPassRatio`, shipped default `0.40`) queues it; it
   runs only at the host's hijack point, where T1 runs first.
-- **Tier 3 (summary):** chained cached-fork summary through `session.generate` and the `generate`
-  hook; it runs when the queued fold cannot reach the line.
+- **Tier 3 (summary)** uses `session.generate` and the `generate` hook. After a fold, it runs
+  when the updated context exceeds the Tier 3 setting (`tierLineRatio`, default `0.40`).
 - **Verbatim tail:** the newest `20` reasoning turns (`keepReasoningTurns: 20`) are never cut.
 - **Model window:** resolves the context window from OpenCode's model catalog when
   `crematorContextWindowTokens` is unset; an explicit value stays authoritative.
@@ -89,7 +74,7 @@ compaction rows used only when opting into single-tier `crematorAskScope: "expan
 OpenCode loads the `./server` export (`dist/server.js`, `{ id: "cremator-opencode", setup(context) }`).
 The `./tui` and `./gui-experimental` exports add the `/cremate` menu entry and display-only status
 surface (composer pill on desktop, toasts in terminal). For a local checkout, build first
-and set `package` to `file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode`.
+and set `package` to `file:///path/to/your/checkout/packages/adapters/opencode`.
 
 OpenCode 2.6.0 and later refuses this bundle (it logs "legacy Electron .cjs GUI bundle is no longer supported") and loads no panel from this package; its ./server and ./tui parts keep working. On those versions add `cremator-opencode-gui`, the Psychoscript port, to the plugin list; see its README.
 
@@ -107,7 +92,7 @@ different options log `mount-shared` and the first mount's options win.
 | `crematorDedupeClasses` | `{ supersededByReread?: boolean, callEcho?: boolean }` | All off | Optional dedupe passes; unknown class names are refused. |
 | `crematorAskTimeoutMs` | Non-negative integer (`0` = off, max `2147483647`) | `300000` | Per-ask deadline in ms; timeouts are terminal for their units. |
 | `crematorStorageRoot` | Absolute path | `~/.cremator/opencode` | Must be absolute (`C:/Users/<user>/.cremator/opencode`). |
-| `crematorJournalFile` | Absolute path | Off | The old shared journal. A durable mount accepts it but does not write it: each session's records go to `<root>/sessions/<session-dir>/journal.jsonl` and mount records to `<root>/mount-journal.jsonl` (ISSUE-1428; ADR-0144), and this path stays as the archive. A `':memory:'` test mount still appends one JSON record per line to it. |
+| `crematorJournalFile` | Absolute path | Off | The old shared journal. A durable mount accepts it but does not write it: each session's records go to `<root>/sessions/<session-dir>/journal.jsonl` and mount records to `<root>/mount-journal.jsonl`, and this path stays as the archive. A `':memory:'` test mount still appends one JSON record per line to it. |
 | `excludeTools` | `string[]` | Unset | Deletes listed tools from `context.tools` before the request (e.g. `["subagent"]`). |
 
 Example with explicit storage root and test-harness tool exclusion (use the home path your device
@@ -117,7 +102,7 @@ shows on the `crematorStorageRoot` row above):
 {
   "plugins": [
     {
-      "package": "file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode",
+      "package": "file:///path/to/your/checkout/packages/adapters/opencode",
       "options": {
         "crematorStorageRoot": "C:/Users/<user>/.cremator/opencode",
         "excludeTools": ["subagent"]

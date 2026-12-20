@@ -18,7 +18,7 @@ export type {
 } from "./ask-message.js";
 
 /**
- * The node kinds that live in `SessionSnapshot.scopeNodes` (ADR-0079): one
+ * The node kinds that live in `SessionSnapshot.scopeNodes`: one
  * call's argument payload, one assistant turn's resendable reasoning, and one
  * replacement checkpoint card on the surface.
  */

@@ -109,7 +109,7 @@ export function planPrunePass(input: PrunePassInput): PrunePassPlan {
 
   const items: PruneAskItem[] = [];
   const judgedWithheld = input.withheldUnitIds;
-  // The scope node each scope unit quotes (ADR-0079). Keyed by node id so a
+  // The scope node each scope unit quotes. Keyed by node id so a
   // mixed transcript still resolves each unit to its own bytes; a unit whose
   // node the caller did not supply is still asked, with a `missing-node` anchor.
   const scopeNodeById = new Map<NodeId,

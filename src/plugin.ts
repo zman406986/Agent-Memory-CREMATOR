@@ -1346,7 +1346,7 @@ export function surfaceTranscript(session: DshMountSession, options: {
           turnOrdinal: at.turn, stepOrdinal: at.step });
       }
     }
-    // ADR-0079: the same message yields at most one reasoning item and one
+    // The same message yields at most one reasoning item and one
     // arguments item per call it declares. Both name this message as parent and
     // stay out of `items`; `textOf` above keeps its result-only behavior, so the
     // message's own bytes never carry reasoning.

@@ -35,5 +35,4 @@ Psychoscript declarations of `@opencode/plugin@2.6.3`.
 - `gui/session-panel.js` — the panel's logic with no host dependency; `cremator-opencode`'s
   prebuilt bundle for older OpenCode imports the same file.
 
-License: Apache-2.0. Home directories named in this project's documents come in two forms,
-`C:\Users\TZ\` and `C:\Users\TZhen\`.
+License: Apache-2.0.

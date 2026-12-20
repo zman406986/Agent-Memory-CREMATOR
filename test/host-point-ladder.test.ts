@@ -22,7 +22,7 @@ function updateMeterAfterFold(session: FakeSession, meter: { value: number }, re
   });
 }
 
-async function issue1174Case(freshBilledRow: boolean): Promise<void> {
+async function hostPointJumpCase(freshBilledRow: boolean): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-host-point-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
@@ -170,10 +170,10 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
 }
 
 test('a one-step 65->80 jump runs the ladder at the point with no queue armed', async () => {
-  await issue1174Case(false);
+  await hostPointJumpCase(false);
 });
 
-async function issue1174A2Case(): Promise<void> {
+async function resolvedHostPointCase(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-host-point-a2-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
@@ -335,10 +335,10 @@ async function issue1174A2Case(): Promise<void> {
 
 test('A2: the host resolved point, not the documented point, owns the pre-step',
   async () => {
-    await issue1174A2Case();
+    await resolvedHostPointCase();
   });
 
-async function issue1436LiveJumpCase(scoped = false): Promise<void> {
+async function skipLineJumpCase(scoped = false): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-host-point-b-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
@@ -482,12 +482,12 @@ async function issue1436LiveJumpCase(scoped = false): Promise<void> {
 
 test('a 128,028 -> 140,500 jump over the skip line takes the hijack turn',
   async () => {
-    await issue1436LiveJumpCase();
+    await skipLineJumpCase();
   });
 
 test('auto-cremate starts the hijack when a step crosses the agent-preset host point',
   async () => {
-    await issue1436LiveJumpCase(true);
+    await skipLineJumpCase(true);
   });
 
 test('a queued tier 2 runs before native compaction at the host point', async () => {

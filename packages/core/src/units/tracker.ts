@@ -9,7 +9,7 @@ import { sha256Sync } from "../util/hash.js";
 import { WholeResultSegmenter } from "./segmenter.js";
 import type { ProcessingUnit, UnitSegmenter, UnitSpan } from "./types.js";
 
-/** The node kinds a unit may be cut from (ADR-0079, plus replacement checkpoint cards). */
+/** The node kinds a unit may be cut from, plus replacement checkpoint cards. */
 export type CandidateNode =
   | ToolResultNode
   | ToolCallArgumentsNode
@@ -17,7 +17,7 @@ export type CandidateNode =
   | CheckpointCardNode;
 
 /**
- * ADR-0020 scope as selection, widened by ADR-0079: a candidate is a tool-result
+ * A candidate is a tool-result
  * node, a tool-call-arguments node, an assistant-reasoning node, a checkpoint-card
  * node, or a processing unit cut from one.
  *

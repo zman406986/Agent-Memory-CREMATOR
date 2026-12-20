@@ -12,7 +12,7 @@ import { cleanup, kinds } from './support/fake-mount.js';
 import { dispatchOrdered, emitIssueUsage, follow, issueOversizedTieredLlm, orderedMount }
   from './support/ordered-mount.js';
 
-async function issue1174CCase(): Promise<void> {
+async function oversizedRetainedPrefixCase(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'racoons-t3-retained-'));
   const root = join(dir, 'racoons');
   const journal: JournalLine[] = [];
@@ -313,7 +313,7 @@ async function issue1174CCase(): Promise<void> {
 
 test('C: an oversized T3 retained prefix allows exactly one native compaction after the ladder',
   async () => {
-    await issue1174CCase();
+    await oversizedRetainedPrefixCase();
   });
 
 runSuite("test/t3-retained-prefix.test.ts");

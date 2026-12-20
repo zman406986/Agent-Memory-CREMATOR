@@ -96,7 +96,7 @@ function isCheckpointCardItem(item: DshTranscriptItem): item is DshCheckpointCar
 }
 
 /**
- * A transcript item that is a tool RESULT. After ADR-0079 `role === 'tool'`
+ * A transcript item that is a tool RESULT. `role === 'tool'`
  * alone names two item kinds, so every result lane narrows through this guard:
  * an arguments item has no `toolName`, `input` or `hostData`, and reading one
  * through a result shape would crash or invent facts.

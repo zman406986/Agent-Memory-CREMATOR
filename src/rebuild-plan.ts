@@ -1,5 +1,5 @@
 
-/** The scope kinds a stored rebuild removes (ADR-0079; ADR-0085, plus checkpoint cards). */
+/** The scope kinds a stored rebuild removes, plus checkpoint cards. */
 export type RebuildVerdictKind =
   | 'tool-call-arguments'
   | 'assistant-reasoning'

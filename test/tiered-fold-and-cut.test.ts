@@ -596,7 +596,7 @@ describe('foldItemsOf and foldTextOf', () => {
 
   it('carries a kept result whose body only opens with the receipt words', () => {
     const body = '[not retained] is the heading this file prints.\n'
-      + 'The rest of the body is the file the owner still wants.';
+      + 'The rest of the body is the file the task still needs.';
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'read the notes')],

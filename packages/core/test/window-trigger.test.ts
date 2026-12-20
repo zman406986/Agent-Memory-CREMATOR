@@ -925,7 +925,7 @@ test("a billed post-pass row over the line still arms and still stands down", ()
   assert.equal(trigger.t1StoodDown, true, "and stands the ladder down");
 });
 
-test("owner ruling 2026-12-12: with no host point the boundary over the line takes the turn, not the pass baseline", () => {
+test("with no host point the boundary over the line takes the turn, not the pass baseline", () => {
   const geometry = { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.18, tierLineRatio: 0.4 };
   const trigger = new PruneWindowTrigger(200_000, 30_000, geometry);
   trigger.restore({
@@ -949,7 +949,7 @@ test("owner ruling 2026-12-12: with no host point the boundary over the line tak
     "the queue holds the next boundary, and the row names it");
 });
 
-test("owner ruling 2026-12-12: a boundary that jumps past the skip line fires with no host point", () => {
+test("a boundary that jumps past the skip line fires with no host point", () => {
   const geometry = { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.18 };
   const latch = {
     lastFireUsage: 110_000, belowSinceFire: false, baselinePending: false,

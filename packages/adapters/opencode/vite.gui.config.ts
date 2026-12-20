@@ -1,4 +1,4 @@
-// Builds the desktop GUI bundle (ISSUE-1192). The host loads one prebuilt
+// Builds the desktop GUI bundle. The host loads one prebuilt
 // CommonJS file, `ui/gui-experimental.cjs`, and inlines local modules; the
 // preset keeps the app's own modules external. Run through `npm run build:gui`
 // in this package, which is part of the package's `build`.
@@ -16,7 +16,7 @@ export function guiConfig(outFile: string = BUNDLE) {
     plugins: [gui({ entry: ENTRY, outFile })],
     build: {
       // Readable output: the loaded bundle is reviewed beside its source, and a
-      // minified copy would hide which refusal texts it carries (ISSUE-972).
+      // minified copy would hide which refusal texts it carries.
       minify: false,
       sourcemap: false,
       // Vite transforms CommonJS under node_modules only; the shared panel module is a workspace file.

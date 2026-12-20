@@ -861,7 +861,7 @@ function dedupeClassesOf(value: unknown): DedupeClasses | null {
   for (const key of Object.keys(value)) {
     if (key === 'supersededByReread' || key === 'callEcho') continue;
     throw new TypeError(`cremator: crematorDedupeClasses.${key} is not a class this build `
-      + 'can plan; only supersededByReread and callEcho are shipped (ADR-0037)');
+      + 'can plan; only supersededByReread and callEcho are shipped');
   }
   const classes: { supersededByReread?: boolean; callEcho?: boolean } = {};
   for (const key of ['supersededByReread', 'callEcho'] as const) {

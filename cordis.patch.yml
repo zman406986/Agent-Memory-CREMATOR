@@ -17,10 +17,8 @@
       config:
         barBytes: 512
         enforcement: apply
-        # The window is not pinned here: the routed model supplies W through the
-        # host's model-info seam (ADR-0071), so the depth line, the host point
-        # and the tier caps follow the model this profile routes to (ADR-0104,
-        # ADR-0106).
+        # The routed model supplies the window through the host's model-info seam.
+        # The depth line, host point and tier caps follow that model.
         contextWindowTokens: null
         tieredCompaction: true
         pruneAskScope: expanded

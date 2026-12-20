@@ -213,8 +213,8 @@ async function askRequest(llm: DshLlmService, fields: {
   const timeoutMs = options.timeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
   if (options.timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
     return refuse('invalid-timeout',
-      'timeoutMs must be a positive finite number, or 0 to disable the deadline '
-      + `(ISSUE-088); got ${String(options.timeoutMs)}`, 'invalid-timeout');
+      'timeoutMs must be a positive finite number, or 0 to disable the deadline. '
+      + `Received ${String(options.timeoutMs)}.`, 'invalid-timeout');
   }
   if (options.timeoutMs !== undefined && timeoutMs > MAX_ASK_DEADLINE_MS) {
     return refuse('invalid-timeout',
