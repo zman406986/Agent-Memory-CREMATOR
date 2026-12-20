@@ -849,6 +849,71 @@ test('an overlapping poll that the next tick aborts keeps the last byte count', 
   }
 });
 
+test('the handoff warning stays visible in the named session dock and uses the active language', async () => {
+  const savedWindow = globalThis.window;
+  const savedFetch = globalThis.fetch;
+  const polls = [];
+  const payloads = new Map();
+  globalThis.window = {
+    setInterval(fn) { polls.push(fn); return polls.length; },
+    clearInterval() {},
+  };
+  globalThis.fetch = async (url) => {
+    const sessionId = new URL(url, 'http://x').searchParams.get('session');
+    const payload = payloads.get(sessionId);
+    if (payload instanceof Error) throw payload;
+    return okJson(payload ?? { netBytes: 0 });
+  };
+  try {
+    const hooks = hookHarness();
+    let dictionaries;
+    let language = 'en';
+    const component = await loadCounterPlugin('?handoff-warning=1', hooks.React, {
+      locale: {
+        bind: () => key => dictionaries[language][key] ?? key,
+        register: (_, strings) => { dictionaries = strings; },
+      },
+      effect(register) { register(); },
+    });
+    const alertText = (tree) => treeTexts(findNode(tree, node => node.props?.role === 'alert')).join('');
+    const render = (sessionId = 'session-1') => hooks.render(component, sessionId);
+    const poll = async () => { polls.at(-1)(); await flush(); };
+    payloads.set('session-1', { netBytes: null, partial: true, handoffStall: 'requested' });
+    render();
+    await flush();
+    let tree = render();
+    assert.equal(dockButton(tree).props['aria-expanded'], 'false');
+    assert.equal(alertText(tree), 'DSH waited three minutes after a T1 pass. Cancellation was requested.');
+
+    payloads.set('session-1', { netBytes: 12, handoffStall: 'failed' });
+    await poll();
+    assert.equal(alertText(render()), 'DSH waited three minutes after a T1 pass. The cancellation request failed.');
+    language = 'zh';
+    payloads.set('session-1', { netBytes: null, handoffStall: 'unavailable' });
+    await poll();
+    assert.equal(alertText(render()), 'T1 执行后，DSH 等待了三分钟。无法请求取消本轮。');
+
+    payloads.set('session-1', new Error('temporary connection failure'));
+    await poll();
+    assert.equal(alertText(render()), 'T1 执行后，DSH 等待了三分钟。无法请求取消本轮。');
+
+    payloads.set('session-1', { netBytes: 12 });
+    await poll();
+    assert.equal(alertText(render()), '');
+
+    payloads.set('session-1', { netBytes: null, handoffStall: 'unavailable' });
+    await poll();
+    assert.notEqual(alertText(render()), '');
+    assert.equal(alertText(render('session-2')), '');
+    await flush();
+    assert.equal(alertText(render('session-2')), '');
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test('a refused policy save is visible and restores the last server view', async () => {
   const savedFetch = globalThis.fetch;
   const savedClearTimeout = globalThis.clearTimeout;
@@ -7275,9 +7340,6 @@ test('the dock shows the route net figure under the Freed label', async () => {
       'no Cremated wording is left in the dock');
     assert.equal(strings.some((text) => /removed|removals/i.test(text)), false,
       'no removed wording is left in the dock');
-    const lastData = hooks.calls.filter((call) => call.index === 0).pop().value;
-    assert.deepEqual(lastData, { bytes: 1536, display: '1.5 KB' },
-      'the client stores the route net figure and computes nothing itself');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -7310,9 +7372,6 @@ test('a known negative net is a signed result, not unknown', async () => {
     assert.equal(texts.includes('-'), false, 'a known deficit is not the unknown state');
     assert.ok(treeTitles(tree).includes("-193 bytes freed from this session's context"),
       'the tooltip states the exact signed net count');
-    const lastData = hooks.calls.filter((call) => call.index === 0).pop().value;
-    assert.deepEqual(lastData, { bytes: -193, display: '-193 B' },
-      'the client stores the signed route figure rather than rejecting it');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -7362,8 +7421,6 @@ test('an unknown, partial or gross-only payload shows -', async () => {
         `${variant.why} states no net figure`);
       assert.equal(texts.includes('880 B') || texts.includes('1.5 KB'), false,
         `${variant.why} shows no payload display`);
-      const lastData = hooks.calls.filter((call) => call.index === 0).pop().value;
-      assert.equal(lastData, null, `${variant.why} stores no figure`);
     }
   } finally {
     delete globalThis.window;

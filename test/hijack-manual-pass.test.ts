@@ -259,20 +259,22 @@ test('a manual tier-1 press over the line, then a host compaction, then a tier 1
     await boundary(host, 2, 1, billed(300_000));
     const held = kinds(journal, 'prune-threshold').filter((row) => row['t2Queued'] === true);
     assert.ok(held.length >= 1, `the press's pass armed the hold: ${trail(journal).slice(-400)}`);
+    const beforeCompaction = journal.length;
     nativeCompaction(host, 2);
     await boundary(host, 2, 2, billed(120_000));
     await boundary(host, 2, 3, billed(220_100));
     await boundary(host, 2, 4, billed(400_100));
-    const fired = journal.filter((row) => row['kind'] === 'prune-threshold' && row['crossed'] === true);
+    const fired = kinds(journal.slice(beforeCompaction), 'prune-threshold')
+      .filter((row) => row['crossed'] === true);
     assert.ok(fired.length >= 1, `the later tier 1 fired by itself: ${trail(journal).slice(-600)}`);
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
+    const beforeHostPoint = journal.length;
     await boundary(host, 2, 5, billed(400_100));
-    const chains = kinds(journal, 'tier-hijack');
-    assert.equal(chains.length, 2,
-      `the point started a second chain after the earlier boundary: ${trail(journal).slice(-600)}`);
-    assert.equal(chains.at(-1)?.['turn'], 2);
-    assert.equal(chains.at(-1)?.['step'], 5);
+    const chains = kinds(journal.slice(beforeHostPoint), 'tier-hijack');
+    assert.equal(chains.length, 1, `the chain started at the point: ${trail(journal).slice(-600)}`);
+    assert.equal(chains[0]?.['turn'], 2);
+    assert.equal(chains[0]?.['step'], 5);
   });
 });
 
@@ -285,20 +287,22 @@ test('a manual tier-1 press over the line, then the host point at the next bound
     host.live.append('step/start', { turn: 2, step: 1 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
+    const beforeHostPoint = journal.length;
     await preStep(host, 2, 1);
-    const held = kinds(journal, 'prune-threshold').filter((row) => row['t2Queued'] === true);
+    const rows = journal.slice(beforeHostPoint);
+    const held = kinds(rows, 'prune-threshold').filter((row) => row['t2Queued'] === true);
     assert.ok(held.length >= 1, `the press's pass armed the hold: ${trail(journal).slice(-400)}`);
     step(host.live, 2, 1, billed(400_100), 'small');
-    const chains = kinds(journal, 'tier-hijack');
-    assert.equal(chains.length, 2,
-      `the point started a second chain with the press's hold standing: ${trail(journal).slice(-500)}`);
-    assert.equal(chains.at(-1)?.['turn'], 2);
-    assert.equal(chains.at(-1)?.['step'], 1);
+    const chains = kinds(rows, 'tier-hijack');
+    assert.equal(chains.length, 1,
+      `the chain started at the point with the press's hold standing: ${trail(journal).slice(-500)}`);
+    assert.equal(chains[0]?.['turn'], 2);
+    assert.equal(chains[0]?.['step'], 1);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
   });
 });
 
-test('the live two-step shape: the prune carries the host point across the trim and the chain starts at step 1', async (t) => {
+test('host trim stands down below the point and the next step runs the chain above it', async (t) => {
   await withHost(t, async (host, journal) => {
     host.live.append('step/start', { turn: 1, step: 2 });
     const before = host.meter();
@@ -306,15 +310,15 @@ test('the live two-step shape: the prune carries the host point across the trim 
     await preStep(host, 1, 2);
     const prune = kinds(journal, 'tier-hijack-prune');
     assert.equal(prune.length, 1, `one prune row: ${trail(journal).slice(-300)}`);
-    assert.equal(prune[0]?.['decision'], 'proceed');
-    assert.equal(kinds(journal, 'tier-hijack').length, 1, 'the carried host point starts the chain at step 1');
+    assert.equal(prune[0]?.['decision'], 'stand-down');
+    assert.equal(kinds(journal, 'tier-hijack').length, 0);
     step(host.live, 1, 2, { inputTokens: 399_373, outputTokens: 1_103, totalTokens: 400_476, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `step 2 reads ${reading}, at or over the point`);
     await preStep(host, 1, 3);
-    assert.equal(kinds(journal, 'tier-hijack').length, 2,
-      `the chain started at both qualifying boundaries: ${trail(journal).slice(-600)}`);
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      `the chain started at the next step: ${trail(journal).slice(-600)}`);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
   });
 });
@@ -334,8 +338,9 @@ test('a model/selection on the same route, then the point due before the next re
     host.live.append('step/start', { turn: 1, step: 3 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
+    const beforeHostPoint = journal.length;
     await preStep(host, 1, 3);
-    assert.equal(kinds(journal, 'tier-hijack').length, 2,
+    assert.equal(kinds(journal.slice(beforeHostPoint), 'tier-hijack').length, 1,
       `the chain started after the event: ${trail(journal).slice(-500)}`);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
   });
@@ -349,8 +354,9 @@ test('a model/selection on the same route, then one request, then the point: the
     host.live.append('step/start', { turn: 1, step: 4 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
+    const beforeHostPoint = journal.length;
     await preStep(host, 1, 4);
-    assert.ok(kinds(journal, 'tier-hijack').length >= 1,
+    assert.equal(kinds(journal.slice(beforeHostPoint), 'tier-hijack').length, 1,
       `the chain started a request after the event: ${trail(journal).slice(-500)}`);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
   });

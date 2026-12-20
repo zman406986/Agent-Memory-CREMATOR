@@ -183,6 +183,7 @@ async function runFold(input: {
     keptUnits: new Map(),
     compactionGeneration: 0,
     billedPromptTokens: null,
+    port: { snapshot: async () => ({}) },
   } as unknown as RacoonsSessionEntry;
   const session = makeSession('sess-manual', input.turns ?? 14);
   const estimate = { contentTokens: input.reading, prefixTokens: 0,
@@ -207,7 +208,7 @@ async function runFold(input: {
     target: undefined,
     journal,
     syncPass: () => {},
-    measureRequest: () => estimate,
+    measureRequest: () => ({ contentTokens: 110_000, prefixTokens: 0, totalTokens: 110_000 }),
     estimateMessage,
     hijack: { reading: input.reading, thresholdTokens: input.reading,
       windowTokens: WINDOW, source: 'fallback' },
@@ -319,6 +320,9 @@ test('a press and the host point write the same fold before the host reading dec
       'the host point uses the reading after its fold');
     assert.equal(pressFold?.['tier3Decision'], 'manual-no-tier3',
       'the manual press does not start tier 3 from the fold count');
+    assert.equal(pressFold?.['postFoldReading'], 110_000);
+    assert.equal(pressFold?.['postFoldScale'], 'local');
+    assert.equal(press.trigger.snapshot().baselineReason, 'post-t2');
     assert.equal(automatic.outcome.tier, 't3',
       'the host reading keeps the automatic ladder at tier 3');
     assert.equal(automatic.summaries, 1, 'the host point buys one summary');
@@ -381,7 +385,7 @@ test('a press whose tier-1 pass alone sufficed folds anyway', async () => {
   assert.equal(press.summaries, 0, 'the fold buys no model call');
 });
 
-test('a fold the tier-3 share reaches is written by the host point and by a press', async () => {
+test('a fold above the tier-3 line is written by the host point and by a press', async () => {
   const tiered = { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.6,
     tierLineRatio: 0.2, keepReasoningTurns: 4 };
   const surface = { reading: 150_000, queued: false, tiered, forcedReading: 150_000 };

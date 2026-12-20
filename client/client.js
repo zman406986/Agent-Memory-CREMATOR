@@ -24,15 +24,22 @@
     return partial !== undefined && partial !== null && partial !== false;
   }
 
-  function readPayload(payload) {
+  function readPayload(payload, sessionId) {
     try {
       if (!payload || typeof payload !== 'object') return null;
-      if (isPartial(payload)) return null;
+      var handoffStall = payload.handoffStall;
+      if (handoffStall !== 'requested' && handoffStall !== 'failed' && handoffStall !== 'unavailable') {
+        handoffStall = null;
+      }
       var bytes = payload.netBytes;
-      if (typeof bytes !== 'number' || !isFinite(bytes)) return null;
-      var display = typeof payload.display === 'string' && payload.display.length > 0
-        ? payload.display : String(bytes) + ' B';
-      return { bytes: bytes, display: display };
+      if (isPartial(payload) || typeof bytes !== 'number' || !isFinite(bytes)) bytes = null;
+      if (bytes === null && handoffStall === null) return null;
+      var display = '-';
+      if (bytes !== null) {
+        display = typeof payload.display === 'string' && payload.display.length > 0
+          ? payload.display : String(bytes) + ' B';
+      }
+      return { sessionId: sessionId, bytes: bytes, display: display, handoffStall: handoffStall };
     } catch (error) {
       return null;
     }
@@ -47,6 +54,11 @@
     t1: 'T1 auto cremate every new > XX',
     t2: 'T2 queue a fold at the compaction point if post T1 total > XX',
     t3: 'T3 compact if post T2 total > XX'
+  };
+  var HANDOFF_STALL_TEXT = {
+    requested: 'DSH waited three minutes after a T1 pass. Cancellation was requested.',
+    failed: 'DSH waited three minutes after a T1 pass. The cancellation request failed.',
+    unavailable: 'DSH waited three minutes after a T1 pass. Cancellation was unavailable.'
   };
   var STRINGS = {
     en: {
@@ -67,7 +79,10 @@
       'Tier 1 is stood down; the fold runs at the compaction point': 'Tier 1 is stood down; the fold runs at the compaction point',
       'Tier 1 is stood down; no fire and no fold until the reading drops below the bar': 'Tier 1 is stood down; no fire and no fold until the reading drops below the bar',
       'Automatic cremate is off': 'Automatic cremate is off',
-      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 bar is above the context window, so automatic tier 1 cannot fire'
+      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 bar is above the context window, so automatic tier 1 cannot fire',
+      'DSH waited three minutes after a T1 pass. Cancellation was requested.': HANDOFF_STALL_TEXT.requested,
+      'DSH waited three minutes after a T1 pass. The cancellation request failed.': HANDOFF_STALL_TEXT.failed,
+      'DSH waited three minutes after a T1 pass. Cancellation was unavailable.': HANDOFF_STALL_TEXT.unavailable
     },
     zh: {
       'Freed': '已节省',
@@ -87,7 +102,10 @@
       'Tier 1 is stood down; the fold runs at the compaction point': 'T1 已停用；折叠将在压缩点执行',
       'Tier 1 is stood down; no fire and no fold until the reading drops below the bar': 'T1 已停用；读数降到阈值以下之前不触发，也不折叠',
       'Automatic cremate is off': '自动焚化已关闭',
-      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 增量高于上下文窗口，自动 T1 不会触发'
+      'T1 bar is above the context window, so automatic tier 1 cannot fire': 'T1 增量高于上下文窗口，自动 T1 不会触发',
+      'DSH waited three minutes after a T1 pass. Cancellation was requested.': 'T1 执行后，DSH 等待了三分钟。已请求取消本轮。',
+      'DSH waited three minutes after a T1 pass. The cancellation request failed.': 'T1 执行后，DSH 等待了三分钟。请求取消本轮失败。',
+      'DSH waited three minutes after a T1 pass. Cancellation was unavailable.': 'T1 执行后，DSH 等待了三分钟。无法请求取消本轮。'
     }
   };
   var boundTranslate = function (key) { return key; };
@@ -442,6 +460,12 @@
         var timer = 0;
         var controller = null;
         var requestId = 0;
+        function countUnavailable() {
+          setData(function (previous) {
+            if (!previous || previous.sessionId !== sessionId || !previous.handoffStall) return null;
+            return { sessionId: sessionId, bytes: null, display: '-', handoffStall: previous.handoffStall };
+          });
+        }
         function load() {
           try {
             if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -453,16 +477,17 @@
             if (controller) init.signal = controller.signal;
             fetch(ROUTE + encodeURIComponent(sessionId), init)
               .then(function (response) {
-                return response && response.ok ? response.json() : null;
+                if (response && response.ok) return response.json();
+                throw new Error('CREMATOR count unavailable');
               })
               .then(function (payload) {
-                if (!stopped && mine === requestId) setData(readPayload(payload));
+                if (!stopped && mine === requestId) setData(readPayload(payload, sessionId));
               })
               .catch(function () {
-                if (!stopped && mine === requestId) setData(null);
+                if (!stopped && mine === requestId) countUnavailable();
               });
           } catch (error) {
-            if (!stopped) setData(null);
+            if (!stopped) countUnavailable();
           }
         }
         load();
@@ -479,7 +504,7 @@
           try { if (controller) controller.abort(); } catch (ignored) {}
         };
       }, [sessionId]);
-      return data;
+      return data && data.sessionId === sessionId ? data : null;
     }
 
     function placeAbove(button, setPosition) {
@@ -1825,9 +1850,10 @@
 
       try {
         var label = data ? data.display : '-';
-        var exact = data
+        var exact = data && data.bytes !== null
           ? String(data.bytes) + " bytes freed from this session's context"
           : 'No CREMATOR count available for this session';
+        var handoffWarning = data && data.handoffStall ? t(HANDOFF_STALL_TEXT[data.handoffStall]) : '';
         var buttonStyle = {
           width: '20px',
           height: '20px',
@@ -2290,7 +2316,9 @@
             position: 'relative',
             display: 'inline-flex',
             alignItems: 'center',
-            height: '20px',
+            minHeight: '20px',
+            minWidth: 0,
+            gap: handoffWarning ? '6px' : '0',
             marginLeft: '2px'
           }
         }, h('button', {
@@ -2319,7 +2347,10 @@
           focusable: 'false'
         }, h('path', {
           d: 'M8 14c2.6 0 4.4-1.8 4.4-4.1 0-2-1.2-3.4-2.2-4.6-.5-.7-.9-1.4-1-2.2-1.7.9-2.8 2.3-2.8 3.8 0 .7.2 1.3.6 1.8-1.3-.2-2-1.3-2-2.5C3.7 7.8 3.1 9 3.1 10.3 3.1 12.6 5.2 14 8 14Z'
-        }))), open && position ? shown : null);
+        }))), handoffWarning ? h('span', {
+          role: 'alert',
+          style: { color: 'var(--dsw-alias-label-error, #b3261e)', fontSize: '12px', lineHeight: '1.3' }
+        }, handoffWarning) : null, open && position ? shown : null);
       } catch (error) {
         return null;
       }

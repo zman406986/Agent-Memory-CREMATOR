@@ -531,6 +531,7 @@ export class PruneWindowTrigger {
       const coldBaseline = this.baselineReason === 'cold';
       const postPass = this.baselineReason === 'post-t1';
       const postFold = this.baselineReason === 'post-t2';
+      const postFoldLine = postFold ? this.t3SoftLine ?? this.effectiveFoldLine : null;
       const replacesEstimate = billed && this.baselineFromEstimate;
       if (this.baselineReason !== null || this.lastFireUsage === null || replacesEstimate) {
         this.noteBaselineAt(reading, billed);
@@ -545,8 +546,8 @@ export class PruneWindowTrigger {
         this.t1Failed45 = reading >= softLine;
         this.t2Queued = this.t1Failed45;
         if (!this.t1Failed45) this.t3Pending = false;
-      } else if (postFold && softLine !== null) {
-        this.t3Pending = reading >= softLine;
+      } else if (postFoldLine !== null) {
+        this.t3Pending = reading >= postFoldLine;
         this.t2Queued = this.t3Pending;
         this.t1Failed45 = false;
       } else if (softLine !== null && reading < softLine) {

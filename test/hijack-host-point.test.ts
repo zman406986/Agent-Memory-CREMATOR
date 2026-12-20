@@ -169,7 +169,7 @@ test('the preset host point takes the jump before native compaction', async (t) 
     assert.equal(prune?.['thresholdTokens'], 78_464);
     assert.ok(host.meter() < 78_464);
     assert.deepEqual(typesBetween(host.live, from), [
-      'compaction/prune', 'tool/result', 'command/run', 'command/done',
+      'compaction/prune', 'tool/result',
     ]);
     host.live.append('step/start', { turn: 1, step: 3 });
     step(host.live, 1, 3,
@@ -177,10 +177,10 @@ test('the preset host point takes the jump before native compaction', async (t) 
       'small', 256_000);
     assert.ok(host.meter() >= 78_464 && host.meter() < 100_000);
     await preStep(host, 1, 4);
-    assert.equal(kinds(journal, 'tier-hijack').length, 2,
-      'each qualifying host point starts its own forced tier-1 chain');
-    assert.equal(kinds(journal, 'tier-hijack-t1').length, 2,
-      'each qualifying host point attempts tier 1');
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      'the second reading stays over the point and starts the chain');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1,
+      'the second reading attempts tier 1');
     const t1 = journal.findIndex(row => row['kind'] === 'tier-hijack-t1');
     const native = journal.findIndex(row => row['kind'] === 'native-compaction');
     assert.ok(t1 >= 0 && (native === -1 || t1 < native), 'tier 1 ran before any native compaction');
@@ -259,24 +259,40 @@ test('the host meter crosses its point when fixed context exceeds low provider u
   });
 });
 
-test('the boundary before the request keeps the host point after trimming and attempts tier 1', async (t) => {
+test('the host trim stands down below the point when tier 1 did not fire', async (t) => {
   await withHost(t, async (host, journal) => {
-    const before = host.meter();
-    const seq = host.live.seq;
+    assert.ok(host.meter() >= POINT);
     await preStep(host, 1, 2);
-    const prune = kinds(journal, 'tier-hijack-prune');
-    assert.equal(prune.length, 1, `one prune row: before ${before}, after ${host.meter()}, rows ${typesBetween(host.live, seq).join(',')}, journal ${journal.map((row) => String(row['kind'])).join(',')}`);
-    assert.equal(prune[0]?.['decision'], 'proceed');
-    assert.equal(prune[0]?.['source'], 'host');
-    assert.equal(prune[0]?.['reason'], 'host-point-reached-before-trim');
-    assert.ok(Number(prune[0]?.['reading']) < POINT, 'the re-measured depth is under the point');
-    assert.equal(kinds(journal, 'tier-hijack').length, 1, 'the chain reached its forced tier-1 decision');
-    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1, 'the forced tier-1 pass was attempted');
-    assert.deepEqual(typesBetween(host.live, seq), [
-      'compaction/prune', 'tool/result', 'command/run', 'command/done',
-    ]);
-    assert.ok(before >= POINT);
+    assert.equal(kinds(journal, 'prune-threshold').at(-1)?.['crossed'], false);
+    const prune = kinds(journal, 'tier-hijack-prune').at(-1);
+    assert.equal(prune?.['source'], 'host');
+    assert.ok(Number(prune?.['reading']) < POINT);
+    assert.equal(prune?.['decision'], 'stand-down');
+    assert.equal(kinds(journal, 'tier-hijack').length, 0);
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 0);
   });
+});
+
+test('a counted tier-1 crossing runs once when host trim drops below the point', async (t) => {
+  await withHost(t, async (host, journal) => {
+    await preStep(host, 1, 2);
+    step(host.live, 1, 2, { inputTokens: 120_000, outputTokens: 200, totalTokens: 120_200, cacheReadTokens: 0 }, 'small');
+    host.live.append('step/start', { turn: 1, step: 3 });
+    await preStep(host, 1, 3);
+    step(host.live, 1, 3, { inputTokens: 397_400, outputTokens: 200, totalTokens: 397_600, cacheReadTokens: 0 }, OVERSIZED);
+    host.live.append('step/start', { turn: 1, step: 4 });
+    assert.ok(host.meter() >= POINT);
+    const before = journal.length;
+    await preStep(host, 1, 4);
+    const rows = journal.slice(before);
+    const trigger = kinds(rows, 'prune-threshold').at(-1);
+    assert.equal(trigger?.['crossed'], true);
+    assert.equal(trigger?.['tier'], 't1');
+    const prune = kinds(rows, 'tier-hijack-prune').at(-1);
+    assert.ok(Number(prune?.['reading']) < POINT);
+    assert.equal(prune?.['decision'], 'proceed');
+    assert.equal(kinds(rows, 'tier-hijack-t1').length, 1);
+  }, true, undefined, PLUGIN_CONFIG, 'present', false, { inputTokens: 100_000 });
 });
 
 test('a pruner published after the mount is used at the qualifying hijack', async (t) => {
@@ -287,15 +303,10 @@ test('a pruner published after the mount is used at the qualifying hijack', asyn
     const prune = kinds(journal, 'tier-hijack-prune');
     assert.equal(prune.length, 1,
       `one host prune row: before ${before}, after ${host.meter()}, journal ${journal.map((row) => String(row['kind'])).join(',')}`);
-    assert.equal(prune[0]?.['decision'], 'proceed',
-      'the pre-trim host point remains qualifying after the late pruner runs');
+    assert.equal(prune[0]?.['decision'], 'stand-down');
     assert.equal(prune[0]?.['source'], 'host', 'the row names the host pruner');
-    assert.equal(prune[0]?.['reason'], 'host-point-reached-before-trim');
     assert.ok(Number(prune[0]?.['reading']) < POINT, 'the re-measured depth is under the point');
-    assert.equal(kinds(journal, 'tier-hijack').length, 1,
-      'the retained host point starts the hijack');
-    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1,
-      'the retained host point attempts forced tier 1');
+    assert.equal(kinds(journal, 'tier-hijack').length, 0);
   }, true, undefined, PLUGIN_CONFIG, 'late');
 });
 
@@ -318,13 +329,12 @@ test('the next boundary: prompt plus output over the point starts the chain befo
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point ${POINT}`);
     const seq = host.live.seq;
     await preStep(host, 1, 3);
-    assert.equal(kinds(journal, 'tier-hijack').length, 2,
-      'the second qualifying boundary started another chain');
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      'the reading that stays over the point starts the chain');
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
     const rows = typesBetween(host.live, seq);
     assert.notEqual(rows[0], 'compaction/start', `rows after the chain: ${rows.join(',')}`);
-    assert.equal(kinds(journal, 'tier-hijack-t1').length, 2,
-      'each qualifying boundary ran a forced tier-1 pass');
+    assert.equal(kinds(journal, 'tier-hijack-t1').length, 1);
   });
 });
 
@@ -350,13 +360,14 @@ test('a due host point the gate refuses is named: a typed manual request writes 
     (host.ctx as unknown as { emit(name: string, ...a: unknown[]): void })
       .emit('session/event', host.live, typed);
     const seq = host.live.seq;
+    const boundary = journal.length;
     await preStep(host, 1, 3);
-    const off = kinds(journal, 'tier-hijack-off');
+    const rows = journal.slice(boundary);
+    const off = kinds(rows, 'tier-hijack-off');
     assert.equal(off.length, 1, `one row names the refusal: ${JSON.stringify(journal.filter((row) => row['kind'] === 'tier-hijack-off')).slice(0, 500)}`);
     assert.equal(off[0]?.['reason'], 'manual-request');
     assert.equal(off[0]?.['source'], 'host');
-    assert.equal(kinds(journal, 'tier-hijack').length, 1,
-      'the manual gate refused the second boundary after the earlier chain');
+    assert.equal(kinds(rows, 'tier-hijack').length, 0);
     assert.ok(typesBetween(host.live, seq).includes('compaction/start'),
       'the host compacted on the pre-step the gate refused');
   });
@@ -378,8 +389,8 @@ test('an automatic tier-1 pass that ends over the line does not silence the chai
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
     const beforeHijack = journal.length;
     await preStep(host, 1, 5);
-    assert.equal(kinds(journal, 'tier-hijack').length, 2,
-      `the second chain started after the pass: reading ${reading}, after the pass ${afterPass}, all ${journal.map((row) => String(row['kind'])).join(',')}`);
+    assert.equal(kinds(journal, 'tier-hijack').length, 1,
+      `the chain started after the pass: reading ${reading}, after the pass ${afterPass}, all ${journal.map((row) => String(row['kind'])).join(',')}`);
     assert.equal(kinds(journal, 'tier-hijack-off').length, 0, 'no gate refusal');
     const hijackRows = journal.slice(beforeHijack);
     const forcedPass = kinds(hijackRows, 'tier-hijack-t1').at(-1);

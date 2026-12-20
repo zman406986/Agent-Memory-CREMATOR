@@ -121,7 +121,7 @@ import {
 import type { CrematedByteDelta } from './cremated-block.js';
 import {
   appliedPartialNodeIds, appliedPartialVerdictUnitIds, appliedRewritesAt,
-  applyOpencodeAskVerdicts, applyOpencodeSettledRemovals,
+  applyOpencodeAskVerdicts, applyOpencodeAskVerdictsWithOutcome, applyOpencodeSettledRemovals,
 } from './verdict-apply.js';
 import type { OpencodeRequestOnlyKind, OpencodeRequestOnlyReason } from './verdict-apply.js';
 
@@ -3046,7 +3046,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         const window = entry.windowTokens
           ?? Math.max(1, estimateRequestTokens(estimateMeter, snapshot, entry.lastPrefix));
         try {
-          await applyOpencodeAskVerdicts({
+          const outcome = await applyOpencodeAskVerdictsWithOutcome({
             entry,
             messages,
             snapshot,
@@ -3075,6 +3075,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               entry.addCrematedBytes(t1CrematedDelta(bytes));
             },
           });
+          if (outcome.status === 'failed') {
+            return finish(false, prePassReading, { asked, code: 'apply', message: outcome.message });
+          }
         } catch (error) {
           return finish(false, prePassReading, {
             asked, code: 'apply', message: error instanceof Error ? error.message : String(error),
@@ -3187,7 +3190,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
 
   async function answerCompactionWithQueuedFold(
     entry: OpencodeSessionEntry, input: OpencodeSessionContext,
-  ): Promise<'answered' | 'pass-applied' | 'unchanged'> {
+  ): Promise<'answered' | 'pass-applied' | 'pass-failed' | 'unchanged'> {
     if (manualCompactions.has(entry.sessionId)) return 'unchanged';
     if (tiered === null) return 'unchanged';
     const sessionId = entry.sessionId;
@@ -3282,11 +3285,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         generation: entry.hostCompactionGeneration,
         startedGeneration: startedHostCompactionGeneration,
       });
-      return pass.ok ? 'pass-applied' : 'unchanged';
+      return pass.ok ? 'pass-applied' : 'pass-failed';
     }
     if (!pass.ok) {
       stopAfterFailedT1();
-      return 'unchanged';
+      return 'pass-failed';
     }
     entry.pruneTrigger.consumeT2Queue();
     entry.queueArmedThisStep = false;
@@ -3613,7 +3616,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (kind === 'compaction' && !ours) {
       entry.compactionHookInFlight = true;
       entry.compactionHookOwnStartSeen = false;
-      let foldAnswer: 'answered' | 'pass-applied' | 'unchanged';
+      let foldAnswer: Awaited<ReturnType<typeof answerCompactionWithQueuedFold>>;
       try {
         foldAnswer = await answerCompactionWithQueuedFold(entry, input);
       } finally {

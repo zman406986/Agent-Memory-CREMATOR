@@ -237,6 +237,23 @@ test("the fold's measured reading decides the paid summary, never a priced savin
   assert.equal(under.tierThreePending, false, "a measured result under the line buys nothing");
 });
 
+test("a fold's summary follows the tier 3 share when the shares differ", () => {
+  const verdicts = [
+    { t2PostPassRatio: 0.3, tierLineRatio: 0.6 },
+    { t2PostPassRatio: 0.6, tierLineRatio: 0.3 },
+  ].map(shares => {
+    const trigger = new PruneWindowTrigger(100_000, 20_000,
+      { ...DEFAULT_TIERED_COMPACTION, ...shares });
+    trigger.noteT2FoldCompleted();
+    assert.deepEqual(trigger.observeTier(40_000), { fired: false, tier: null, reason: "baseline" });
+    return { t2Queued: trigger.tierTwoQueued, t3Pending: trigger.tierThreePending };
+  });
+  assert.deepEqual(verdicts, [
+    { t2Queued: false, t3Pending: false },
+    { t2Queued: true, t3Pending: true },
+  ]);
+});
+
 test("a resumed latch keeps the queue its pass armed, whatever line the new process draws", () => {
   const trigger = new PruneWindowTrigger(400_000, 100_000, DEFAULT_TIERED_COMPACTION);
   trigger.restore({
@@ -423,7 +440,8 @@ test("the growth target is min(baseline + bar, host point)", () => {
 });
 
 test("a fold's measured reading over the line keeps the hold", () => {
-  const trigger = new PruneWindowTrigger(200_000, 100_000, HISTORIC_TIERED);
+  const trigger = new PruneWindowTrigger(200_000, 100_000,
+    { ...HISTORIC_TIERED, tierLineRatio: 0.55 });
   trigger.setHostPointTokens(134_464);
   trigger.noteT2FoldCompleted();
   assert.deepEqual(trigger.observeTier(120_000),
@@ -583,6 +601,9 @@ test("the fallback numbers are counts, and a validated pair reaches the trigger 
   assert.deepEqual(over.observeTier(77_000), { fired: false, tier: null, reason: "baseline" });
   assert.equal(over.tierTwoQueued, true,
     "the post-pass reading at the declared 77,000 line arms the fold");
+  over.noteT2FoldCompleted();
+  assert.deepEqual(over.observeTier(77_000), { fired: false, tier: null, reason: "baseline" });
+  assert.equal(over.tierThreePending, true, "the same fallback line applies after the fold");
   const under = armed();
   under.observeTier(52_000);
   under.noteT1Completed();
@@ -977,23 +998,6 @@ test("a stored tier share lands on its exact token", () => {
   assert.deepEqual(at.observeTier(116_001), { fired: false, tier: null, reason: "baseline" });
   assert.equal(at.tierTwoQueued, true, "116,001 crosses the 58% line");
 
-  const foldUnder = new PruneWindowTrigger(200_000, 100_000,
-    { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.58, tierLineRatio: 0.58 });
-  foldUnder.observeTier(100_000);
-  foldUnder.noteT1Completed();
-  foldUnder.observeTier(116_001);
-  foldUnder.noteT2FoldCompleted();
-  assert.deepEqual(foldUnder.observeTier(116_000), { fired: false, tier: null, reason: "baseline" });
-  assert.equal(foldUnder.tierThreePending, false, "116,000 is not over the 58% line");
-  const foldAt = new PruneWindowTrigger(200_000, 100_000,
-    { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.58, tierLineRatio: 0.58 });
-  foldAt.observeTier(100_000);
-  foldAt.noteT1Completed();
-  foldAt.observeTier(116_001);
-  foldAt.noteT2FoldCompleted();
-  assert.deepEqual(foldAt.observeTier(116_001), { fired: false, tier: null, reason: "baseline" });
-  assert.equal(foldAt.tierThreePending, true, "116,001 crosses the 58% line");
-
   assert.equal(skipThresholdOf(400_000), 280_000,
     "70% of 400,000 is exactly 280,000");
   assert.equal(skipThresholdOf(333_333), 233_334,
@@ -1007,6 +1011,16 @@ test("a stored tier share lands on its exact token", () => {
     { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.675, tierLineRatio: 0.67232 });
   assert.equal(stored.t2SoftLine, 135_001, "0.675 strictly over is 135,001");
   assert.equal(stored.t3SoftLine, 134_465, "0.67232 strictly over is 134,465");
+});
+
+test("a fold requests a summary only above the session's tier 3 share", () => {
+  for (const [reading, pending] of [[116_000, false], [116_001, true]] as const) {
+    const trigger = new PruneWindowTrigger(200_000, 100_000, DEFAULT_TIERED_COMPACTION);
+    trigger.applySessionPolicy({ enabled: true, t1Tokens: null, t2PostPassRatio: null, tierLineRatio: 0.58 });
+    trigger.noteT2FoldCompleted();
+    assert.deepEqual(trigger.observeTier(reading), { fired: false, tier: null, reason: "baseline" });
+    assert.equal(trigger.tierThreePending, pending, `58% of 200,000 with a reading of ${reading}`);
+  }
 });
 
 runSuite("packages/core/test/window-trigger.test.ts");

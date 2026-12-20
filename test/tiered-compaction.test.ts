@@ -369,13 +369,8 @@ test('ADR-0099/0129: a pass-armed tier 2 waits for the host hijack and is writte
     assert.equal(entry.pruneTrigger.tierState.t2Queued, false, 'the hijack spends the hold');
     assert.equal(entry.pruneTrigger.tierState.t2Count, 1);
     assert.equal(entry.pruneTrigger.tierState.t1Failed45, false);
-    // ADR-0129 decision 5: the fold sets no priced baseline. The host bills the
-    // next request on the folded surface, and that reading is the baseline.
-    assert.equal(entry.pruneTrigger.snapshot().baselinePending, true,
-      'the fold\'s own result is deferred to the next measured reading');
-    // ADR-0129 decision 5: the fold's row carries the count of the folded chat,
-    // under the line by more than the band, and the host probe's own count as a
-    // cross-check that decided nothing.
+    assert.equal(entry.pruneTrigger.snapshot().baselinePending, false);
+    assert.equal(entry.pruneTrigger.snapshot().lastFireUsage, 110_000);
     assert.equal(t2Line['foldCountSource'], 'kept-rows');
     assert.equal(t2Line['foldCountLine'], 180_001);
     assert.equal(t2Line['foldCountBand'], 18_000);
@@ -383,6 +378,8 @@ test('ADR-0099/0129: a pass-armed tier 2 waits for the host hijack and is writte
     assert.equal(t2Line['tier3Decision'], 'post-fold-harness-reading');
     assert.equal(t2Line['hostCount'], 110_000, 'the probe\'s count is on the row');
     assert.equal(t2Line['hostCountSource'], 'host');
+    assert.equal(t2Line['postFoldReading'], 110_000);
+    assert.equal(t2Line['postFoldScale'], 'host');
     const foldedNode = session.surfaceNodes
       .map(seq => session.eventAt!(seq))
       .find(event => String(event?.type) === 'user/message'
@@ -542,8 +539,11 @@ test('ISSUE-1177: a stale billed row does not suppress the fallback probe readin
     assert.equal(row?.['tierReason'], 'stood-down');
     assert.equal(row?.['t2Queued'], false,
       'ADR-0129: the reading arms nothing; the stale 130,000 row decides nothing either');
-    assert.equal(entry.latchBaselineScale, 'host',
-      'no arm consumed a baseline, so the scale the fixture set stands');
+    const fold = records.find(record => record.kind === 't2-folded');
+    assert.ok(fold !== undefined, 'the fallback probe reaches the fold');
+    assert.equal(fold['hostCountSource'], 'fallback');
+    assert.equal(fold['postFoldScale'], 'local');
+    assert.equal(entry.latchBaselineScale, 'local', 'the synchronized estimate sets the baseline');
   } finally {
     await mount.close();
     rmSync(root, { recursive: true, force: true });
@@ -875,14 +875,14 @@ test('ISSUE-816: a completed pass drops its pre-pass billed row so the next boun
     }
   });
 
-test('ADR-0153: a fold waits for the next harness reading before tier 3 (R3)',
+test('an automatic fold below the tier-3 line stays settled when the host reading grows',
   async () => {
     const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-drymiss-'));
     const records: RacoonsJournalRecord[] = [];
     let compactionCalls = 0;
     // The host point arrives after the queued tier 2 is armed.
     let hostReading = 90_000;
-    const hostThreshold = 134_464;
+    let hostThreshold = 134_464;
     const llm: DshLlmService = {
       async *stream(options: DshLlmStreamOptions): AsyncIterable<DshLlmChunk> {
         if (options['purpose'] === 'compaction') {
@@ -947,13 +947,20 @@ test('ADR-0153: a fold waits for the next harness reading before tier 3 (R3)',
       assert.ok(t2Line !== undefined, 'tier 2 writes its row at the point');
       assert.equal(records.filter(r => r.kind === 't2-fold-skipped').length, 0,
         'no skip row: nothing refuses the write');
-      // The fold's row carries its kept-row count as telemetry. The post-fold
-      // harness reading is just under the tier-3 line, so no summary runs yet.
+      // The host reads the folded context one token below the tier-3 line.
       assert.equal(t2Line['foldCountSource'], 'kept-rows');
       assert.equal(t2Line['foldCountLine'], 140_001);
       assert.equal(t2Line['foldCountBand'], 14_000);
       assert.equal(t2Line['foldCountVerdict'], 'under');
       assert.equal(t2Line['tier3Decision'], 'post-fold-harness-reading');
+      assert.equal(t2Line['postFoldReading'], 140_000);
+      assert.equal(t2Line['postFoldScale'], 'host');
+      assert.equal(entry.pruneTrigger.snapshot().lastFireUsage, 140_000);
+      assert.equal(entry.pruneTrigger.snapshot().baselinePending, false);
+      const stored = readPruneTriggerState(resolveSessionStorage(root, session.id));
+      assert.equal(stored?.lastFireUsage, 140_000, 'the reading is the stored baseline');
+      assert.equal(stored?.baselinePending, false);
+      assert.equal(stored?.scale, 'host');
       assert.equal(compactionCalls, 0, 'tier 2 costs no model call');
       assert.equal(entry.pruneTrigger.tierState.t2Count, 1);
       assert.equal(entry.pruneTrigger.tierState.t2Queued, false,
@@ -964,19 +971,16 @@ test('ADR-0153: a fold waits for the next harness reading before tier 3 (R3)',
           && ((event?.data as Record<string, unknown>)['source'] as Record<string, unknown> | undefined)
             ?.['kind'] === 'compact-checkpoint');
       assert.equal(folded.length, 1, 'the folded replacement stands on the surface');
-      // A later host reading above the tier-3 line starts the summary.
+      // Later growth clears the tier-3 line and stays below the host point.
       hostReading = 150_000;
+      hostThreshold = 200_000;
       mount.observe(session, session.emitUsage(150_000, 11, 1));
       await mount.runStep(session, { turn: 12, step: 1 });
-      const owed = records.filter(r => r.kind === 'tier-hijack' && r['tier'] === 't3');
-      assert.equal(owed.length, 1, 'no summary was bought at the fold; one is owed now');
-      assert.equal(owed[0]?.['reason'], 'post-fold-line');
-      assert.equal(owed[0]?.['reading'], 150_000);
-      assert.equal(owed[0]?.['source'], 'host',
-        'the bill, not the count, is the number the summary is bought on');
-      const t3Line = records.find(r => r.kind === 't3-summarized');
-      assert.ok(t3Line !== undefined, 'the host reading after the fold bought the summary');
-      assert.equal(compactionCalls, 1, 'tier 3 is the only paid call');
+      const later = records.filter(r => r.kind === 'prune-threshold').at(-1);
+      assert.equal(later?.['estimatedTokens'], 150_000);
+      assert.equal(records.filter(r => r.kind === 'tier-hijack' && r['tier'] === 't3').length, 0);
+      assert.equal(entry.pruneTrigger.tierThreePending, false);
+      assert.equal(compactionCalls, 0, 'later growth buys no summary for this fold');
     } finally {
       await mount.close();
       rmSync(root, { recursive: true, force: true });
@@ -1093,8 +1097,10 @@ test('ADR-0153: the chain uses the host reading after each tier', async () => {
     assert.equal(fold?.['foldCountVerdict'], 'under',
       'the kept-row count remains available for diagnostics');
     assert.equal(fold?.['tier3Decision'], 'post-fold-harness-reading');
-    assert.equal(fold?.['hostCount'], 200_000, 'the probe\'s own count is the cross-check');
+    assert.equal(fold?.['hostCount'], 200_000);
     assert.equal(fold?.['hostCountSource'], 'host');
+    assert.equal(fold?.['postFoldReading'], 200_000);
+    assert.equal(fold?.['postFoldScale'], 'host');
     assert.equal(records.filter(r => r.kind === 't3-summarized').length, 1,
       'the post-fold host reading is over the tier-3 line');
     assert.equal(entry.pruneTrigger.tierState.t2Count, 0);
@@ -1143,11 +1149,15 @@ test('ADR-0153: a post-fold harness reading over the tier-3 line runs tier 3 ins
     assert.equal(fold['foldCountBand'], 2_600);
     assert.equal(fold['foldCountVerdict'], 'over');
     assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
-    assert.equal(fold['hostCount'], 200_000, 'the probe\'s count rides along as the cross-check');
+    assert.equal(fold['hostCount'], 200_000);
+    assert.equal(fold['postFoldReading'], 200_000);
+    assert.equal(fold['postFoldScale'], 'host');
     const t3 = records.find(r => r.kind === 'tier-hijack' && r['tier'] === 't3');
     assert.ok(t3 !== undefined, 'the summary writes its own decision row');
     assert.equal(t3['decision'], 'run-t3');
     assert.equal(t3['reason'], 'post-fold-harness-reading');
+    assert.equal(t3['reading'], 200_000);
+    assert.equal(t3['source'], 'host');
     const summarized = records.find(r => r.kind === 't3-summarized');
     assert.ok(summarized !== undefined, 'the summary lands in the fold\'s own step');
     assert.ok(records.indexOf(fold) < records.indexOf(t3!) && records.indexOf(t3!) < records.indexOf(summarized!),
@@ -1313,10 +1323,7 @@ async function hijackT3ThroughMount(options: {
     mount.observe(session, session.emitUsage(95_000, 10, 1));
     await mount.runStep(session, { turn: 11, step: 1 });
     options.afterFold?.(session);
-    // ADR-0129 decision 4: the fold is written at the host point, and the summary
-    // it may owe runs at the next boundary whose measured reading is over the
-    // line. That boundary's probe is under its point, so no second fold competes.
-    hijackStep = false;
+    // Exercise the summary directly so this fixture can test the stream deadline.
     await applyT3Summary({
       session,
       entry: initial.entry,
@@ -2104,7 +2111,7 @@ test('ISSUE-1030: a `/cremate` marker step never runs the queued tier 2', async 
   }
 });
 
-test('ADR-0100: a forced tier-1 pass precedes tier 3 too, and tier 3 prices on its post-pass surface (R2)',
+test('a forced tier-1 pass precedes the fold, then the folded surface decides tier 3',
   async () => {
     const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-t1-t3-'));
     const records: RacoonsJournalRecord[] = [];
@@ -2124,10 +2131,11 @@ test('ADR-0100: a forced tier-1 pass precedes tier 3 too, and tier 3 prices on i
       llm: kit.llm,
       journal: (record) => { records.push(record); },
       estimateMessage: hostEstimateMessage,
-      hostCompaction: async () => {
+      hostCompaction: async (session) => {
         if (!hijackStep) {
           return { ...hijackPointAt(preHijackReading), thresholdTokens: 200_000 };
         }
+        if (session.surface?.replaceGeneration) return hijackPointAt(150_000);
         if (firstHijackProbe < 0) {
           firstHijackProbe = 1;
           return hijackPointAt(130_000);
@@ -2163,18 +2171,16 @@ test('ADR-0100: a forced tier-1 pass precedes tier 3 too, and tier 3 prices on i
       assert.equal(hijack['reading'], 120_000, 'the fold prices the post-pass reading');
       assert.equal(hijack['decision'], 'write-t2',
         'ADR-0129 decision 4: the fold is written at the point');
-      assert.equal(records.filter(r => r.kind === 't2-folded').length, 1,
-        'the tier-2 replacement lands');
-      assert.equal(kit.compactionAsks(), 0, 'tier 2 costs no model call');
-      // ADR-0129 decision 4: tier 3 is judged on the reading the host billed after
-      // the fold, so it runs at the next boundary — never in this step.
-      hijackStep = false;
-      mount.observe(session, session.emitUsage(150_000, 11, 1));
-      await mount.runStep(session, { turn: 12, step: 1 });
+      const fold = records.find(r => r.kind === 't2-folded');
+      assert.ok(fold !== undefined, 'the tier-2 replacement lands');
+      assert.equal(fold['postFoldReading'], 150_000);
+      const t3 = records.find(r => r.kind === 'tier-hijack' && r['tier'] === 't3');
+      assert.equal(t3?.['reading'], 150_000, 'the summary uses the folded reading');
       const t3Ask = records.find(r => r.kind === 't3-compact-ask');
       assert.ok(t3Ask !== undefined);
       assert.ok(records.indexOf(forced) < records.indexOf(hijack)
-        && records.indexOf(hijack) < records.indexOf(t3Ask),
+        && records.indexOf(hijack) < records.indexOf(fold)
+        && records.indexOf(fold) < records.indexOf(t3Ask),
       'the order is tier 1, then the fold, then the paid tier 3');
       assert.ok(records.some(r => r.kind === 't3-summarized'));
       assert.equal(kit.compactionAsks(), 1, 'tier 3 is the only paid call');
@@ -2608,7 +2614,6 @@ test('ADR-0099 R-A: a crash after the tier-3 rows land cannot re-hijack or pay a
       tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
     });
     let hijackStep = false;
-    let postFoldStep = false;
     let preHijackReading = 50_000;
     let hijackProbeCalls = 0;
     const mount = createRacoonsMount({
@@ -2617,11 +2622,11 @@ test('ADR-0099 R-A: a crash after the tier-3 rows land cannot re-hijack or pay a
       llm,
       journal: (record) => { records.push(record); },
       estimateMessage: hostEstimateMessage,
-      hostCompaction: async () => {
-        if (postFoldStep) return { ...hijackPointAt(150_000), thresholdTokens: 200_000 };
+      hostCompaction: async (session) => {
         if (!hijackStep) {
           return { ...hijackPointAt(preHijackReading), thresholdTokens: 200_000 };
         }
+        if (session.surface?.replaceGeneration) return hijackPointAt(150_000);
         hijackProbeCalls += 1;
         return hijackProbeCalls === 1 ? hijackPointAt(190_000) : hijackPointAt(120_000);
       },
@@ -2637,13 +2642,12 @@ test('ADR-0099 R-A: a crash after the tier-3 rows land cannot re-hijack or pay a
       mount.observe(session, session.emitUsage(950, 10, 1));
       preHijackReading = 95_000;
       await mount.runStep(session, { turn: 11, step: 1 });
-      // ADR-0129 decision 4: the fold is written at the point; the summary it
-      // owes is bought by the next boundary's measured reading.
+      assert.equal(compactionCalls, 1, 'the post-fold reading bought tier 3 once');
       hijackStep = false;
-      postFoldStep = true;
+      preHijackReading = 150_000;
       mount.observe(session, session.emitUsage(1_500, 11, 1));
       await mount.runStep(session, { turn: 12, step: 1 });
-      assert.equal(compactionCalls, 1, 'the measured reading bought tier 3 once');
+      assert.equal(compactionCalls, 1, 'the next boundary does not buy another summary');
       assert.ok(records.some(r => r.kind === 'usage-reconciled' && r['inputTokens'] === 1_500),
         'billed usage is telemetry after the fold');
       assert.equal(queuedAtT3, false,
@@ -2947,20 +2951,20 @@ test('ADR-0099 R-C: a host prune that reaches under the threshold stands the hij
     const mount = prunerTestMount(root, records, pruned, 80_000, phase);
     try {
       const session = makeMockSession('sess-pruned');
-       // The host point is carried across the host trim when the trim lands
-       // under the threshold, so the already-fired boundary still runs.
       const entry = await armQueuedTier2(mount, session, 120_000,
         () => { phase.reading = 105_000; }, () => { phase.reading = 120_000; },
         () => { phase.reading = 50_000; });
       phase.hijack = true;
       await mount.runStep(session, { turn: 29, step: 1 });
       assert.deepEqual(pruned, [session.id], 'the host pruner ran once');
+      const observation = records.filter(r => r.kind === 'prune-threshold').at(-1);
+      assert.equal(observation?.['crossed'], false, 'tier 1 did not fire on this step');
       const line = records.find(r => r.kind === 'tier-hijack-prune');
-       assert.ok(line !== undefined, 'the prune decision is journaled by name');
-       assert.equal(line['decision'], 'proceed');
-       assert.equal(records.filter(r => r.kind === 'tier-hijack').length, 1,
-         'the carried host point runs the hijack');
-       assert.equal(entry.pruneTrigger.tierState.t2Queued, false, 'the hijack spends the queue');
+      assert.equal(line?.['decision'], 'stand-down');
+      assert.equal(records.filter(r => r.kind === 'tier-hijack').length, 0);
+      assert.equal(entry.pruneTrigger.tierState.t2Queued, true, 'the queue stays intact');
+      const stored = readPruneTriggerState(resolveSessionStorage(root, session.id));
+      assert.equal(stored?.t2Queued, true, 'the stored queue stays intact');
     } finally {
       await mount.close();
       rmSync(root, { recursive: true, force: true });
@@ -3034,11 +3038,9 @@ test('ISSUE-1457: a host pruner published after the mount is used at the hijack'
     await mount.runStep(session, { turn: 29, step: 1 });
     assert.deepEqual(pruned, [session.id], 'the late-published host pruner ran once');
     const line = records.find(record => record.kind === 'tier-hijack-prune');
-     assert.ok(line !== undefined, 'the prune decision is journaled by name');
-     assert.equal(line['decision'], 'proceed');
-     assert.equal(records.filter(record => record.kind === 'tier-hijack').length, 1,
-       'the carried host point runs the late published hijack');
-     assert.equal(entry.pruneTrigger.tierState.t2Queued, false, 'the hijack spends the queue');
+    assert.equal(line?.['decision'], 'stand-down');
+    assert.equal(records.filter(record => record.kind === 'tier-hijack').length, 0);
+    assert.equal(entry.pruneTrigger.tierState.t2Queued, true, 'the queue stays intact');
   } finally {
     await mount.close();
     rmSync(root, { recursive: true, force: true });
@@ -3056,7 +3058,7 @@ test('ADR-0099 R3/R-D: the write rule admits floor(0.45 × W) and rejects one to
       'one token over the line writes no tier-2 row and runs tier 3');
   });
 
-test('ADR-0104/0126: the 200,000 host point caps nothing; the 134,464 row waits for growth and the pre-step arm at the line runs the pass and T3',
+test('the host point runs the ladder before ordinary tier-1 growth reaches its target',
   async () => {
     const root = mkdtempSync(join(tmpdir(), 'cremator-adr0104-cap-'));
     const records: RacoonsJournalRecord[] = [];
@@ -3070,8 +3072,6 @@ test('ADR-0104/0126: the 200,000 host point caps nothing; the 134,464 row waits 
       contextWindowTokens: 200_000,
       pruneThresholdTokens: 100_000,
       pruneAskGrammar: '3option',
-      // The four-turn tail leaves the T2 dry fold unable to reach 45%, so the
-      // armed hijack runs T3, and the T3 cut has a prefix to summarize.
       tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
     });
     const mount = createRacoonsMount({
@@ -3082,9 +3082,11 @@ test('ADR-0104/0126: the 200,000 host point caps nothing; the 134,464 row waits 
       estimateMessage: hostEstimateMessage,
       // ADR-0126: the host point is where the chain runs and never a fire
       // target, so the probe only reports the reading the boundary judges.
-      hostCompaction: async () => {
+      hostCompaction: async (session) => {
         probeCalls += 1;
-        return { found: true, reading: hostReading, thresholdTokens: 134_464,
+        const reading = hostReading === 134_464 && session.surface?.replaceGeneration
+          ? 140_001 : hostReading;
+        return { found: true, reading, thresholdTokens: 134_464,
           windowTokens: 200_000, source: 'host' };
       },
     });
@@ -3157,30 +3159,19 @@ test('ADR-0104/0126: the 200,000 host point caps nothing; the 134,464 row waits 
       assert.equal(pointHijack['decision'], 'write-t2',
         'the fold is written at the point');
 
-      // The next boundary reads 140,000 — the stop line, and the fold's own
-      // measured result, because the host billed this request on the folded
-      // surface. It is over the 90,001 line, so the paid summary is owed here.
-      records.length = 0;
-      hostReading = 140_000;
-      mount.observe(session, session.emitUsage(140_000, 21, 3));
-      await mount.runStep(session, { turn: 21, step: 3 });
-      const measureRow = records.filter(record => record['kind'] === 'prune-threshold').at(-1);
-      assert.ok(measureRow !== undefined);
-      assert.equal(measureRow['estimatedTokens'], 140_000);
-      assert.equal(measureRow['tierReason'], 'baseline',
-        'the fold\'s measured result is this boundary\'s baseline');
-      assert.equal(measureRow['t2Queued'], true, 'over the line, so the summary is owed');
-      assert.equal(records.filter(record => record['kind'] === 't3-summarized').length, 1,
-        'the measured reading after the fold buys the summary');
+      const fold = records.find(record => record.kind === 't2-folded');
+      assert.equal(fold?.['postFoldReading'], 140_001);
       const t3Row = records.find(record => record['kind'] === 'tier-hijack'
         && record['decision'] === 'run-t3');
-      assert.ok(t3Row !== undefined, 'the owed summary names itself');
+      assert.equal(t3Row?.['reading'], 140_001, 'the measured fold reaches the tier-3 line');
+      assert.equal(records.filter(record => record['kind'] === 't3-summarized').length, 1,
+        'the summary lands at the host point');
 
       records.length = 0;
       hostReading = 4_000;
       mount.observe(session, session.emitUsage(4_000, 21, 4));
       await mount.runStep(session, { turn: 21, step: 4 });
-      assert.ok(kit.pruneAsks() >= 1, 'no second pass after the fold');
+      assert.equal(kit.pruneAsks(), 1, 'the reduced context needs no second pass');
     } finally {
       await mount.close();
       rmSync(root, { recursive: true, force: true });
@@ -3260,15 +3251,13 @@ test('ADR-0105/0129: a first host row at the 134,464 point fires tier 1 and the 
       assert.ok(records.some(record => record['kind'] === 't2-folded'
         || record['kind'] === 't2-fold-skipped' || record['kind'] === 't3-compact-ask'),
       'the fold is written at the point, or the host refuses it by name');
-      // ADR-0129 decisions 4-5: no paid call in the fold's own step. The fold's
-      // text carries the kept results here (about 164,500 by the count), under
-      // the 90% line this case sets by more than the band; the next bill confirms.
       const fold = records.find(record => record['kind'] === 't2-folded');
       assert.equal(fold?.['foldCountVerdict'], 'under',
         'the count of the folded chat is under the line by more than the band');
-    assert.equal(fold?.['tier3Decision'], 'post-fold-harness-reading');
+      assert.equal(fold?.['tier3Decision'], 'post-fold-harness-reading');
+      assert.equal(fold?.['postFoldReading'], 134_464);
       assert.equal(records.filter(record => record['kind'] === 't3-summarized').length, 0,
-      'tier 3 waits for the harness reading after the fold');
+        'the folded context sits below the tier-3 line');
       assert.equal(kit.pruneAsks(), 1, 'one forced tier-1 ask');
       assert.equal(kit.compactionAsks(), 0, 'no paid call in the fold\'s own step');
     } finally {

@@ -101,19 +101,29 @@ function partialLineShare(
 export async function applyOpencodeAskVerdicts(
   input: OpencodeAskApplyInput,
 ): Promise<boolean> {
+  return (await applyOpencodeAskVerdictsWithOutcome(input)).status === 'applied';
+}
+
+type OpencodeAskApplyOutcome =
+  | { readonly status: 'applied' | 'unchanged' }
+  | { readonly status: 'failed'; readonly message: string };
+
+export async function applyOpencodeAskVerdictsWithOutcome(
+  input: OpencodeAskApplyInput,
+): Promise<OpencodeAskApplyOutcome> {
   const { entry, messages, snapshot, window, journal } = input;
   const hostWindow = input.hostWindow ?? null;
   const windowField = hostWindow === null
     ? { contentEstimate: window } : { window: hostWindow };
-  if (entry.askInFlight) return false;
-  if (!Number.isSafeInteger(window) || window <= 0) return false;
+  if (entry.askInFlight) return { status: 'unchanged' };
+  if (!Number.isSafeInteger(window) || window <= 0) return { status: 'unchanged' };
   const plan = input.plan ?? buildOpencodePassPlan({
     sessionId: entry.sessionId, snapshot, messages,
     round: input.round ?? Math.max(1, entry.passRound),
     ...(entry.dedupeClasses === undefined ? {} : { classes: entry.dedupeClasses }),
   });
   if (plan === null) {
-    if (input.keepAbsentVerdicts === true) return false;
+    if (input.keepAbsentVerdicts === true) return { status: 'unchanged' };
     for (const unitId of entry.askVerdicts.keys()) {
       entry.askedUnitIds.delete(unitId);
       entry.retriedUnitIds.delete(unitId);
@@ -122,7 +132,7 @@ export async function applyOpencodeAskVerdicts(
     entry.askVerdicts.clear();
     entry.durableAskVerdicts.clear();
     entry.persistAskState();
-    return false;
+    return { status: 'unchanged' };
   }
   const unitBy = new Map(plan.units.map(unit => [unit.id, unit] as const));
   const rowOfUnit = new Map(plan.askRows.map(row => [row.unit.id, row] as const));
@@ -215,10 +225,10 @@ export async function applyOpencodeAskVerdicts(
   try {
     document = applyPruneAnswers(plan, texts, { indices, stamps: plan.stamps });
   } catch (error) {
-    journal('ask-error', { sessionId: entry.sessionId, origin: 'step', stage: 'merge',
-      message: error instanceof Error ? error.message : String(error) });
+    const message = error instanceof Error ? error.message : String(error);
+    journal('ask-error', { sessionId: entry.sessionId, origin: 'step', stage: 'merge', message });
     entry.persistAskState();
-    return false;
+    return { status: 'failed', message };
   }
   const rewrites = await appliedRewritesAt(entry.ledger, entry.sessionId, snapshot.revision);
   const eventId = opencodeAskEventId(entry.sessionId, snapshot.revision, rewrites);
@@ -251,7 +261,7 @@ export async function applyOpencodeAskVerdicts(
   if (withheldKeepDeleted) entry.persistAskState();
   if (document.removals.length === 0) {
     entry.persistAskState();
-    return false;
+    return { status: 'unchanged' };
   }
   if (plan.l1.removals.length + plan.dedupe.removals.length > 0) {
     entry.passRemovalsApplied = true;
@@ -350,7 +360,10 @@ export async function applyOpencodeAskVerdicts(
     }
   }
   entry.persistAskState();
-  return applied;
+  return applied ? { status: 'applied' } : {
+    status: 'failed',
+    message: refusal?.detail ?? `The planned removals did not apply (${result.reason ?? result.status}).`,
+  };
 }
 
 function recallIdsByForgottenNode(

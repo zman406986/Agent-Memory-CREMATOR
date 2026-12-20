@@ -2,9 +2,8 @@
 import assert from 'node:assert/strict';
 import { runSuite, test } from './support/cases.mjs';
 import { DEFAULT_TIERED_COMPACTION, PruneWindowTrigger } from '@cremator/core';
-import type { TieredCompactionConfig } from '@cremator/core';
-import { quoteT2Fold, runHijackPoint } from '../src/tiered-compaction.js';
-import { countFoldedChat } from '../src/folded-chat-count.js';
+import type { SessionSnapshot, TieredCompactionConfig } from '@cremator/core';
+import { quoteT2Fold, runHijackPoint, runQueuedTierThree } from '../src/tiered-compaction.js';
 import type {
   DshLlmChunk, DshLlmService, DshLlmStreamOptions, DshMountSession, RacoonsJournalRecord,
   HostCompactionPoint, RacoonsSessionEntry,
@@ -132,7 +131,7 @@ interface HijackRun {
   readonly trigger: PruneWindowTrigger;
   readonly decision: string | undefined;
   readonly summaries: number;
-  readonly session: DshMountSession;
+  readonly observeNextReading: (reading: number) => Promise<void>;
 }
 
 async function runQueuedHijack(input: {
@@ -143,6 +142,7 @@ async function runQueuedHijack(input: {
   readonly t1PassFinished?: boolean;
   readonly queued?: boolean;
   readonly probeHostCount?: (fallbackReading: number) => Promise<HostCompactionPoint>;
+  readonly postReading?: number | null;
   readonly press?: boolean;
   readonly uncountable?: boolean;
 }): Promise<HijackRun> {
@@ -169,6 +169,11 @@ async function runQueuedHijack(input: {
     t2Queued: queued,
   });
   assert.equal(trigger.tierTwoQueued, queued, 'the record\'s queue is what the restart carries');
+  const made = makeSession('sess-escalation', input.turns ?? 14);
+  const session = input.uncountable === true
+    ? Object.create(made, { requestHeader: { value: () => undefined } }) as DshMountSession
+    : made;
+  let syncedGeneration = -1;
   const entry = {
     sessionId: 'sess-escalation',
     pruneRounds: 0,
@@ -178,30 +183,37 @@ async function runQueuedHijack(input: {
     keptUnits: new Map(),
     compactionGeneration: 0,
     billedPromptTokens: null,
+    port: { snapshot: async () => ({ revision: String(syncedGeneration) }) },
   } as unknown as RacoonsSessionEntry;
-  const made = makeSession('sess-escalation', input.turns ?? 14);
-  const session = input.uncountable === true
-    ? Object.create(made, { requestHeader: { value: () => undefined } }) as DshMountSession
-    : made;
   const estimate = { contentTokens: input.reading, prefixTokens: 0, totalTokens: input.reading };
   const journal = (kind: string, fields: Record<string, unknown>): void => {
     records.push({ kind, atMs: 1, ...fields } as unknown as RacoonsJournalRecord);
   };
-  await runHijackPoint({
+  const shared = {
     session,
     entry,
     tiered: input.tiered,
-    turn: 1,
-    step: 1,
-    reading: input.reading,
     estimate,
     prefix: null,
     llm,
     target: undefined,
     journal,
-    syncPass: () => {},
-    measureRequest: () => estimate,
+    syncPass: () => { syncedGeneration = entry.compactionGeneration; },
+    measureRequest: (_entry: RacoonsSessionEntry, snapshot: SessionSnapshot) => {
+      if (snapshot.revision !== String(entry.compactionGeneration) || entry.compactionGeneration < 1) {
+        throw new Error('cannot measure before synchronizing the splice');
+      }
+      if (input.postReading === null) throw new Error('no local estimate');
+      const reading = input.postReading ?? 80_000;
+      return { contentTokens: reading, prefixTokens: 0, totalTokens: reading };
+    },
     estimateMessage,
+  };
+  await runHijackPoint({
+    ...shared,
+    turn: 1,
+    step: 1,
+    reading: input.reading,
     hijack: {
       reading: input.reading,
       thresholdTokens: input.hostPointTokens,
@@ -214,8 +226,13 @@ async function runQueuedHijack(input: {
   });
   const hijack = records.find(record => record.kind === 'tier-hijack');
   return {
-    records, trigger, summaries, session,
+    records, trigger,
+    get summaries() { return summaries; },
     decision: hijack?.['decision'] as string | undefined,
+    async observeNextReading(reading) {
+      trigger.observeTier(reading, { billed: true });
+      await runQueuedTierThree({ ...shared, turn: 2, step: 1, reading, readingScale: 'host' });
+    },
   };
 }
 
@@ -256,7 +273,9 @@ test('a fold leaving the count over the tier-3 line by more than the band runs t
   assert.equal(t3['decision'], 'run-t3');
   assert.equal(t3['reason'], 'post-fold-harness-reading');
   assert.equal(t3['source'], 'local', 'the count is the product\'s own, not a host reading');
-  assert.equal(t3['reading'], READING, 'the summary is bought on the post-fold harness reading');
+  assert.equal(t3['reading'], 80_000, 'the summary uses the synchronized estimate');
+  assert.equal(fold['postFoldReading'], 80_000);
+  assert.equal(fold['postFoldScale'], 'local');
   assert.equal(run.summaries, 1, 'the paid call runs in the fold\'s own step');
   assert.ok(run.records.some(record => record.kind === 't3-summarized'));
   const state = run.trigger.snapshot();
@@ -265,33 +284,36 @@ test('a fold leaving the count over the tier-3 line by more than the band runs t
   assert.equal(state.baselinePending, false, 'the summary\'s own result is the baseline');
 });
 
-test('a fold leaving the count under the tier-3 line by more than the band runs no tier 3, and the next bill decides', async () => {
-  const tiered = { ...KEPT_FOUR, tierLineRatio: 0.25 };
-  const run = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000 });
+test('an automatic fold settles below the tier-3 line on the synchronized local estimate', async () => {
+  const tiered = { ...KEPT_FOUR, t2PostPassRatio: 0.2, tierLineRatio: 0.25 };
+  const run = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000,
+    postReading: 49_000 });
   assert.equal(run.decision, 'write-t2');
   const fold = foldRowOf(run);
-  const count = countFoldedChat(run.session);
-  assert.ok(count.ok, 'the folded surface can be counted');
   assert.equal(typeof fold['foldCount'], 'number', 'the row carries a count of the folded chat');
   assert.equal(fold['foldCountLine'], 50_001);
   assert.equal(fold['foldCountBand'], 5_000);
   assert.equal(fold['foldCountVerdict'], 'under');
-  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading',
-    'the bill confirms the count even when it is under by more than the band');
-  assert.equal(fold['hostCountSource'], 'not-asked', 'no probe was given, and none was invented');
-  assert.equal(run.summaries, 1, 'the post-fold harness reading runs tier 3');
+  assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
+  assert.equal(fold['postFoldReading'], 49_000);
+  assert.equal(fold['postFoldScale'], 'local');
+  assert.equal(fold['hostCountSource'], 'not-asked');
   const state = run.trigger.snapshot();
-  assert.equal(state.t2Count, 0, 'the post-fold tier 3 consumes the tier-2 count');
+  assert.equal(state.t2Count, 1);
+  assert.equal(state.lastFireUsage, 49_000);
   assert.equal(state.baselinePending, false, 'the post-fold harness reading establishes the new baseline');
-  assert.equal(state.baselineReason, null);
+  await run.observeNextReading(52_000);
+  assert.equal(run.trigger.tierThreePending, false);
+  assert.equal(run.summaries, 0, 'later growth cannot reopen the fold decision');
 });
 
-test('a count inside the band runs no tier 3 now; the next bill decides', async () => {
+test('the local estimate at the tier-3 line runs tier 3 with a kept-row count inside the band', async () => {
   const tiered = { ...KEPT_FOUR, tierLineRatio: 0.2 };
   const postFold = postFoldOf(tiered);
   assert.ok(postFold < 120_001 && postFold >= 40_001,
     `the priced depth must stay under the tier-2 line and over the tier-3 line (${String(postFold)})`);
-  const run = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000 });
+  const run = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000,
+    postReading: 40_001 });
   const hijack = run.records.find(record => record.kind === 'tier-hijack');
   assert.ok(hijack !== undefined);
   assert.equal(hijack['postFoldTokens'], postFold, 'the dry depth is the one the quote priced');
@@ -303,23 +325,37 @@ test('a count inside the band runs no tier 3 now; the next bill decides', async 
   assert.equal(fold['foldCountBand'], 4_000);
   assert.equal(fold['foldCountVerdict'], 'within-band');
   assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
+  assert.equal(fold['postFoldReading'], 40_001);
   assert.equal(run.summaries, 1);
   assert.equal(run.trigger.snapshot().t2Count, 0);
 });
 
-test('the host probe\'s count is written on the fold\'s row as a cross-check and decides nothing', async () => {
+test('one host probe after the fold supplies the journal, baseline and tier-3 decision', async () => {
   const tiered = { ...KEPT_FOUR, tierLineRatio: 0.25 };
+  const fallbackReadings: number[] = [];
   const answering = await runQueuedHijack({
     tiered, reading: READING, hostPointTokens: 300_000,
-    probeHostCount: async () => ({ found: true, reading: 999_999, thresholdTokens: 320_000,
-      windowTokens: WINDOW, source: 'host' }),
+    probeHostCount: async fallbackReading => {
+      fallbackReadings.push(fallbackReading);
+      return { found: true, reading: fallbackReadings.length === 1 ? 49_001 : 90_000,
+        thresholdTokens: 320_000, windowTokens: WINDOW, source: 'host' };
+    },
   });
   const fold = foldRowOf(answering);
-  assert.equal(fold['hostCount'], 999_999);
+  assert.deepEqual(fallbackReadings, [80_000], 'the only probe gets the synchronized local estimate');
+  assert.equal(fold['hostCount'], 49_001);
   assert.equal(fold['hostCountSource'], 'host');
-  assert.equal(fold['foldCountVerdict'], 'under');
-  assert.equal(answering.summaries, 1, 'the post-fold harness reading decides independently of the host count');
+  assert.equal(fold['postFoldReading'], 49_001);
+  assert.equal(fold['postFoldScale'], 'host');
+  assert.equal(answering.trigger.snapshot().lastFireUsage, 49_001);
+  assert.equal(answering.trigger.snapshot().baselinePending, false);
+  await answering.observeNextReading(52_000);
+  assert.equal(answering.trigger.tierThreePending, false);
+  assert.equal(answering.summaries, 0);
+});
 
+test('a failed host probe leaves its error and uses the local estimate', async () => {
+  const tiered = { ...KEPT_FOUR, tierLineRatio: 0.25 };
   const failing = await runQueuedHijack({
     tiered, reading: READING, hostPointTokens: 300_000,
     probeHostCount: async () => { throw new Error('probe down'); },
@@ -329,10 +365,12 @@ test('the host probe\'s count is written on the fold\'s row as a cross-check and
   assert.equal(failed['hostCountSource'], 'threw');
   assert.equal(failed['hostCountReason'], 'probe down');
   assert.equal(failed['foldCountVerdict'], 'under');
+  assert.equal(failed['postFoldReading'], 80_000);
+  assert.equal(failed['postFoldScale'], 'local');
   assert.equal(failing.summaries, 1);
 });
 
-test('a count that cannot be taken is named on the row and the next bill decides', async () => {
+test('a kept-row count that cannot be taken is named on the row', async () => {
   const tiered = { ...KEPT_FOUR, tierLineRatio: 0.17 };
   const run = await runQueuedHijack({
     tiered, reading: READING, hostPointTokens: 300_000, uncountable: true,
@@ -345,12 +383,26 @@ test('a count that cannot be taken is named on the row and the next bill decides
   assert.equal(fold['foldCountVerdict'], 'unavailable');
   assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
   assert.equal(run.summaries, 0);
-  const state = run.trigger.snapshot();
-  assert.equal(state.baselinePending, true);
-  assert.equal(state.baselineReason, null, 'without a harness reading the baseline remains pending');
+  assert.equal(run.trigger.snapshot().baselinePending, false);
 });
 
-test('a press starts no tier 3 from a count over the line; the next bill decides for it', async () => {
+test('an unavailable post-fold reading defers tier 3 until the next harness reading', async () => {
+  const tiered = { ...KEPT_FOUR, tierLineRatio: 0.25 };
+  const run = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000,
+    postReading: null });
+  const fold = foldRowOf(run);
+  assert.equal(fold['postFoldReading'], null);
+  assert.equal(fold['postFoldScale'], null);
+  assert.equal(fold['tier3Decision'], 'awaiting-post-fold-reading');
+  assert.equal(run.summaries, 0);
+  const state = run.trigger.snapshot();
+  assert.equal(state.baselinePending, true);
+  assert.equal(state.baselineReason, 'post-t2');
+  await run.observeNextReading(50_001);
+  assert.equal(run.summaries, 1, 'the next harness reading reaches the tier-3 line');
+});
+
+test('a manual fold gives the next harness reading the tier-3 decision', async () => {
   const tiered = { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.6, tierLineRatio: 0.17,
     keepReasoningTurns: 12 };
   const automatic = await runQueuedHijack({ tiered, reading: READING, hostPointTokens: 300_000 });
@@ -367,6 +419,9 @@ test('a press starts no tier 3 from a count over the line; the next bill decides
   assert.equal(fold['foldCountVerdict'], 'over', 'the row states the count as it is');
   assert.equal(fold['tier3Decision'], 'manual-no-tier3', 'a press buys no summary');
   assert.equal(press.summaries, 0);
+  assert.equal(press.trigger.snapshot().baselineReason, 'post-t2');
+  await press.observeNextReading(34_001);
+  assert.equal(press.summaries, 1, 'the next harness reading reaches the tier-3 line');
 });
 
 test('a post-pass total under the tier-2 share ends the ladder at the host point (rule 3)', async () => {

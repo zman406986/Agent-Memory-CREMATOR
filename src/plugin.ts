@@ -43,7 +43,7 @@ import { JudgeRouteError, judgeRouteOf, normalizeJudgeRoute } from './route.js';
 import type { JudgeRoute } from './route.js';
 import { captureMainRequest, createMainWireCapture, isRawEmptyContent } from './main-wire.js';
 import type { CapturedMainRequest, MainWireCapture } from './main-wire.js';
-import { registerCrematedRoute } from './cremated-route.js';
+import { registerCrematedRoute, type HandoffStall } from './cremated-route.js';
 import { registerCremateRoute } from './cremate-route.js';
 import { registerPolicyRoute, windowSourceOf } from './policy-route.js';
 import type { PolicyTriggerView } from './policy-route.js';
@@ -4233,8 +4233,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
           windowTokens: fallbackWindow, source: 'fallback',
           reason: 'host-point-reached' };
       }
-      const pointBeforeHostTrim = point.found && point.reading >= point.thresholdTokens
-        ? point : null;
+      const pointBeforeHostTrim = pendingT1 && !prunePassRan
+        && point.found && point.reading >= point.thresholdTokens ? point : null;
       let prunerPrice: HostCompactionPoint | null = null;
       if (point.found && point.reading >= point.thresholdTokens) {
         const hostToolResultPruner = options.hostToolResultPrunerOf?.(session.id)
@@ -4412,9 +4412,9 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       entry.lastAssistantOutputTokens = null;
       markBaselinePendingAfterDrop(entry);
     }
-    const endEstimate = measureRequest(entry, await entry.port.snapshot(),
-      mainWire.last(entry.sessionId)?.wire ?? null);
     if (entry.prefetchEnabled === true && (entry.prefetch ?? null) !== null) {
+      const endEstimate = measureRequest(entry, await entry.port.snapshot(),
+        mainWire.last(entry.sessionId)?.wire ?? null);
       const consumed = await consumePrefetch(session, entry, {
         firedNow: false, safePoint: 'turn-end',
         reading: endEstimate.totalTokens,
@@ -4941,27 +4941,26 @@ function restoreClaimed(agent: {
   for (const message of [...restored].reverse()) prepend.call(agent?.inbox, 'next-step', message);
 }
 
-function liveAgentOf(ctx: DshMountContext, seenAgents: ReadonlyMap<string, unknown>,
-  sessionId: string): unknown {
-  const current = seenAgents.get(sessionId);
-  if (current !== undefined) return current;
+function registeredAgentOf(ctx: DshMountContext, sessionId: string): unknown {
   let registry: unknown;
   try { registry = ctx.agents; }
   catch { registry = undefined; }
-  if (registry === undefined && typeof ctx.get === 'function') {
-    try { registry = ctx.get('agents'); }
+  if (registry === undefined) {
+    try { registry = ctx.get?.('agents'); }
     catch { registry = undefined; }
   }
-  if (isRecord(registry)) {
+  if (!isRecord(registry)) return undefined;
+  try {
     const get = registry['get'];
-    if (typeof get === 'function') {
-      try {
-        const agent = get.call(registry, sessionId);
-        if (agent !== undefined && agent !== null) return agent;
-      } catch {  }
-    }
+    return typeof get === 'function' ? get.call(registry, sessionId) ?? null : undefined;
+  } catch {
+    return null;
   }
-  return undefined;
+}
+
+function liveAgentOf(ctx: DshMountContext, seenAgents: ReadonlyMap<string, unknown>,
+  sessionId: string): unknown {
+  return seenAgents.get(sessionId) ?? registeredAgentOf(ctx, sessionId) ?? undefined;
 }
 
 function executeCommandLine(registry: DshCommandRegistry | undefined,
@@ -5124,6 +5123,23 @@ interface ActivePluginMount {
   command?: CommandSurfaceState;
 }
 
+const PRUNE_HANDOFF_TIMEOUT_MS = 180_000;
+
+interface PruneHandoff {
+  readonly session: DshMountSession;
+  readonly agent: object;
+  readonly turn: number;
+  readonly step: number;
+  automatic: boolean;
+  started: boolean;
+  disarm?: () => void;
+}
+
+interface PruneHandoffStall {
+  readonly handoff: PruneHandoff;
+  cancellation: HandoffStall;
+}
+
 interface MountHookState {
   readonly preStep: WeakSet<object>;
   readonly request: WeakSet<object>;
@@ -5137,11 +5153,9 @@ interface MountHookState {
   }>;
   readonly reportedMissingRebuildHooks: WeakSet<RebuildHandoff>;
   readonly rebuiltSteps: WeakMap<DshMountSession, { stepKey: string; lastSeqBeforeBlock: number }>;
-  readonly pruneHandoffs: WeakMap<DshMountSession, {
-    readonly turn: number;
-    readonly step: number;
-    started: boolean;
-  }>;
+  readonly pruneHandoffs: Map<string, PruneHandoff>;
+  readonly pruneStalls: Map<string, PruneHandoffStall>;
+  closed: boolean;
 }
 
 function oncePerDispatch<Payload extends object>(active: WeakSet<object>,
@@ -5903,10 +5917,29 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         openedRebuildSteps: new WeakMap(),
         reportedMissingRebuildHooks: new WeakSet(),
         rebuiltSteps: new WeakMap(),
-        pruneHandoffs: new WeakMap(),
+        pruneHandoffs: new Map(),
+        pruneStalls: new Map(),
+        closed: false,
       };
       const { seenAgents, rebuildHandoffs, openedRebuildSteps, reportedMissingRebuildHooks,
-        rebuiltSteps, pruneHandoffs } = hooks;
+        rebuiltSteps, pruneHandoffs, pruneStalls } = hooks;
+      const pruneHandoffOf = (session: DshMountSession): PruneHandoff | undefined => {
+        const handoff = pruneHandoffs.get(session.id);
+        return handoff?.session === session ? handoff : undefined;
+      };
+      const clearPruneHandoff = (handoff: PruneHandoff | undefined): void => {
+        if (handoff === undefined) return;
+        handoff.disarm?.();
+        if (pruneHandoffs.get(handoff.session.id) === handoff) {
+          pruneHandoffs.delete(handoff.session.id);
+        }
+      };
+      const clearPruneStall = (session: DshMountSession, agent?: object): void => {
+        const handoff = pruneStalls.get(session.id)?.handoff;
+        if (handoff?.session === session && (agent === undefined || handoff.agent === agent)) {
+          pruneStalls.delete(session.id);
+        }
+      };
       const hostCompaction = createHostCompactionProbe(ctx, llm,
         (provider, model) => mount.storedWindowOf(provider, model),
         (provider, model) => mount.storedCompletionDefaultOf(provider, model),
@@ -5976,7 +6009,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               const disposeCounter = registerCrematedRoute(webServer, mount, {
                 warn,
                 journal: fields => mount.emitJournal('route-registration-error', fields),
-              });
+              }, sessionId => pruneStalls.get(sessionId)?.cancellation);
               if (disposeCounter !== null) disposers.push(disposeCounter);
               const disposePolicy = registerPolicyRoute(webServer, {
                 sessions: mount.sessions,
@@ -6048,6 +6081,9 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
               activePluginMounts.delete(registryKey);
             }
           }
+          hooks.closed = true;
+          for (const handoff of pruneHandoffs.values()) clearPruneHandoff(handoff);
+          pruneStalls.clear();
           disposeCommandSurface(ownedSurface);
           await mount.close();
         } finally {
@@ -6188,9 +6224,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       ctx.on('session/event', (session: DshMountSession, event: DshMountEvent) => {
         if (event?.type === 'step/start' && isRecord(event.data)) {
           const { turn, step } = event.data;
-          const pruneHandoff = pruneHandoffs.get(session);
-          if (pruneHandoff !== undefined && !pruneHandoff.started
+          const pruneHandoff = pruneHandoffOf(session);
+          if (pruneHandoff?.automatic && !pruneHandoff.started
             && pruneHandoff.turn === turn && pruneHandoff.step === step) {
+            pruneHandoff.disarm?.();
             pruneHandoff.started = true;
             mount.emitJournal('prune-handoff', { sessionId: session.id, turn, step,
               seq: event.seq, phase: 'step/start' });
@@ -6200,17 +6237,25 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             && isCount(turn) && isCount(step)) {
             openedRebuildSteps.set(session, { handoff: new WeakRef(handoff), turn, step });
           }
+        } else if (event?.type === 'turn/start' && isRecord(event.data)) {
+          const handoff = pruneHandoffOf(session);
+          const turn = event.data['turn'];
+          if (handoff !== undefined && isCount(turn) && turn > handoff.turn) {
+            clearPruneHandoff(handoff);
+          }
         } else if (event?.type === 'turn/end') {
-          const handoff = pruneHandoffs.get(session);
-          pruneHandoffs.delete(session);
-          if (handoff !== undefined && !handoff.started && isRecord(event.data)
-            && event.data['turn'] === handoff.turn) {
-            mount.emitJournal('prune-handoff', { sessionId: session.id, turn: handoff.turn,
-              step: handoff.step, seq: event.seq, phase: 'turn/end' });
+          const handoff = pruneHandoffOf(session);
+          if (handoff !== undefined && isRecord(event.data) && event.data['turn'] === handoff.turn) {
+            clearPruneHandoff(handoff);
+            if (handoff.automatic && !handoff.started) {
+              mount.emitJournal('prune-handoff', { sessionId: session.id, turn: handoff.turn,
+                step: handoff.step, seq: event.seq, phase: 'turn/end' });
+            }
           }
         } else if (event?.type === 'session/end') {
           openedRebuildSteps.delete(session);
-          pruneHandoffs.delete(session);
+          clearPruneHandoff(pruneHandoffOf(session));
+          clearPruneStall(session);
         }
         try { mount.observe(session, event); }
         catch (error) {
@@ -6245,12 +6290,15 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       ctx.on('agent/disposed', (payload: {
         agent?: { session?: DshMountSession };
       }) => {
-        const session = payload?.agent?.session;
-        if (session === undefined) return;
+        const agent = payload?.agent;
+        const session = agent?.session;
+        if (agent === undefined || session === undefined) return;
         const sessionId = String(session.id);
         openedRebuildSteps.delete(session);
-        pruneHandoffs.delete(session);
-        if (seenAgents.get(sessionId) === payload.agent) seenAgents.delete(sessionId);
+        const handoff = pruneHandoffOf(session);
+        if (handoff?.agent === agent) clearPruneHandoff(handoff);
+        clearPruneStall(session, agent);
+        if (seenAgents.get(sessionId) === agent) seenAgents.delete(sessionId);
         mount.abandonCremateWaits(sessionId,
           'the agent was disposed before the cremation pass ran');
         mount.flushOwed(sessionId, session);
@@ -6259,8 +6307,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       ctx.on('session/disposed', (session: DshMountSession) => {
         if (session === undefined || typeof session.id !== 'string') return;
         openedRebuildSteps.delete(session);
-        pruneHandoffs.delete(session);
-        seenAgents.delete(session.id);
+        clearPruneHandoff(pruneHandoffOf(session));
+        clearPruneStall(session);
+        const agent = seenAgents.get(session.id);
+        if (isRecord(agent) && agent['session'] === session) seenAgents.delete(session.id);
         void mount.endSession(session, 'session/disposed');
       });
 
@@ -6286,6 +6336,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       ctx.on('agent/pre-step', oncePerDispatch(hooks.preStep, async (payload: {
         agent?: {
           session?: DshMountSession;
+          status?: 'idle' | 'running';
+          cancel?(cause: { kind: 'hook'; reason: string }, options: { keepInbox: true }): void;
           inbox?: { prepend?(target: string, message: unknown): void };
           send?(message: unknown, target: string, wakeup: boolean): void;
           followup?(message: unknown): void;
@@ -6296,19 +6348,23 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         step?: number;
         signal?: AbortSignal;
       }, next: () => unknown) => {
-        const session = payload.agent?.session;
-        if (session !== undefined) seenAgents.set(session.id, payload.agent);
+        const agent = payload.agent;
+        const session = agent?.session;
+        if (session !== undefined && !hooks.closed) seenAgents.set(session.id, agent);
         if (refreshOnPreStep) {
           try { ensureCremateCommand?.(payload.agent); }
           catch (error) {
             warn(`command re-registration: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        if (session === undefined) return next();
-        pruneHandoffs.delete(session);
+        if (agent === undefined || session === undefined || hooks.closed) return next();
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
+        clearPruneHandoff(pruneHandoffs.get(session.id));
+        if (signal?.aborted !== true && isCount(payload.turn) && isCount(payload.step)) {
+          pruneStalls.delete(session.id);
+        }
         const opened = openedRebuildSteps.get(session);
         if (opened !== undefined) {
           openedRebuildSteps.delete(session);
@@ -6342,6 +6398,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             }
           }
         }
+        const handoff: PruneHandoff = { session, agent, turn, step, automatic: false, started: false };
+        pruneHandoffs.set(session.id, handoff);
         let automaticTierOnePass = false;
         try {
           const stepResult = await mount.runStep(session,
@@ -6367,19 +6425,70 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           }
         }
         if (marker !== undefined) {
+          clearPruneHandoff(handoff);
           restoreClaimed(payload.agent, payload.messages, marker.id);
           return { kind: 'reject' };
         }
-        if (!automaticTierOnePass) return next();
-        pruneHandoffs.set(session, { turn, step, started: false });
+        if (!automaticTierOnePass || pruneHandoffOf(session) !== handoff) {
+          clearPruneHandoff(handoff);
+          return next();
+        }
+        handoff.automatic = true;
         const fields = { sessionId: session.id, turn, step, seq: session.seq ?? null };
         mount.emitJournal('prune-handoff', { ...fields, phase: 'next' });
+        const isPendingHandoff = (): boolean => !hooks.closed
+          && pruneHandoffs.get(fields.sessionId) === handoff && !handoff.started
+          && seenAgents.get(fields.sessionId) === agent && signal?.aborted !== true;
+        const isCurrentHandoff = (): boolean => {
+          if (!isPendingHandoff()) return false;
+          try {
+            const registered = registeredAgentOf(ctx, fields.sessionId);
+            return (registered === undefined || registered === agent)
+              && agent.session === session && isPendingHandoff();
+          } catch {
+            return false;
+          }
+        };
+        if (isPendingHandoff()) {
+          const startedAt = nowMs();
+          const reason = 'DSH has waited three minutes to continue after automatic Tier 1';
+          const timer = setTimeout(() => {
+            disarm();
+            if (!isCurrentHandoff()) return;
+            const elapsedMs = Math.max(PRUNE_HANDOFF_TIMEOUT_MS, nowMs() - startedAt);
+            const stall: PruneHandoffStall = { handoff, cancellation: 'unavailable' };
+            pruneStalls.set(fields.sessionId, stall);
+            warn(`${reason} (session ${fields.sessionId}, turn ${turn}, step ${step})`);
+            try {
+              const cancel = agent.cancel;
+              if (signal !== undefined && agent.status === 'running'
+                && typeof cancel === 'function' && isCurrentHandoff()) {
+                cancel.call(agent, { kind: 'hook', reason }, { keepInbox: true });
+                stall.cancellation = 'requested';
+              }
+            } catch {
+              stall.cancellation = 'failed';
+            }
+            mount.emitJournal('prune-handoff', { ...fields, phase: 'stalled',
+              cancellation: stall.cancellation, elapsedMs });
+          }, PRUNE_HANDOFF_TIMEOUT_MS);
+          const disarm = (): void => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', disarm);
+            delete handoff.disarm;
+          };
+          timer.unref?.();
+          handoff.disarm = disarm;
+          signal?.addEventListener('abort', disarm, { once: true });
+        }
         let result: unknown;
         try {
           result = await next();
         } catch (error) {
           mount.emitJournal('prune-handoff', { ...fields, phase: 'threw' });
           throw error;
+        } finally {
+          handoff.disarm?.();
         }
         let decision: unknown;
         try { decision = isRecord(result) ? result['kind'] : undefined; } catch { }
@@ -6398,9 +6507,10 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         if (session === undefined) return next();
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
-        const pruneHandoff = pruneHandoffs.get(session);
-        if (pruneHandoff?.turn === turn && pruneHandoff.step === step) {
-          pruneHandoffs.delete(session);
+        const pruneHandoff = pruneHandoffOf(session);
+        if (pruneHandoff?.automatic && pruneHandoff.agent === payload.agent
+          && pruneHandoff.turn === turn && pruneHandoff.step === step) {
+          clearPruneHandoff(pruneHandoff);
           mount.emitJournal('prune-handoff', { sessionId: session.id, turn, step,
             seq: session.seq ?? null, phase: 'agent/request' });
         }

@@ -143,6 +143,8 @@ async function issue1174Case(freshBilledRow: boolean): Promise<void> {
     assert.equal(foldRows.length, 1, 'the fold is written on the surface');
     assert.equal(foldRows[0]?.['hostCountSource'], 'host');
     assert.equal(foldRows[0]?.['hostCount'], 90_000, 'the meter measures the folded context');
+    assert.equal(foldRows[0]?.['postFoldReading'], 90_000);
+    assert.equal(foldRows[0]?.['postFoldScale'], 'host');
     assert.equal(kinds(journal, 't3-compact-ask').length, 0,
       'the post-fold host reading is below the tier-3 line');
     assert.equal(kinds(journal, 'native-compaction').length, 0,

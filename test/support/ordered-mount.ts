@@ -71,7 +71,9 @@ export type OrderedListener = (...args: never[]) => unknown;
 export function orderedMount(root: string, journal: JournalLine[], options: {
   readonly rebuildHandoffs?: Map<string, RebuildHandoff>;
   readonly rebuildHostBase?: string;
+  readonly agents?: DshMountContext['agents'];
   readonly onJournal?: (record: JournalLine) => void;
+  readonly onWarning?: (message: string) => void;
   readonly config?: Partial<RacoonsPluginConfig>;
   readonly llm: DshLlmService;
   readonly services?: (name: string) => unknown;
@@ -85,7 +87,7 @@ export function orderedMount(root: string, journal: JournalLine[], options: {
   const events = new Map<string, OrderedListener[]>();
   const cleanups: (() => unknown)[] = [];
   const ctx = {
-    logger: { warn: () => {} },
+    logger: { warn: options.onWarning ?? (() => {}) },
     on: (event: string, listener: OrderedListener, options?: { readonly prepend?: boolean }) => {
       const list = events.get(event) ?? [];
       if (options?.prepend === true) list.unshift(listener); else list.push(listener);
@@ -100,6 +102,7 @@ export function orderedMount(root: string, journal: JournalLine[], options: {
       if (typeof fn === 'function') cleanups.push(fn);
     },
     llm: options.llm,
+    ...(options.agents === undefined ? {} : { agents: options.agents }),
     ...(options.services === undefined ? {} : { get: options.services }),
   } as unknown as DshMountContext;
   const plugin = createRacoonsPlugin({

@@ -583,7 +583,7 @@ test('a served press folds under the tier-2 line', async () => {
   }
 });
 
-test('a press writes a fold the tier-3 share would escalate', async () => {
+test('a press writes a fold without summarizing below the tier-3 share', async () => {
   const dir = scratch();
   const root = join(dir, 'store');
   const raw = tierConversation();
@@ -592,7 +592,7 @@ test('a press writes a fold the tier-3 share would escalate', async () => {
   const mount = createOpencodeMount({
     storage: { crematorStorageRoot: root },
     journal: record => lines.records.push(record),
-    tieredCompaction: { ...TEST_TIERED, tierLineRatio: 0.1 },
+    tieredCompaction: { ...TEST_TIERED, t2PostPassRatio: 0.1, tierLineRatio: 0.45 },
     contextWindowTokens: 10_000,
     askGenerate: async input => ({ text: forgetAllAnswer(input.prompt) }),
   });
@@ -603,8 +603,10 @@ test('a press writes a fold the tier-3 share would escalate', async () => {
       OpencodeSessionContext & { result?: unknown };
     await mount.requestOnly('compaction', input);
     const hijack: Record<string, unknown> = lines.of('tier-hijack').at(-1) ?? {};
-    assert.equal(hijack['decision'], 'write-t2',
-      'a press writes the fold the tier-3 share would escalate');
+    assert.equal(hijack['decision'], 'write-t2');
+    const postFoldTokens = hijack['postFoldTokens'] as number;
+    assert.ok(postFoldTokens > 1_000 && postFoldTokens <= 4_500,
+      'the post-fold reading is above the tier-2 share and within the tier-3 share');
     assert.equal('escalation' in hijack, false,
       'a written fold names no escalation: the rung is read off the fold\'s reading');
     assert.equal('nextDecision' in hijack, false,
@@ -749,9 +751,11 @@ test('a fold\'s post-splice baseline and a pending summary survive the durable r
   const root = join(dir, 'store');
   try {
     const target = sessionStorage(resolveStorage({ crematorStorageRoot: root }), 'ses_durable_t2');
-    const trigger = new PruneWindowTrigger(200_000, 40_000, TEST_TIERED);
+    const trigger = new PruneWindowTrigger(200_000, 40_000, {
+      ...TEST_TIERED, tierLineRatio: 0.5,
+    });
     trigger.noteT2FoldCompleted();
-    const pending = trigger.snapshot();
+    const pending = { ...trigger.snapshot(), readingBasis: 'harness' as const };
     assert.equal(pending.baselineReason, 'post-t2',
       'the fold leaves its own post-splice baseline pending');
     const written = writeDurableTierState(target, { ...emptyTierState(), trigger: pending });
@@ -763,7 +767,7 @@ test('a fold\'s post-splice baseline and a pending summary survive the durable r
     assert.equal(read?.trigger.baselinePending, true, 'with the pending baseline it names');
 
     trigger.observeTier(120_000);
-    const owed = trigger.snapshot();
+    const owed = { ...trigger.snapshot(), readingBasis: 'harness' as const };
     assert.equal(owed.t3Pending, true, 'the summary waits for the mount');
     assert.equal(owed.t2Queued, true, 'and the fold\'s own queue is spent into it');
     const writtenOwed = writeDurableTierState(target, { ...emptyTierState(), trigger: owed });
@@ -866,7 +870,7 @@ test('the baseline verdict and its compaction exemption survive the durable roun
       baselineReason: null, t1Count: 0, t2Count: 0, t1Failed45: false, t2Queued: false,
       baselineOverPassLine: true, baselineFromCompaction: false,
     });
-    const snapshot = verdict.snapshot();
+    const snapshot = { ...verdict.snapshot(), readingBasis: 'harness' as const };
     assert.equal(snapshot.baselineOverPassLine, true, 'the pass left its verdict');
     assert.equal(snapshot.t1Failed45, false, 'and its miss was spent with the queue');
     assert.equal(writeDurableTierState(target, { ...emptyTierState(), trigger: snapshot }).ok,
@@ -881,8 +885,9 @@ test('the baseline verdict and its compaction exemption survive the durable roun
 
     const exempt = new PruneWindowTrigger(200_000, 40_000, TEST_TIERED);
     exempt.restore({ ...snapshot, baselineFromCompaction: true });
-    assert.equal(writeDurableTierState(target, { ...emptyTierState(), trigger: exempt.snapshot() }).ok,
-      true, 'the compaction baseline is durable');
+    assert.equal(writeDurableTierState(target, {
+      ...emptyTierState(), trigger: { ...exempt.snapshot(), readingBasis: 'harness' },
+    }).ok, true, 'the compaction baseline is durable');
     const exemptRead = readDurableTierState(target);
     assert.equal(exemptRead?.trigger.baselineFromCompaction, true,
       'the reader keeps the exemption');
@@ -1036,6 +1041,7 @@ function seedFoldArmed(root: string, id: string, raw: readonly OpencodeMessage[]
       t2Queued: true,
       lastFireUsage: estimateMessagesTokens(raw),
       belowSinceFire: false,
+      readingBasis: 'harness',
     },
   });
   assert.equal(written.ok, true, 'the armed queue is durable');
@@ -1098,7 +1104,7 @@ test('an armed fold is written where the priced projection misses',
   }
 });
 
-test('a written fold\'s row carries no escalation',
+test('an automatic fold above the tier-3 share requests a summary',
   { timeout: 20000 }, async () => {
   const dir = scratch();
   const root = join(dir, 'store');
@@ -1126,8 +1132,8 @@ test('a written fold\'s row carries no escalation',
     assert.equal('escalation' in hijack, false,
       'a written fold\'s row names no escalation');
     assert.equal(lines.of('t2-fold-skipped').length, 0, 'no dry miss is named');
-    assert.equal(lines.of('t3-summary-skipped').length + lines.of('t3-summarized').length,
-      0, 'and a written fold buys no model call');
+    assert.equal(lines.of('t3-summary-skipped').length, 1, 'tier 3 starts after the fold');
+    assert.equal(lines.of('t3-summary-skipped')[0]?.['reason'], 'prefix-unconfirmed');
     assert.notEqual(mount.sessions.get(id)?.tiers.fold, undefined, 'the fold is recorded');
   } finally {
     await mount.close();

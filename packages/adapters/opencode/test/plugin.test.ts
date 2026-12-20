@@ -4481,40 +4481,90 @@ test('a harness reading marker keeps queued tier state when the baseline scale i
   }
 });
 
-test('a legacy local baseline keeps its queue when provider ratio telemetry is present', () => {
+test('legacy provider baselines re-arm the automatic trigger', () => {
   const dir = scratch();
-  const root = join(dir, 'root');
+  const target = {
+    kind: 'durable' as const,
+    root: dir,
+    sessionId,
+    databasePath: join(dir, 'ledger.sqlite'),
+    blobRoot: join(dir, 'blobs'),
+  };
+  const path = join(dir, MOUNT_STATE_FILE);
+  const restore = (tiers: object) => {
+    writeFileSync(path, JSON.stringify({ version: 1, tiers }), 'utf8');
+    return readDurableTierState(target);
+  };
+  const headAnchor = { id: 'head', sha256: 'a'.repeat(64) };
+  const fold = {
+    text: 'Previously applied fold',
+    startAnchor: { id: 'fold-start', sha256: 'b'.repeat(64) },
+    endAnchor: { id: 'fold-end', sha256: 'c'.repeat(64) },
+    shadowedCount: 2,
+  };
+  const tiers = {
+    version: 1,
+    headAnchor,
+    fold,
+    summaries: [],
+    baselineScale: 'local',
+    wirePerLocal: 1.5,
+    liveRevision: 'legacy-revision',
+    t2ArmUnserved: true,
+    manualT2: true,
+    trigger: {
+      lastFireUsage: 120_000,
+      belowSinceFire: false,
+      baselinePending: false,
+      baselineReason: null,
+      t1Count: 3,
+      t2Count: 1,
+      t1Failed45: true,
+      t2Queued: true,
+      t3Pending: true,
+    },
+  };
   try {
-    const target = sessionStorage(resolveStorage({ crematorStorageRoot: root }), sessionId);
-    const tiers = emptyTierState();
-    const written = writeDurableTierState(target, {
-      ...tiers,
-      baselineScale: 'local',
-      wirePerLocal: 1.5,
-      t2ArmUnserved: true,
-      trigger: {
-        ...tiers.trigger,
-        lastFireUsage: 120_000,
-        belowSinceFire: false,
-        baselinePending: false,
-        t1Failed45: true,
-        t2Queued: true,
-        t3Pending: true,
-      },
-    });
-    assert.equal(written.ok, true, 'the legacy local state is saved');
+    const restored = restore(tiers);
+    assert.ok(restored, 'the legacy row is valid');
+    assert.equal(restored.trigger.lastFireUsage, null, 'the provider-scaled baseline is discarded');
+    assert.equal(restored.trigger.baselinePending, true, 'the next reading sets the baseline');
+    assert.equal(restored.trigger.t1Failed45, false);
+    assert.equal(restored.trigger.t2Queued, false);
+    assert.equal(restored.trigger.t3Pending, false);
+    assert.equal(restored.t2ArmUnserved, undefined);
+    assert.equal(restored.baselineScale, null);
+    assert.equal(restored.manualT2, true, 'a manual fold request survives the reset');
+    assert.deepEqual(restored.headAnchor, headAnchor);
+    assert.deepEqual(restored.fold, fold);
+    assert.equal(restored.trigger.t1Count, 3);
+    assert.equal(restored.trigger.t2Count, 1);
 
-    const restored = readDurableTierState(target);
-    assert.equal(restored?.trigger.lastFireUsage, 120_000,
-      'the local baseline remains available');
-    assert.equal(restored?.trigger.t2Queued, true,
-      'the local queued fold remains available');
-    assert.equal(restored?.trigger.t3Pending, true,
-      'the local pending summary remains available');
-    assert.equal(restored?.baselineScale, 'local',
-      'the explicit local scale prevents provider migration');
-    assert.equal(restored?.t2ArmUnserved, true,
-      'the local unserved queue arm remains available');
+    const local = restore({ ...tiers, wirePerLocal: null });
+    assert.deepEqual(local?.trigger, tiers.trigger, 'a ratio-free local trigger is kept');
+    assert.equal(local?.t2ArmUnserved, true);
+    assert.equal(local?.baselineScale, 'local');
+
+    const singleTier = {
+      version: 1,
+      headAnchor: null,
+      fold: null,
+      summaries: [],
+      baselineScale: null,
+      wirePerLocal: null,
+      liveRevision: null,
+      trigger: { lastFireUsage: 120_000, belowSinceFire: false, baselinePending: false },
+    };
+    const billed = restore(singleTier);
+    assert.equal(billed?.trigger.lastFireUsage, null, 'the old single-tier billed baseline is discarded');
+    assert.equal(billed?.trigger.baselinePending, true);
+
+    const estimated = restore({
+      ...singleTier,
+      trigger: { ...singleTier.trigger, baselineFromEstimate: true },
+    });
+    assert.equal(estimated?.trigger.lastFireUsage, 120_000, 'the old single-tier local baseline is kept');
+    assert.equal(estimated?.trigger.baselineFromEstimate, true);
   } finally {
     cleanup(dir);
   }
@@ -4642,6 +4692,80 @@ test('provider usage cannot re-base a local baseline', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const decision of ['forgetall', 'keepall'] as const) {
+  test(`a forced tier-1 compaction handles ${decision} at apply`, async () => {
+    const lines = journalLines();
+    const messages = largeHostMessages();
+    let applyAttempts = 0;
+    let generateCalls = 0;
+    const mount = createOpencodeMount({
+      storage: { databasePath: ':memory:' },
+      contextWindowTokens: 400_000,
+      tieredCompaction: true,
+      askGrammar: 'prune-two-option',
+      askGenerate: async () => {
+        generateCalls += 1;
+        return { text: decision === 'forgetall'
+          ? '{"1":{"forgetall":true,"summary":"stale note"}}'
+          : '{"1":{"keeplines":[[1,3]],"summary":"None"}}' };
+      },
+      createPort: options => createOpencodePort({
+        ...options,
+        deriveRevert: (request, live, index) => {
+          applyAttempts += 1;
+          if (applyAttempts === 1) throw new Error('forced removal refused');
+          return (options.deriveRevert ?? deriveOpencodeRevert)(request, live, index);
+        },
+      }),
+      journal: record => lines.records.push(record),
+    });
+    try {
+      await mount.transform(sessionId, messages);
+      const entry = mount.sessions.get(sessionId);
+      assert.ok(entry);
+      entry.pruneTrigger.restore({
+        ...entry.pruneTrigger.snapshot(),
+        lastFireUsage: 120_000,
+        t1Failed45: true,
+        t2Queued: true,
+        t3Pending: true,
+      });
+      entry.seenNodeIds.add(fixtureForgottenNodeId(messages));
+      const input = { sessionID: sessionId, messages } as
+        OpencodeSessionContext & { result?: unknown };
+      const original = structuredClone(messages);
+      await mount.requestOnly('compaction', input);
+      const pass = lines.of('tier-hijack-t1').at(-1);
+      assert.equal(pass?.['asked'], true, 'the forced pass asked the model');
+      if (decision === 'keepall') {
+        assert.deepEqual(lines.of('ask').at(-1)?.['parsed'], [
+          { index: 1, status: 'answered', action: 'keepall' },
+        ]);
+        assert.equal(applyAttempts, 0, 'a keep needs no removal');
+        assert.equal(pass?.['outcome'], 'finished', 'the keep completes tier 1');
+        assert.equal(lines.of('t2-fold-skipped').length, 1, 'tier 2 considered the kept context');
+      } else {
+        const apply = lines.of('ask-apply').at(-1);
+        assert.equal(apply?.['applied'], false, 'the planned removal was refused');
+        assert.equal(pass?.['outcome'], 'failed', 'the refused removal fails tier 1');
+        assert.match(String(pass?.['message']), /forced removal refused/u);
+        assert.equal(applyAttempts, 1, 'the request does not retry the refused removal');
+        assert.equal(generateCalls, 1, 'only the tier-1 ask calls the model');
+        assert.deepEqual(lines.of('tier-hijack'), [], 'no compaction response is prepared');
+        assert.deepEqual(lines.of('t2-fold-skipped'), [], 'the failed pass does not start tier 2');
+        assert.deepEqual(lines.of('t3-summary-skipped'), [], 'the failed pass does not start tier 3');
+        assert.deepEqual(lines.of('t3-summarized'), []);
+        assert.equal(entry.pruneTrigger.tierTwoQueued, false);
+        assert.equal(entry.pruneTrigger.tierThreePending, false);
+      }
+      assert.deepEqual(input.messages, original);
+      assert.equal(input.result, undefined);
+    } finally {
+      await mount.close();
+    }
+  });
+}
 
 test('the depth fallback reads the whole request before the first usage row', async () => {
   const lines = journalLines();

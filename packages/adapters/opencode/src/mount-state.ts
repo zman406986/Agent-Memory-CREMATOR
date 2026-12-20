@@ -679,8 +679,12 @@ function tierStateOf(value: unknown): DurableTierState | null {
   const rawBaselineScale = value['baselineScale'];
   const baselineScale = rawBaselineScale === 'host' || rawBaselineScale === 'local'
     ? rawBaselineScale : null;
+  // Old single-tier rows marked local estimates without a scale tag.
+  const billedWithoutScale = baselineScale === null && trigger.lastFireUsage !== null
+    && trigger.baselineFromEstimate !== true;
+  // Old tiered local readings used the stored provider ratio.
   const providerBaseline = trigger.readingBasis === undefined
-    && (baselineScale === 'host' || (baselineScale === null && wirePerLocal !== null));
+    && (baselineScale === 'host' || wirePerLocal !== null || billedWithoutScale);
   const normalizedTrigger: DurableTierTriggerState = (() => {
     if (!providerBaseline) return trigger;
     const {

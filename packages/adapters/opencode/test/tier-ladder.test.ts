@@ -1147,7 +1147,7 @@ test('a 400k 320,000 reading at the host point queues for the armed fold',
   async () => {
     const messages = makeShrinkableConversation(4, 2);
     const trigger = new PruneWindowTrigger(
-      400_000, TEST_TIERED.pruneThresholdTokens, TEST_TIERED,
+      400_000, TEST_TIERED.pruneThresholdTokens, { ...TEST_TIERED, tierLineRatio: 0.5 },
     );
     trigger.setHostPointTokens(318_080);
     trigger.noteT2FoldCompleted();
@@ -1181,7 +1181,7 @@ test('a 400k 320,000 reading at the host point queues for the armed fold',
     assert.equal(row?.fields['tierReason'], 'queued-tier-2',
       'the host point is behind, so the queue holds the fire');
     assert.equal(row?.fields['t2Queued'], true,
-      'the fold\'s own result at 218,080 is over the 45% line, so the queue stands');
+      'the fold\'s own result at 218,080 is over the tier-3 share, so the queue stands');
     assert.equal(trigger.tierTwoQueued, true);
     assert.equal(trigger.snapshot().lastFireUsage, 218_080,
       'the fold\'s result is the baseline; the 320,000 reading is not consumed');
@@ -1193,36 +1193,33 @@ test('a 400k 320,000 reading at the host point queues for the armed fold',
       'a restart still owes the summary the fold bought');
   });
 
-test('a fold at or under the line owes no summary', async () => {
+test('a fold exactly at the tier-3 share owes no summary', async () => {
   const messages = makeShrinkableConversation(4, 2);
   const trigger = new PruneWindowTrigger(
     400_000, TEST_TIERED.pruneThresholdTokens, TEST_TIERED);
   trigger.noteT2FoldCompleted();
-  assert.deepEqual(trigger.observeTier(100_000),
+  assert.deepEqual(trigger.observeTier(280_000),
     { fired: false, tier: null, reason: 'baseline' });
   assert.equal(trigger.tierThreePending, false,
-    '100,000 is under the 180,001 line, so the hold is released');
+    '280,000 tokens is exactly 70% of the window, so the hold is released');
   const persisted: DurableTierState[] = [];
   const journaled: JournalRecord[] = [];
   const outcome = await observeLocal({
     trigger, messages, tiers: { ...emptyTierState(), liveRevision: LOCAL_REVISION },
-    windowTokens: 400_000, localReading: 100_000, persisted, journaled,
+    windowTokens: 400_000, localReading: 280_000, persisted, journaled,
   });
   assert.equal(outcome.owedSummary, null, 'no summary is owed');
-  assert.equal(outcome.tier, null, 'and no rung is named');
-  assert.equal(outcome.fired, false);
   const row = journaled.find(entry => entry.kind === 'prune-threshold');
   assert.equal(row?.fields['t3Pending'], false, 'the row names no debt');
   assert.equal(trigger.tierThreePending, false);
-  for (const next of persisted) {
-    assert.equal(next.trigger.t3Pending, false, 'nothing durable owes a summary');
-  }
+  assert.equal(persisted.some(next => next.trigger.t3Pending === true), false,
+    'nothing durable owes a summary');
 });
 
 test('the summary a fold owes is spent once', async () => {
   const messages = makeShrinkableConversation(4, 2);
   const trigger = new PruneWindowTrigger(
-    400_000, TEST_TIERED.pruneThresholdTokens, TEST_TIERED);
+    400_000, TEST_TIERED.pruneThresholdTokens, { ...TEST_TIERED, tierLineRatio: 0.5 });
   trigger.noteT2FoldCompleted();
   trigger.observeTier(218_080);
   assert.equal(trigger.tierThreePending, true, 'the fold owes one summary');

@@ -9,6 +9,9 @@ import { openLedger, resolveSessionStorage } from './storage.js';
 
 export const CREMATED_ROUTE_PATH = '/cremator/cremated';
 
+export type HandoffStall = 'requested' | 'failed' | 'unavailable';
+type ReadHandoffStall = (sessionId: string) => HandoffStall | undefined;
+
 export interface CrematedRouteReporter {
   warn(message: string): void;
   journal(fields: Record<string, unknown>): void;
@@ -95,11 +98,11 @@ function countsBody(counts: CrematedCounts): Record<string, unknown> {
   };
 }
 
-function jsonResponse(counts: CrematedCounts | null, status = 200): Response {
+function jsonResponse(counts: CrematedCounts | null, status = 200, handoffStall?: HandoffStall): Response {
   const body = counts === null
     ? { removedBytes: null, netBytes: null, partial: false, display: '-' }
     : countsBody(counts);
-  return new Response(JSON.stringify(body), {
+  return new Response(JSON.stringify({ ...body, handoffStall }), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
@@ -108,27 +111,32 @@ function jsonResponse(counts: CrematedCounts | null, status = 200): Response {
   });
 }
 
-export async function handleCrematedRequest(mount: RacoonsMount, request: Request): Promise<Response> {
+export async function handleCrematedRequest(mount: RacoonsMount, request: Request,
+  readStall?: ReadHandoffStall): Promise<Response> {
+  let sessionId: string | null = null;
+  let counts: CrematedCounts | null = null;
   try {
     if (request.method !== 'GET') return jsonResponse(null, 405);
-    const sessionId = new URL(request.url).searchParams.get('session');
+    sessionId = new URL(request.url).searchParams.get('session');
     if (sessionId === null || sessionId === '') return jsonResponse(null);
     const entry = mount.sessions.get(sessionId);
-    const counts: AppliedByteCounts | null = entry === undefined
+    const appliedCounts = entry === undefined
       ? await storedAppliedCounts(mount, sessionId)
       : await readAppliedByteCounts(entry.ledger, sessionId as SessionId);
-    if (counts === null) return jsonResponse(null);
-    const tiers = tierSumsOf(mount, sessionId);
-    return jsonResponse({
-      ...counts, t2: tiers.t2, t3: tiers.t3, carrierPartial: tiers.partial,
-    }, 200);
-  } catch {
-    return jsonResponse(null);
-  }
+    if (appliedCounts !== null) {
+      const tiers = tierSumsOf(mount, sessionId);
+      counts = { ...appliedCounts, t2: tiers.t2, t3: tiers.t3, carrierPartial: tiers.partial };
+    }
+  } catch { }
+  let handoffStall: HandoffStall | undefined;
+  try {
+    if (sessionId !== null) handoffStall = readStall?.(sessionId);
+  } catch { }
+  return jsonResponse(counts, 200, handoffStall);
 }
 
 export function registerCrematedRoute(webServer: unknown, mount: RacoonsMount,
-  reporter?: CrematedRouteReporter): (() => void) | null {
+  reporter?: CrematedRouteReporter, readStall?: ReadHandoffStall): (() => void) | null {
   if (typeof webServer !== 'object' || webServer === null) return null;
   const register = (webServer as { register?: unknown }).register;
   if (typeof register !== 'function') return null;
@@ -140,7 +148,7 @@ export function registerCrematedRoute(webServer: unknown, mount: RacoonsMount,
     }) => unknown).call(webServer, {
       kind: 'prefix',
       path: CREMATED_ROUTE_PATH,
-      resource: request => handleCrematedRequest(mount, request),
+      resource: request => handleCrematedRequest(mount, request, readStall),
     });
     return typeof dispose === 'function' ? dispose as () => void : () => {};
   } catch (error) {

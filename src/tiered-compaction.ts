@@ -220,7 +220,13 @@ function keptNodeIdsOf(kept: ReadonlyMap<string, T1KeptUnit>): ReadonlySet<strin
   return new Set([...kept.values()].map(unit => unit.nodeId));
 }
 
-export interface FoldCountRow {
+interface HostCountRow {
+  readonly hostCount: number | null;
+  readonly hostCountSource: 'host' | 'fallback' | 'not-found' | 'threw' | 'not-asked';
+  readonly hostCountReason?: string;
+}
+
+export interface FoldCountRow extends HostCountRow {
   readonly foldCount: number | null;
   readonly foldCountSource: 'kept-rows' | 'none';
   readonly foldCountChars?: FoldedChatChars;
@@ -229,38 +235,48 @@ export interface FoldCountRow {
   readonly foldCountLine: number | null;
   readonly foldCountBand: number | null;
   readonly foldCountVerdict: FoldedChatVerdict | 'unavailable' | 'no-line';
-  readonly tier3Decision: 'post-fold-harness-reading' | 'manual-no-tier3';
-  readonly hostCount: number | null;
-  readonly hostCountSource: 'host' | 'fallback' | 'not-found' | 'threw' | 'not-asked';
-  readonly hostCountReason?: string;
+  readonly tier3Decision: 'post-fold-harness-reading' | 'awaiting-post-fold-reading' | 'manual-no-tier3';
+  readonly postFoldReading?: number | null;
+  readonly postFoldScale?: 'host' | 'local' | null;
+}
+
+function validReading(reading: number): boolean {
+  return Number.isFinite(reading) && reading > 0;
+}
+
+async function hostCountRowOf(
+  probeHostCount: ApplyT2FoldInput['probeHostCount'],
+  fallbackReading: number,
+): Promise<HostCountRow> {
+  if (probeHostCount === undefined) return { hostCount: null, hostCountSource: 'not-asked' };
+  try {
+    const point = await probeHostCount(fallbackReading);
+    if (point.found && point.source === 'host') {
+      return validReading(point.reading)
+        ? { hostCount: point.reading, hostCountSource: 'host' }
+        : { hostCount: null, hostCountSource: 'not-found', hostCountReason: 'invalid-host-reading' };
+    }
+    return {
+      hostCount: null,
+      hostCountSource: point.found ? 'fallback' : 'not-found',
+      ...(point.reason === undefined ? {} : { hostCountReason: point.reason }),
+    };
+  } catch (error) {
+    return { hostCount: null, hostCountSource: 'threw',
+      hostCountReason: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function foldCountRowOf(
   session: FoldedChatSession,
   tierLine: number | null,
-  countDecidesTier3: boolean,
-  probeHostCount: ((fallbackReading: number) => Promise<HostCompactionPoint>) | undefined,
+  automaticFold: boolean,
+  probeHostCount: ApplyT2FoldInput['probeHostCount'],
+  finished: SpliceFinishOutcome | null,
 ): Promise<FoldCountRow> {
   const count = countFoldedChatDensities(session);
   const foldCount = count.ok ? count.tokens : null;
-  let hostCount: number | null = null;
-  let hostCountSource: FoldCountRow['hostCountSource'] = 'not-asked';
-  let hostCountReason: string | undefined;
-  if (probeHostCount !== undefined) {
-    try {
-      const point = await probeHostCount(foldCount ?? 0);
-      if (point.found && point.source === 'host') {
-        hostCount = point.reading;
-        hostCountSource = 'host';
-      } else {
-        hostCountSource = point.found ? 'fallback' : 'not-found';
-        hostCountReason = point.reason;
-      }
-    } catch (error) {
-      hostCountSource = 'threw';
-      hostCountReason = error instanceof Error ? error.message : String(error);
-    }
-  }
+  const hostCount = finished?.hostCount ?? await hostCountRowOf(probeHostCount, foldCount ?? 0);
   const judged = count.ok && tierLine !== null ? judgeFoldedChatCount(count.tokens, tierLine) : null;
   const foldCountVerdict: FoldCountRow['foldCountVerdict'] = !count.ok ? 'unavailable'
     : judged === null ? 'no-line' : judged.verdict;
@@ -272,18 +288,25 @@ async function foldCountRowOf(
     foldCountLine: tierLine,
     foldCountBand: judged?.band ?? null,
     foldCountVerdict,
-    tier3Decision: countDecidesTier3
-      ? 'post-fold-harness-reading' : 'manual-no-tier3',
-    hostCount,
-    hostCountSource,
-    ...(hostCountReason === undefined ? {} : { hostCountReason }),
+    tier3Decision: !automaticFold ? 'manual-no-tier3'
+      : finished?.measurement === null ? 'awaiting-post-fold-reading' : 'post-fold-harness-reading',
+    ...(finished === null ? {} : {
+      postFoldReading: finished.measurement?.reading ?? null,
+      postFoldScale: finished.measurement?.scale ?? null,
+    }),
+    ...hostCount,
   };
 }
 
 export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyResult> {
+  return applyFold(input);
+}
+
+async function applyFold(input: ApplyT2FoldInput, finishInput?: SpliceFinishInput):
+  Promise<TieredApplyResult & { readonly finished?: SpliceFinishOutcome }> {
   const {
     session, entry, tiered, turn, step, journal, estimateMessage, flush, signal,
-    tierLine, countDecidesTier3, probeHostCount,
+    tierLine, countDecidesTier3: automaticFold = false, probeHostCount,
   } = input;
   const sessionId = entry.sessionId;
   const capturedSurface = [...(session.surface?.nodes ?? [])];
@@ -329,8 +352,12 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     return { applied: false };
   }
 
+  const tierState = entry.pruneTrigger.tierState;
+  const finished = finishInput === undefined ? null : await finishHijackSplice(
+    finishInput, splice.racoonsBytes, 't2', automaticFold,
+  );
   const foldCount = tierLine === undefined ? null
-    : await foldCountRowOf(session, tierLine, countDecidesTier3 === true, probeHostCount);
+    : await foldCountRowOf(session, tierLine, automaticFold, probeHostCount, finished);
 
   journal('t2-folded', {
     sessionId,
@@ -361,7 +388,7 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     checkpointItems: counts.checkpoint,
     actionItems: counts.action,
     removedWithoutRecall: cut.shadowedSeqs.length,
-    ...entry.pruneTrigger.tierState,
+    ...tierState,
   });
 
   return {
@@ -371,6 +398,7 @@ export async function applyT2Fold(input: ApplyT2FoldInput): Promise<TieredApplyR
     racoonsBytes: splice.racoonsBytes,
     foldCount,
     chatCount: null,
+    ...(finished === null ? {} : { finished }),
   };
 }
 
@@ -622,13 +650,13 @@ interface SpliceFinishInput {
 
 interface SpliceFinishOutcome {
   readonly estimate: ContentEstimate;
-  readonly reading: number;
-  readonly scale: 'host' | 'local';
+  readonly measurement: { readonly reading: number; readonly scale: 'host' | 'local' } | null;
+  readonly hostCount: HostCountRow;
 }
 
 async function finishHijackSplice(input: SpliceFinishInput,
-  applied: Extract<TieredApplyResult, { readonly applied: true }>,
-  tier: 't2' | 't3'): Promise<SpliceFinishOutcome> {
+  racoonsBytes: TieredSpliceByteFacts, tier: 't2' | 't3',
+  automaticFold = false): Promise<SpliceFinishOutcome> {
   const { session, entry, prefix, target, journal, syncPass, measureRequest } = input;
   entry.billedPromptTokens = null;
 
@@ -636,38 +664,36 @@ async function finishHijackSplice(input: SpliceFinishInput,
   entry.compactionGeneration += 1;
   if (target !== undefined) {
     addCrematedSums(target, entry.sessionId, tier, {
-      shadowed: applied.racoonsBytes.shadowedByteCount,
-      replacement: applied.racoonsBytes.replacementByteCount,
-      superseded: applied.racoonsBytes.supersededReplacementBytes,
-      removals: applied.racoonsBytes.removalCount,
+      shadowed: racoonsBytes.shadowedByteCount,
+      replacement: racoonsBytes.replacementByteCount,
+      superseded: racoonsBytes.supersededReplacementBytes,
+      removals: racoonsBytes.removalCount,
     }, journal);
   }
-  let postEstimate = input.estimate;
+  let postEstimate: ContentEstimate | null = null;
   try {
     syncPass(entry, session);
-    postEstimate = measureRequest(entry, await entry.port.snapshot(), prefix);
+    const measured = measureRequest(entry, await entry.port.snapshot(), prefix);
+    if (validReading(measured.totalTokens)) postEstimate = measured;
   } catch {
   }
-  let postReading = postEstimate.totalTokens;
-  let postScale: 'host' | 'local' = 'local';
-  if (input.probeHostCount !== undefined) {
-    try {
-      const measured = await input.probeHostCount(postEstimate.totalTokens);
-      if (measured.found && measured.source === 'host') {
-        postReading = measured.reading;
-        postScale = 'host';
-      }
-    } catch { }
-  }
+  const localReading = postEstimate?.totalTokens ?? null;
+  const hostCount = await hostCountRowOf(input.probeHostCount, localReading ?? 0);
+  const postReading = hostCount.hostCount ?? localReading;
+  const postScale = hostCount.hostCount === null ? 'local' : 'host';
   if (postScale === 'host') entry.hostReadingSeen = true;
-  const postTokens = postReading;
   if (tier === 't2') {
     entry.pruneTrigger.noteT2FoldCompleted();
+    if (automaticFold && postReading !== null) {
+      const decision = entry.pruneTrigger.observeTier(postReading, {
+        billed: postScale === 'host', armFromEstimate: true,
+      });
+      if (decision.reason === 'baseline') entry.latchBaselineScale = postScale;
+    }
   } else {
+    const postTokens = postReading ?? input.estimate.totalTokens;
     const stored = entry.pruneTrigger.noteTierSpliceCompleted(postTokens, postScale === 'host');
     if (stored) entry.latchBaselineScale = postScale;
-  }
-  if (tier === 't3') {
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     if (t3SoftLine !== null && postTokens >= t3SoftLine) {
       entry.t3RetainedPrefixAboveHostPoint = true;
@@ -684,7 +710,11 @@ async function finishHijackSplice(input: SpliceFinishInput,
       storedTriggerOf(entry),
     );
   }
-  return { estimate: postEstimate, reading: postReading, scale: postScale };
+  return {
+    estimate: postEstimate ?? input.estimate,
+    hostCount,
+    measurement: postReading === null ? null : { reading: postReading, scale: postScale },
+  };
 }
 
 export function retainedPrefixArmApplies(
@@ -710,7 +740,6 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
   const {
     session, entry, tiered, turn, step, reading: prePassReading, estimate, prefix, llm, target,
     journal, syncPass, measureRequest, estimateMessage, flush, signal, timeoutMs,
-    probeHostCount: probeHost,
   } = input;
   const { windowTokens, thresholdTokens, source, reason, gateReading } = input.hijack;
   const sessionId = entry.sessionId;
@@ -847,6 +876,9 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     refusedEstimate: ContentEstimate,
   ): Promise<HijackOutcome> => {
     entry.pruneTrigger.noteT3HijackAttempted();
+    if (target !== undefined) {
+      writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
+    }
     const applied = await applyT3Summary({
       session,
       entry,
@@ -861,7 +893,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     });
     if (applied.applied) {
-      const finished = await finishHijackSplice(input, applied, 't3');
+      const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');
       const summary = written === null || applied.chatCount === null ? written
         : { ...written,
             wholeChatTokens: applied.chatCount.tokens,
@@ -869,9 +901,6 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
             savedTokens: applied.shadowedTokenCount - applied.replacementTokenCount };
       return { tier: 't3', spliced: true, estimate: finished.estimate,
         ...(summary === null ? {} : { manual: summary }) };
-    }
-    if (target !== undefined) {
-      writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
     }
     return { tier: 't3', spliced: false, estimate: refusedEstimate,
       ...(refused === null ? {} : { manual: refused }) };
@@ -892,7 +921,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       return { tier: 't2', spliced: false, estimate };
     }
   } else {
-    const applied = await applyT2Fold({
+    const applied = await applyFold({
       session,
       entry,
       tiered,
@@ -904,20 +933,20 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(signal === undefined ? {} : { signal }),
       tierLine: t3SoftLine,
       countDecidesTier3: automatic,
-      ...(probeHost === undefined ? {} : { probeHostCount: probeHost }),
-    });
+    }, input);
     if (applied.applied) {
-      const finished = await finishHijackSplice(input, applied, 't2');
-      if (automatic && t3SoftLine !== null && finished.reading >= t3SoftLine) {
+      const foldedEstimate = applied.finished?.estimate ?? estimate;
+      const measurement = applied.finished?.measurement ?? null;
+      if (automatic && measurement !== null && entry.pruneTrigger.tierThreePending) {
         journal('tier-hijack', {
-          sessionId, turn, step, tier: 't3', source: finished.scale,
-          reading: finished.reading, softLine, t3SoftLine,
+          sessionId, turn, step, tier: 't3', source: measurement.scale,
+          reading: measurement.reading, softLine, t3SoftLine,
           decision: 'run-t3',
           reason: 'post-fold-harness-reading',
         });
-        return runTierThree(finished.reading, finished.scale, null, null, finished.estimate);
+        return runTierThree(measurement.reading, measurement.scale, null, null, foldedEstimate);
       }
-      return { tier: 't2', spliced: true, estimate: finished.estimate,
+      return { tier: 't2', spliced: true, estimate: foldedEstimate,
         ...(report === null ? {} : { manual: report }) };
     }
     if (report !== null) {
@@ -991,7 +1020,7 @@ export async function runQueuedTierThree(input: RunTierThreeInput): Promise<Hija
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
   if (applied.applied) {
-    const finished = await finishHijackSplice(input, applied, 't3');
+    const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');
     return { tier: 't3', spliced: true, estimate: finished.estimate };
   }
   if (target !== undefined) {

@@ -7,7 +7,7 @@ import { runSuite, test } from './support/cases.mjs';
 import type { LedgerEvent, SessionId } from '@cremator/core';
 import type { RacoonsJournalRecord, RacoonsMount } from '../src/plugin.js';
 import { resolveSessionStorage } from '../src/plugin.js';
-import { CREMATED_ROUTE_PATH, registerCrematedRoute } from '../src/cremated-route.js';
+import { CREMATED_ROUTE_PATH, registerCrematedRoute, type HandoffStall } from '../src/cremated-route.js';
 import { PRUNE_ROUND_FILE, addCrematedSums } from '../src/prune-round-store.js';
 import { openLedger } from '../src/storage.js';
 
@@ -67,12 +67,13 @@ interface Route {
   resource: (request: Request) => Promise<Response>;
 }
 
-function install(mount: RacoonsMount): { route: Route } {
+function install(mount: RacoonsMount,
+  readStall?: (sessionId: string) => HandoffStall | undefined): { route: Route } {
   let route: Route | undefined;
   const webServer = {
     register(candidate: Route) { route = candidate; return () => {}; },
   };
-  assert.equal(typeof registerCrematedRoute(webServer, mount), 'function');
+  assert.equal(typeof registerCrematedRoute(webServer, mount, undefined, readStall), 'function');
   assert.ok(route);
   return { route };
 }
@@ -112,6 +113,25 @@ test('an unknown session, a missing session id and a failing ledger answer null'
   assert.deepEqual(await response.json(), {
     removedBytes: null, netBytes: null, partial: false, display: '-',
   });
+});
+
+test('the handoff warning follows the requested session even if the bytes ledger fails', async () => {
+  const warnings = new Map<string, HandoffStall>();
+  const { route } = install(mountWith([], true), sessionId => warnings.get(sessionId));
+  const read = async (id: string) => {
+    const response = await route.resource(new Request(`http://x/cremator/cremated?session=${id}`));
+    assert.equal(response.status, 200);
+    return await response.json();
+  };
+  for (const warning of ['requested', 'failed', 'unavailable'] as const) {
+    warnings.set(SESSION, warning);
+    assert.deepEqual(await read(SESSION), {
+      removedBytes: null, netBytes: null, partial: false, display: '-', handoffStall: warning,
+    });
+  }
+  assert.equal('handoffStall' in await read('other'), false);
+  warnings.delete(SESSION);
+  assert.equal('handoffStall' in await read(SESSION), false);
 });
 
 test('a known session with no removals reports a known zero, not an unknown', async () => {

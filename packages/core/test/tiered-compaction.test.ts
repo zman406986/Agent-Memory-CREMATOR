@@ -186,7 +186,7 @@ test("snapshot/restore: a pass-armed hold and its baseline survive a restart", (
 test("a live deferral names the baseline and keeps the holds", () => {
   const trigger = new PruneWindowTrigger(400_000, 100_000, LADDER_TIERED_COMPACTION);
   trigger.noteT2FoldCompleted();
-  assert.deepEqual(trigger.observeTier(200_000),
+  assert.deepEqual(trigger.observeTier(280_001),
     { fired: false, tier: null, reason: "baseline" });
   assert.equal(trigger.tierTwoQueued, true, "the fold's measured result holds the queue");
   assert.equal(trigger.tierThreePending, true, "and it owes the summary over the line");
