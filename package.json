@@ -99,7 +99,8 @@
     "pretest": "npm run build",
     "test": "node scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w cremator-opencode-gui",
-    "check:purity": "node scripts/check-core-purity.mjs"
+    "check:purity": "node scripts/check-core-purity.mjs",
+    "check:comments": "python tools/check_comment_budget.py"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
