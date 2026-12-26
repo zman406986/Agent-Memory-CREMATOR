@@ -1,5 +1,4 @@
-// Loads the Psychoscript plugin's files the way the host does: each file in gui/ is CommonJS and
-// `@opencode/plugin` and `@opencode/ui` come from the host, so a test hands in stand-ins for them.
+// Loads the gui/ plugin files as CommonJS with stand-ins for host modules.
 
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';

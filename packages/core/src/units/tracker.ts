@@ -16,25 +16,9 @@ export type CandidateNode =
   | AssistantReasoningNode
   | CheckpointCardNode;
 
-/**
- * A candidate is a tool-result
- * node, a tool-call-arguments node, an assistant-reasoning node, a checkpoint-card
- * node, or a processing unit cut from one.
- *
- * A `message` node (system, developer, user or assistant — the human's input and
- * the agent's own output) and a `racoons-record` node are **not candidates**.
- * The replacement checkpoint card a compactor wrote is its own `checkpoint-card`
- * scope node, never the message node it replaced.
- * They are not a protected class; they are simply never units, so no unit id
- * exists for them and no rule, verdict, prune ask or manual forget can name
- * one. This predicate is the one selection rule: the tracker
- * below mints from it, and every other lane resolves through the tracker
- * (`engine/protocol.ts`'s askable set, `units/lookup.ts`'s forget resolution,
- * the guard's verdict, proof and invalidation checks).
- *
- * It is a type predicate because a unit addresses bytes through one of the
- * three kinds; the type and the runtime check say the same thing.
- */
+/** A candidate is a tool-result, tool-call-arguments, assistant-reasoning or checkpoint-card node; a message or
+ * racoons-record is never a unit (no unit id exists for it). This predicate is the one selection rule every
+ * lookup resolves through; the type predicate matches the runtime check. */
 export function isCandidateNode(node: TranscriptNode): node is CandidateNode {
   return node.kind === "tool-result" || node.kind === "tool-call-arguments"
     || node.kind === "assistant-reasoning" || node.kind === "checkpoint-card";

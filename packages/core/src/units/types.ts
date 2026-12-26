@@ -12,10 +12,7 @@ export interface UnitSpan {
   readonly lineRange: LineRange | null;
 }
 
-/**
- * The node kind a unit was cut from. A `tool-result` unit is removable; the
- * scope kinds are tableable but withheld on dsh.
- */
+/** `tool-result` units are removable; scope kinds are tableable but withheld on dsh. */
 export const UNIT_KINDS = [
   "tool-result", "tool-call-arguments", "assistant-reasoning", "checkpoint-card",
 ] as const;

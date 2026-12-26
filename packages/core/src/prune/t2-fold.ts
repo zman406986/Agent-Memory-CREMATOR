@@ -5,21 +5,9 @@ export type FoldItem =
   | { readonly kind: 'user'; readonly text: string }
   | { readonly kind: 'skill'; readonly name: string; readonly text: string }
   | { readonly kind: 'folded'; readonly text: string }
-  /**
-   * A surface checkpoint written by a producer other than the original user
-   * (a `user/message` whose source kind is not `user`). Its text is carried
-   * into the fold under its own source kind so the pointers or excerpts a
-   * prior compactor placed on the surface are not silently dropped when the
-   * fold shadows them.
-   */
+  /** Non-user checkpoint: own source kind, so prior compactor pointers survive the fold. */
   | { readonly kind: 'checkpoint'; readonly label: string; readonly text: string }
-  /**
-   * Content an earlier removal chose to keep. It is text inside the
-   * fold, never a `tool/result` row: the dsh restore requires call and result
-   * rows to stay paired in order, and the fold is one `user` message. `label`
-   * is the content's own label — a result's action line, or a call's arguments
-   * label — so the kept block names what it carries.
-   */
+  /** Kept content: fold text, not a tool/result row (call/result pairing); label names it. */
   | { readonly kind: 'kept'; readonly label: string; readonly text: string }
   | { readonly kind: 'action'; readonly line: string };
 

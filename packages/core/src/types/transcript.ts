@@ -77,17 +77,9 @@ export interface AssistantReasoningNode extends TranscriptNodeBase {
   readonly blockOrdinals: readonly number[];
 }
 
-/**
- * One replacement checkpoint card on the surface, as a scope node of its own:
- * a `user/message` whose `surfaceOp` replaced a range (not an append) and whose
- * declared `source.kind` is not `user`. `bytes` are the card's visible text.
- *
- * A scope node, never a `MessageNode`: the card's surface message stays in
- * `nodes`, while this node lives in `SessionSnapshot.scopeNodes` so the
- * surface-aligned revert list keeps its exact length. `parentMessageNodeId` is
- * the surface message node the card's bytes live in; it is where the card's
- * identity and log seq resolve.
- */
+/** One replacement checkpoint card on the surface: a `user/message` whose `surfaceOp` replaced a range (not an append) and
+ * whose `source.kind` is not `user`. A scope node in `SessionSnapshot.scopeNodes`, never a `MessageNode`, so the surface-
+ * aligned revert list keeps its length; `parentMessageNodeId` is the surface message node its bytes live in. */
 export interface CheckpointCardNode extends TranscriptNodeBase {
   readonly kind: "checkpoint-card";
   readonly sourceKind: string;
