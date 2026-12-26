@@ -54,7 +54,6 @@
     "ui/gui-experimental.cjs",
     "ui/tui.js",
     "ui/status.cjs",
-    "README.md",
     "LICENSE"
   ],
   "publishConfig": {
