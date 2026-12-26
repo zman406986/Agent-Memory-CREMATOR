@@ -14,7 +14,7 @@ function trackedReadmes() {
   const listed = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
   return listed
     .split('\0')
-    .filter((path) => /(^|\/)README[^/]*$/.test(path))
+    .filter((path) => /(^|\/)README[^/]*$/.test(path) && !path.startsWith('test/readme-approved/'))
     .sort();
 }
 
