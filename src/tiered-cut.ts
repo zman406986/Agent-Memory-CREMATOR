@@ -18,9 +18,13 @@ export type TieredCutPlan =
     readonly keptTurns: number;
     readonly startSeq: number;
     readonly endSeq: number;
+    /** Every row the card replaces: the folded history, then the put tail. */
     readonly shadowedSeqs: readonly number[];
+    /** The history before the cut point; the fold condenses it. */
+    readonly foldedSeqs: readonly number[];
+    /** The rows after the cut point; they go into the card word for word. */
+    readonly putSeqs: readonly number[];
     readonly prefixSeqs: readonly number[];
-    readonly tailSeqs: readonly number[];
     readonly priorSummaryCount: number;
   }
   | {
@@ -143,11 +147,12 @@ export function planTieredCut(
   const result = planEarlyCompactCut({ nodes, keepReasoningTurns });
   if (!result.ok) return result;
 
-  const shadowedSeqs = surfaceSeqs.slice(result.startIdx, result.cutIdx);
+  const foldedSeqs = surfaceSeqs.slice(result.startIdx, result.cutIdx);
+  const putSeqs = surfaceSeqs.slice(result.cutIdx);
+  const shadowedSeqs = [...foldedSeqs, ...putSeqs];
   const startSeq = shadowedSeqs[0]!;
   const endSeq = shadowedSeqs[shadowedSeqs.length - 1]!;
   const prefixSeqs = surfaceSeqs.slice(0, result.cutIdx);
-  const tailSeqs = surfaceSeqs.slice(result.cutIdx);
   const priorSummaryCount = result.startIdx - (nodes[0]?.type === 'system/message' ? 1 : 0);
 
   return {
@@ -159,8 +164,9 @@ export function planTieredCut(
     startSeq,
     endSeq,
     shadowedSeqs,
+    foldedSeqs,
+    putSeqs,
     prefixSeqs,
-    tailSeqs,
     priorSummaryCount,
   };
 }

@@ -57,6 +57,8 @@ tombstone names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
+Necromancy is on by default: every tombstone carries a recall id, and the removed text is kept in the session's store so the agent can get it back with the `necromancy` tool. Set `necromancy: false` to turn it off: tombstones then carry no recall id and nothing removed is kept anywhere, so that content is gone for good; what was stored earlier is not deleted and still recalls.
+
 Shared session settings are in the CREMATOR popover; per-model settings are on the config page of the CREMATOR plugin row. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
 
 - To give a model its own settings, open that page, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).

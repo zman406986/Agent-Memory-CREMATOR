@@ -44,6 +44,7 @@ export interface RacoonsConfig {
   readonly pruneAskGrammar?: PrunePlanGrammar;
   readonly pruneAskScope?: PruneAskScope;
   readonly pruneAskTurns?: PruneAskTurns;
+  readonly necromancy?: boolean;
   readonly windowlessT1BarTokens?: number;
   readonly windowlessEscalationTokens?: number;
 }
@@ -164,6 +165,9 @@ export function validateConfig(config: unknown): string[] {
       problems.push('protocol.enforcement must be "record-only" or "apply" when declared.');
     }
     checkDedupe(problems, protocol["dedupe"]);
+  }
+  if (config["necromancy"] !== undefined && typeof config["necromancy"] !== "boolean") {
+    problems.push("necromancy must be a boolean when declared.");
   }
   return problems;
 }

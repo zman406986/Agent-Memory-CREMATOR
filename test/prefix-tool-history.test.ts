@@ -438,6 +438,21 @@ describe('runT3Summary', () => {
     }
   });
 
+  it('drops the recall reference from a tombstone line the model copied', async () => {
+    const llm = fakeLlm([
+      { type: 'text-delta', text: 'Removed earlier:\n[not retained] src/a.ts lines 1-2 · necromancy recall:sha256:'
+        + 'a'.repeat(64) },
+      { type: 'finish', reason: 'stop' },
+    ]);
+
+    const res = await runT3Summary(llm, baseReq, 1);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.ok(res.text.includes('[not retained] src/a.ts lines 1-2'));
+      assert.ok(!res.text.includes('necromancy recall'));
+    }
+  });
+
   it('rejects empty reply fail-closed while preserving usage', async () => {
     const llm = fakeLlm([
       { type: 'text-delta', text: '   \n  ' },

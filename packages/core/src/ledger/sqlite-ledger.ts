@@ -27,11 +27,13 @@ export class SqliteLedger implements Ledger {
   readonly #store: BlobStore;
   readonly #clock: Clock;
   #closed = false;
+  readonly #necromancy: boolean;
 
   private constructor(db: DatabaseSync, options: SqliteLedgerOptions) {
     this.#db = db;
     this.#store = options.blobStore;
     this.#clock = options.clock;
+    this.#necromancy = options.necromancy !== false;
   }
 
   static async open(options: SqliteLedgerOptions): Promise<SqliteLedger> {
@@ -54,7 +56,7 @@ export class SqliteLedger implements Ledger {
   async prepare(application: PreparableApplication): Promise<PreparedIntent> {
     this.#assertOpen();
     try {
-      const data = await verifyApplication(application);
+      const data = await verifyApplication(application, { necromancy: this.#necromancy });
       await publishPreparation(data, this.#store);
       this.#assertOpen();
       return this.#transaction(() => {

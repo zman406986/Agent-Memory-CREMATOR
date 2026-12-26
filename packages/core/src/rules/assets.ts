@@ -68,7 +68,7 @@ interface ReceiptLineInput {
   readonly path: string;
   readonly ranges: readonly LineRange[];
   readonly label: string | null;
-  readonly recallId: RecallId;
+  readonly recallId: RecallId | null;
 }
 
 const RECEIPT_SEPARATOR = " · ";
@@ -89,5 +89,6 @@ export function receiptLine({
     : ` lines ${ranges.map(range => `${range.startLine}–${range.endLineInclusive}`).join(", ")}`;
   const topic = label === null ? "" : neutralizedReceiptPart(label).trim();
   const about = topic.length === 0 ? "" : ` — about: ${topic}`;
-  return `[not retained] ${target}${span}${about}${RECEIPT_SEPARATOR}necromancy ${recallId}`;
+  const recall = recallId === null ? "" : `${RECEIPT_SEPARATOR}necromancy ${recallId}`;
+  return `[not retained] ${target}${span}${about}${recall}`;
 }

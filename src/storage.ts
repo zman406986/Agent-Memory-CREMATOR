@@ -202,10 +202,11 @@ export function resolveSessionStorage(root: string, sessionId: string): Resolved
   });
 }
 
-export async function openLedger(storage: ResolvedRacoonsStorage, clock: Clock): Promise<Ledger> {
+export async function openLedger(storage: ResolvedRacoonsStorage, clock: Clock,
+  necromancy = true): Promise<Ledger> {
   if (storage.databasePath === ':memory:') {
     return SqliteLedger.open({
-      databasePath: storage.databasePath, blobStore: new MemoryBlobStore(), clock,
+      databasePath: storage.databasePath, blobStore: new MemoryBlobStore(), clock, necromancy,
     });
   }
   if (storage.root !== undefined) {
@@ -217,7 +218,7 @@ export async function openLedger(storage: ResolvedRacoonsStorage, clock: Clock):
     mkdirSync(dirname(storage.databasePath), { recursive: true });
     mkdirSync(storage.blobRoot, { recursive: true });
     return await SqliteLedger.open({
-      databasePath: storage.databasePath, blobStore: new FileBlobStore(storage.blobRoot), clock,
+      databasePath: storage.databasePath, blobStore: new FileBlobStore(storage.blobRoot), clock, necromancy,
     });
   } catch (error) {
     if (error instanceof RacoonsStorageError) throw error;

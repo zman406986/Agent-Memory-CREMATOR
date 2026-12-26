@@ -507,5 +507,15 @@ test('88 units give 88 lines with 88 distinct recall ids, and the byte count is 
   console.log(`rebuild receipt bytes: ${String(byteLengthOf(block.receiptText))}`);
 });
 
+test('necromancy off: the block keeps no archive and no row names a recall id', () => {
+  const { input } = shapeCase();
+  const block = buildRebuild({ ...input, necromancy: false });
+  assert.ok(block.receiptText.startsWith('[not retained] '), 'the receipt line is still written');
+  assert.equal(block.receiptText.includes('necromancy'), false, 'the receipt names no recall id');
+  const rows = JSON.stringify(block.rows);
+  assert.equal(rows.includes('recall:sha256:'), false, 'no row carries a recall id');
+  assert.equal(rows.includes('"recall":'), false, 'the copied call marker names no recall id');
+});
+
 runSuite("test/rebuild-events.test.ts");
 

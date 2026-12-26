@@ -1,8 +1,8 @@
 
-import { renderFoldedContext } from '@cremator/core';
-import type { FoldItem } from '@cremator/core';
+import { renderFoldedContext, renderPutItems } from '@cremator/core';
+import type { FoldItem, PutItem } from '@cremator/core';
 import { resolvedOriginSeq } from './rebuild-plan.js';
-import { isReceiptShapeText } from './receipt-shape.js';
+import { isReceiptShapeText, withoutRecallReferences } from './receipt-shape.js';
 import type { TieredCutSession } from './tiered-cut.js';
 
 export interface TieredFoldSession extends TieredCutSession {
@@ -567,12 +567,12 @@ export function foldItemsOf(
       } else if (sourceKind === 'cremator-folded'
         || sourceKind === 'cremator-summary'
         || isCrematorFoldSourceOf(ev, message)) {
-        items.push({ kind: 'folded', text });
+        items.push({ kind: 'folded', text: withoutRecallReferences(text) });
       } else if (carryCheckpoints && isReplacementEvent(ev)) {
         // A replacement card from the host or another compactor (its source
         // kind names the producer). Carry its text into the fold under that
         // kind so shadowing the card does not silently drop what it says.
-        items.push({ kind: 'checkpoint', label: sourceKind ?? 'unknown', text });
+        items.push({ kind: 'checkpoint', label: sourceKind ?? 'unknown', text: withoutRecallReferences(text) });
       }
     }
   }
@@ -613,4 +613,85 @@ export function foldTextOf(
     text: renderFoldedContext(items),
     counts: { reasoning, assistant, user, skill, folded, checkpoint, kept, action },
   };
+}
+
+function verbatimTextOf(message: Record<string, unknown> | null): string {
+  if (message === null) return '';
+  const content = message['content'];
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (isRecord(block) && typeof block['text'] === 'string') parts.push(block['text']);
+    }
+    return parts.join('\n\n');
+  }
+  return typeof message['text'] === 'string' ? message['text'] : '';
+}
+
+function argumentsTextOf(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (raw === undefined || raw === null) return '';
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The tail as it stands: every surface row under a label naming
+ * what it is, in surface order. Nothing is condensed, selected or dropped.
+ */
+export function putItemsOf(session: TieredFoldSession, putSeqs: readonly number[]): PutItem[] {
+  const items: PutItem[] = [];
+  for (const seq of putSeqs) {
+    const ev = session.eventAt?.(seq);
+    if (!isRecord(ev)) continue;
+    const message = messageOfEvent(session, ev);
+    if (ev['type'] === 'assistant/message') {
+      const content = message !== null && Array.isArray(message['content'])
+        ? message['content']
+        : [];
+      for (const block of content) {
+        if (!isRecord(block)) continue;
+        const text = typeof block['text'] === 'string' ? block['text'] : '';
+        if (block['type'] === 'text' && text.trim() !== '') {
+          items.push({ kind: 'assistant', text });
+        } else if (block['type'] === 'reasoning' && text.trim() !== '') {
+          items.push({ kind: 'reasoning', text });
+        } else if (block['type'] === 'tool-call' && typeof block['name'] === 'string') {
+          items.push({
+            kind: 'tool-call',
+            name: block['name'],
+            arguments: argumentsTextOf(block['arguments']),
+          });
+        }
+      }
+      continue;
+    }
+    const text = verbatimTextOf(message);
+    if (text === '') continue;
+    if (ev['type'] === 'tool/result') {
+      items.push({ kind: 'tool-result', text });
+    } else if (ev['type'] === 'user/message') {
+      const kind = sourceKindOfUser(ev, message);
+      items.push(kind === null || kind === 'user'
+        ? { kind: 'user', text }
+        : { kind: 'other', label: kind, text });
+    } else {
+      items.push({ kind: 'other', label: String(ev['type']).split('/')[0] ?? 'unknown', text });
+    }
+  }
+  return items;
+}
+
+export function putTextOf(session: TieredFoldSession, putSeqs: readonly number[]): string {
+  return renderPutItems(putItemsOf(session, putSeqs));
+}
+
+/** The card: the condensed history, then the tail. */
+export function withPutTail(text: string, putText: string): string {
+  if (putText === '') return text;
+  return text === '' ? putText : `${text}\n\n${putText}`;
 }

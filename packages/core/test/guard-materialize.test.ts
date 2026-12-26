@@ -149,6 +149,21 @@ const CASES: readonly {
     },
   },
   {
+    name: "necromancy off: the receipt names no recall id and the archive stays in memory",
+    run: async () => {
+      const name = "necromancy off: the receipt names no recall id and the archive stays in memory";
+      const scene = settled();
+      const validation = await guardOf().validate({ ...scene.input,
+        config: { ...config, necromancy: false } });
+      if (!validation.ok) assert.fail(JSON.stringify(validation.issues));
+      const record = known(validation.application.appendRecords[0], "receipt record");
+      assert.equal(decoder.decode(record.bytes), `[not retained] ${path}`,
+        `row: ${name} — path only: the recall id is left out`);
+      assert.equal(validation.application.archives.length, 1,
+        `row: ${name} — the archive is still built in memory for the kept lines`);
+    },
+  },
+  {
     name: "the proof receipt is the only generated record and the archive is not a verdict's",
     run: async () => {
       const name = "the proof receipt is the only generated record and the archive is not a verdict's";

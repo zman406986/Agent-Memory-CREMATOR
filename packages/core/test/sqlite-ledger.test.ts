@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -237,6 +237,33 @@ test("append waits for a concurrent writer instead of faulting on the first lock
     await ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("necromancy off: a prepared application keeps its event and stores no bytes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cremator-ledger-off-"));
+  const open = (on: boolean) => SqliteLedger.open({ databasePath: join(dir, `ledger-${String(on)}.sqlite`),
+    blobStore: new FileBlobStore(join(dir, `blobs-${String(on)}`)), clock, necromancy: on });
+  try {
+    const off = await open(false);
+    try {
+      const recall = await recallFixture([bytes("secret body\n")]);
+      await off.prepare(await applicationFixture(recall));
+      await assert.rejects(off.recall(recall.id), code("not-found"),
+        "nothing of the removed body can be read back");
+      const blobs = join(dir, "blobs-false");
+      assert.deepEqual(existsSync(blobs) ? readdirSync(blobs) : [], [],
+        "no blob file is written");
+      assert.ok((await collect(off)).some(entry => entry.event.kind === "prepared"),
+        "the intent is still recorded as a ledger event");
+    } finally { await off.close(); }
+    const on = await open(true);
+    try {
+      const recall = await recallFixture([bytes("kept body\n")]);
+      await on.prepare(await applicationFixture(recall));
+      assert.deepEqual(await on.recall(recall.id), recall,
+        "on: the default keeps the body and recalls it");
+    } finally { await on.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 runSuite("packages/core/test/sqlite-ledger.test.ts");

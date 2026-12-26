@@ -62,6 +62,33 @@ test('T2 fold carries a replacement checkpoint card under its source kind', () =
   assert.deepEqual(items.map(item => item.kind), ['user', 'checkpoint']);
 });
 
+test('T2 fold carries receipt tombstones without their recall reference', () => {
+  const events = [
+    replacementUserEvent([
+      `[not retained] reasoning turn 2 step 2 · necromancy recall:sha256:${'a'.repeat(64)}`,
+      `[not retained] run_code (call #13) arguments · necromancy recall:sha256:${'b'.repeat(64)} — note`,
+      '[not retained] src/a.ts lines 1-2',
+    ].join('\n'), 'cremator-receipt'),
+    replacementUserEvent('[checkpoint cremator-receipt]\n[not retained] old read · necromancy recall:sha256:'
+      + 'c'.repeat(64), 'compact-checkpoint', { plugin: 'cremator', form: 'fold' }),
+  ];
+  const fold = foldTextOf(sessionOf(events), events.map((_, i) => i));
+  assert.ok(fold.text.includes('[checkpoint cremator-receipt]\n'
+    + '[not retained] reasoning turn 2 step 2\n'
+    + '[not retained] run_code (call #13) arguments — note\n'
+    + '[not retained] src/a.ts lines 1-2'));
+  assert.ok(fold.text.includes('[checkpoint cremator-receipt]\n[not retained] old read'),
+    'an earlier fold card loses the reference too');
+  assert.ok(!fold.text.includes('necromancy recall'));
+});
+
+test('T2 fold leaves lines without the tombstone prefix as they were', () => {
+  const text = 'The necromancy tool restores removed bytes.\n[not retained] skill tdd — about: loaded skill';
+  const events = [replacementUserEvent(text, 'example-checkpoint')];
+  const fold = foldTextOf(sessionOf(events), [0]);
+  assert.ok(fold.text.endsWith(`[checkpoint example-checkpoint]\n${text}`));
+});
+
 test('T2 fold leaves append-origin non-user context messages skipped as before', () => {
   const events = [
     userEvent('todo reminder text', 'todo-reminder'),

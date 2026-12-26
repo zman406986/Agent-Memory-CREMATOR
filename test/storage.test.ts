@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
+import { LedgerError } from '@cremator/core';
+import { preparableApplication } from './support/prepared-ledger.js';
 import type { DshMountContext } from '../src/plugin.js';
 import { createRacoonsMount, createRacoonsPlugin, resolvePluginConfig } from '../src/plugin.js';
 import {
@@ -206,6 +208,38 @@ test('a mount journals which ledger it opened, and the runtime it ran on', async
       const mounted = journal.find((line) => line['kind'] === 'mounted');
       assert.equal(mounted?.['ledgerSource'], 'memory', at('the ledger source is memory'));
       assert.equal(mounted?.['node'], process.version, at('the runtime is recorded'));
+    } },
+  ];
+  await runRows(rows);
+});
+
+test('necromancy off: the plugin option reaches the ledger the mount opens', async () => {
+  const rows: readonly Row[] = [
+    { name: 'default-and-validation', async run(at) {
+      assert.equal(resolvePluginConfig({}).necromancy, true, at('the option defaults to on'));
+      assert.throws(() => resolvePluginConfig({ necromancy: 'off' as never }),
+        /necromancy must be a boolean/u, at('a non-boolean is refused'));
+    } },
+    { name: 'mount-ledger-keeps-nothing', async run(at) {
+      const dir = scratch();
+      const root = join(dir, 'racoons');
+      try {
+        const mount = createRacoonsMount({
+          config: resolvePluginConfig({ crematorStorageRoot: root, necromancy: false }),
+          storage: resolveStorage(undefined, root), journal: () => {} });
+        try {
+          const entry = await mount.sessionFor('session-off');
+          const { application, recallId } = preparableApplication('session-off', 'node-1',
+            'secret body\n', 'rev-1');
+          await entry.ledger.prepare(application as never);
+          await assert.rejects(entry.ledger.recall(recallId),
+            (error: unknown): boolean => error instanceof LedgerError && error.code === 'not-found',
+            at('nothing of the body is stored'));
+          const blobs = join(root, 'sessions', 'session-off', 'blobs');
+          assert.deepEqual(existsSync(blobs) ? readdirSync(blobs) : [], [],
+            at('no blob file is written under the storage root'));
+        } finally { await mount.close(); }
+      } finally { cleanup(dir); }
     } },
   ];
   await runRows(rows);

@@ -164,6 +164,8 @@ export type { CutInput, CutNode, CutResult } from './prune/early-compact-cut.js'
 export { planEarlyCompactCut } from './prune/early-compact-cut.js';
 export type { FoldItem } from './prune/t2-fold.js';
 export { renderFoldedContext } from './prune/t2-fold.js';
+export type { PutItem } from './prune/put-tail.js';
+export { renderPutItems } from './prune/put-tail.js';
 export { summaryInstruction, summaryPartOf, wrapSummary } from './prune/t3-summary.js';
 
 export type {

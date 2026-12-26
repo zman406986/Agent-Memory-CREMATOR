@@ -11,12 +11,12 @@ export interface ReceiptAssets {
   readonly path: string;
   readonly ranges: readonly LineRange[];
   readonly label: string | null;
-  readonly recallId: RecallId;
+  readonly recallId: RecallId | null;
 }
 export interface ProofReceiptAssets {
   readonly path: string;
   readonly ranges: readonly LineRange[];
-  readonly recallId: RecallId;
+  readonly recallId: RecallId | null;
 }
 export interface RecordAssets {
   readonly negative: ReadonlyMap<string, {

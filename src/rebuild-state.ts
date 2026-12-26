@@ -22,6 +22,7 @@ export interface RebuildLedgerDeps {
   readonly ledger: Ledger;
   readonly clock: Clock;
   readonly journal: MountJournal;
+  readonly necromancy?: boolean;
 }
 
 interface RebuildEnginePreparedEvent extends Extract<LedgerEvent, { readonly kind: 'prepared' }> {
@@ -45,7 +46,8 @@ export function rebuildLedgerHooks(deps: RebuildLedgerDeps): RebuildLedgerHooks 
           + `not ${event.sessionId}`);
       }
       const intent = await deps.ledger.prepare(applicationOf(event));
-      const begin = beginRecordOf(event, intent, deps.clock.nowMs());
+      const begin = beginRecordOf(event, intent, deps.clock.nowMs(),
+        deps.necromancy !== false);
       if (!writeRebuildBegin(deps.storage, deps.sessionId, begin, deps.journal)) {
         throw new Error('cremator: the rebuild begin row could not be written');
       }
@@ -54,7 +56,7 @@ export function rebuildLedgerHooks(deps: RebuildLedgerDeps): RebuildLedgerHooks 
         throw new Error(`cremator: the backup holds no prepared intent ${begin.intentId}`);
       }
       await deps.ledger.append(enginePreparedOf(intent, event.block.archives,
-        held.preparedAtMs, generatedBytesOfBlock(event)));
+        held.preparedAtMs, generatedBytesOfBlock(event, deps.necromancy !== false)));
       prepared = intent;
       begun = begin;
     },
@@ -123,27 +125,28 @@ function enginePreparedOf(intent: PreparedIntent, archives: readonly RebuildEngi
 
 interface RebuildReceiptEntry {
   readonly unit: RebuildRemovedUnit;
-  readonly recallId: string;
+  readonly recallId: string | null;
 }
 
-function receiptBytesOf(entries: readonly RebuildReceiptEntry[]): number {
+function receiptBytesOf(entries: readonly RebuildReceiptEntry[], necromancy: boolean): number {
   return toBytes(entries.map(entry => receiptLine({
-    path: receiptSlotFor(entry.unit), ranges: [], label: null, recallId: entry.recallId,
+    path: receiptSlotFor(entry.unit), ranges: [], label: null,
+    recallId: necromancy ? entry.recallId : null,
   })).join('\n')).byteLength;
 }
 
-function generatedBytesOfBlock(event: RebuildLedgerBegin): number {
+function generatedBytesOfBlock(event: RebuildLedgerBegin, necromancy: boolean): number {
   return receiptBytesOf(event.units.map((unit, index) => {
     const archive = event.block.archives[index];
     if (archive === undefined) {
       throw new Error('cremator: the begin event\'s units and archives disagree');
     }
     return { unit, recallId: archive.recall.id };
-  }));
+  }), necromancy);
 }
 
 function beginRecordOf(event: RebuildLedgerBegin, intent: PreparedIntent,
-  openedAtMs: number): RebuildBeginRecord {
+  openedAtMs: number, necromancy: boolean): RebuildBeginRecord {
   const removals = event.plan.removals;
   if (event.edits.length !== removals.length
     || event.units.length !== removals.length
@@ -169,7 +172,7 @@ function beginRecordOf(event: RebuildLedgerBegin, intent: PreparedIntent,
         unitId: removal.unitId, kind: removal.kind, nodeSeq: removal.nodeSeq,
         digest: removal.digest, callId: edit.callId, blockOrdinals: edit.blockOrdinals,
         recallId: archive.recall.id,
-        unit: unitRecordOf(unit),
+        ...(necromancy ? { unit: unitRecordOf(unit) } : {}),
       };
     }),
     rows: event.block.rows.map((row, index) => {
@@ -299,6 +302,7 @@ export async function backfillRebuildEngineRows(deps: RebuildLedgerDeps,
   const own = begins.filter(begin => begin.sessionId === deps.sessionId);
   const first = own[0];
   if (first === undefined) return;
+  if (deps.necromancy === false) return;
   const named = (begin: RebuildBeginRecord): { intentId: string; boundarySeq: number } =>
     ({ intentId: begin.intentId, boundarySeq: begin.boundarySeq });
   let held: Map<string, HeldRows>;
@@ -326,7 +330,7 @@ export async function backfillRebuildEngineRows(deps: RebuildLedgerDeps,
         archives.push({ recall: await deps.ledger.recall(removal.recallId) });
       }
       await deps.ledger.append(enginePreparedOf(intent, archives, rows.preparedAtMs,
-        generatedBytesOfBegin(begin)));
+        generatedBytesOfBegin(begin, true)));
       rows.enginePrepared = true;
       deps.journal('rebuild-engine-row-backfilled', { sessionId: deps.sessionId, ...named(begin) });
     } catch (error) {
@@ -336,14 +340,14 @@ export async function backfillRebuildEngineRows(deps: RebuildLedgerDeps,
   }
 }
 
-function generatedBytesOfBegin(begin: RebuildBeginRecord): number | null {
+function generatedBytesOfBegin(begin: RebuildBeginRecord, necromancy: boolean): number | null {
   const entries: RebuildReceiptEntry[] = [];
   for (const removal of begin.removals) {
     const unit = removedUnitOf(removal);
     if (unit === null) return null;
     entries.push({ unit, recallId: removal.recallId });
   }
-  return receiptBytesOf(entries);
+  return receiptBytesOf(entries, necromancy);
 }
 
 function removedUnitOf(removal: RebuildRemovalRecord): RebuildRemovedUnit | null {

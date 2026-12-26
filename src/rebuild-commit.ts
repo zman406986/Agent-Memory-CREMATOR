@@ -76,6 +76,7 @@ export interface RebuildCommitInput {
   readonly shadowedTokenCount: (shadowedSeqs: readonly number[]) => number;
   readonly origins: ReadonlyMap<number, RebuildOrigin>;
   readonly removedUnits: ReadonlyMap<string, RebuildRemovedUnit>;
+  readonly necromancy?: boolean;
   readonly newMessageId: () => string;
   readonly surfaceSeqs: readonly number[];
   readonly headerEvents?: ReadonlyMap<number, RebuildHeaderEvent>;
@@ -225,6 +226,7 @@ function prepare(input: RebuildCommitInput, plan: RebuildPlan):
       shadowedTokenCount: input.shadowedTokenCount(plan.shadowedSeqs),
       origins: input.origins,
       removedUnits: input.removedUnits,
+      ...(input.necromancy === undefined ? {} : { necromancy: input.necromancy }),
       newMessageId: input.newMessageId,
     });
     const boundaryIndex = input.surfaceSeqs.indexOf(plan.boundarySeq);
@@ -494,6 +496,24 @@ export async function repairRebuild(input: RebuildRepairInput,
     return { config, outcome: { kind: 'abandoned', reason, foreign: stock.foreign,
       landed: stock.landed, offSurfaceSeqs, contentFixedSeqs, contentFixed,
       ...(hostClosedError === undefined ? {} : { hostClosedError }) } };
+  }
+
+  if (input.begin.removals.some(removal => !removedUnitsOf(input).has(removal.unitId))) {
+    const reason = 'necromancy is off: the begin row kept no removed bytes to rebuild from';
+    const landed = stock.landed.length >= 2 ? stock.landed : [];
+    try {
+      if (landed.length === 0) {
+        await (input.ledger ?? NO_REPAIR_LEDGER).abandon(reason);
+      } else {
+        await input.flush();
+        await (input.ledger ?? NO_REPAIR_LEDGER).complete(landed);
+      }
+    } catch (error) {
+      return { config, outcome: { kind: 'skipped', reason: messageOf(error) } };
+    }
+    return { config, outcome: { kind: 'abandoned', reason, landed,
+      offSurfaceSeqs: offSurfaceSeqsOf(input.begin, stock, new Set<number>()),
+      contentFixedSeqs: [], contentFixed: [] } };
   }
 
   if (stock.landed.length === 0) {

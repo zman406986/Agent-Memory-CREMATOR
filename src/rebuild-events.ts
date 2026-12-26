@@ -180,9 +180,11 @@ export interface RebuildBlockInput {
   readonly origins: ReadonlyMap<number, RebuildOrigin>;
   readonly removedUnits: ReadonlyMap<string, RebuildRemovedUnit>;
   readonly newMessageId: () => string;
+  readonly necromancy?: boolean;
 }
 
-export function argumentsMarkerFor(recallId: string): string {
+export function argumentsMarkerFor(recallId: string | null): string {
+  if (recallId === null) return JSON.stringify({ cremator: 'removed', v: 1 });
   if (recallId.length === 0) {
     throw new Error('cremator: an arguments marker needs a recall id');
   }
@@ -216,7 +218,7 @@ function textOfContent(content: readonly RebuildContentBlock[]): string {
 export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
   const units = new Map<string, RebuildRemovedUnit>();
   const archives: ArchiveRecord[] = [];
-  const recallIdByUnit = new Map<string, string>();
+  const recallIdByUnit = new Map<string, string | null>();
   const receiptLines: string[] = [];
   for (const removal of input.plan.removals) {
     const unit = input.removedUnits.get(removal.unitId);
@@ -242,9 +244,10 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
     units.set(removal.unitId, unit);
     const archive = archiveRowFor(unit, input);
     archives.push(archive);
-    recallIdByUnit.set(removal.unitId, archive.recall.id);
+    const recallId = input.necromancy === false ? null : archive.recall.id;
+    recallIdByUnit.set(removal.unitId, recallId);
     receiptLines.push(receiptLine({
-      path: receiptSlotFor(unit), ranges: [], label: null, recallId: archive.recall.id,
+      path: receiptSlotFor(unit), ranges: [], label: null, recallId,
     }));
   }
   const receiptText = receiptLines.join('\n');
@@ -408,7 +411,7 @@ function archiveRowFor(unit: RebuildRemovedUnit, input: RebuildBlockInput): Arch
 }
 
 function keptContent(message: RebuildMessage, removed: readonly RebuildRemovedUnit[],
-  recallIdByUnit: ReadonlyMap<string, string>): Pick<RebuildMessage, 'content' | 'source'> {
+  recallIdByUnit: ReadonlyMap<string, string | null>): Pick<RebuildMessage, 'content' | 'source'> {
   const drop = new Set<number>();
   const markers = new Map<string, string>();
   for (const unit of removed) {

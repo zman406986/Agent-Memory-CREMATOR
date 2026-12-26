@@ -2,14 +2,13 @@ import { negativeFact, receiptLine } from "../rules/assets.js";
 import type { Note } from "../rules/types.js";
 import { freedBytesOf, revertCost } from "../revert/cost.js";
 import type { RevertAppend, RevertNodeAppend } from "../revert/types.js";
-import type { NodeId, NoteId, UnitId } from "../types/identity.js";
+import type { NodeId, NoteId, RecallId, UnitId } from "../types/identity.js";
 import type { CheckContext } from "./context.js";
 import type { RevertApplication } from "./checks-revert.js";
 import { makeRecall } from "./recall.js";
 import { renderRecords, renderedNoteId } from "./render.js";
 import type { ProofReceiptAssets, ReceiptAssets, RecordAssets } from "./render.js";
 import type { ArchiveRecord, RenderedRecord, Replacement } from "./types.js";
-import type { RecallRecord } from "../ledger/manifest.js";
 
 type NegativeAssets = RecordAssets["negative"] extends ReadonlyMap<string, infer V> ? V : never;
 
@@ -60,9 +59,10 @@ export async function buildCandidate(c: CheckContext): Promise<Candidate> {
       const recall = await makeRecall(c, removal);
       archives.push({ ruleId: plan.ruleId, removalId: removal.id, operationKind: op.kind,
         episodeId: null, title: removal.title, recall });
+      const recallId = c.value.config.necromancy === false ? null : recall.id;
       const { record: rendered, expected } = op.kind === "verdict"
-        ? renderVerdictReceipt(note, recall)
-        : renderProofReceipt(note, recall);
+        ? renderVerdictReceipt(note, recallId)
+        : renderProofReceipt(note, recallId);
       appendRecords.push(rendered);
       expectedRecords.set(rendered.recordId, expected);
       forgotten.set(node.id, { unitId: op.unitId, nodeId: node.id, record: rendered,
@@ -73,10 +73,12 @@ export async function buildCandidate(c: CheckContext): Promise<Candidate> {
     revert: planRevert(c, forgotten) };
 }
 
-function renderVerdictReceipt(note: Note, recall: RecallRecord): { record: RenderedRecord; expected: Uint8Array } {
+function renderVerdictReceipt(
+  note: Note, recallId: RecallId | null,
+): { record: RenderedRecord; expected: Uint8Array } {
   if (note.kind !== "receipt") throw new Error("A decision operation requires a tombstone");
   const receipt: ReceiptAssets = { path: note.path, ranges: note.ranges, label: note.label,
-    recallId: recall.id };
+    recallId };
   const rendered = renderRecords([note], {
     negative: new Map(), receipt: new Map<string, ReceiptAssets>([[note.id, receipt]]),
   })[0];
@@ -84,9 +86,11 @@ function renderVerdictReceipt(note: Note, recall: RecallRecord): { record: Rende
   return { record: rendered, expected: new TextEncoder().encode(receiptLine(receipt)) };
 }
 
-function renderProofReceipt(note: Note, recall: RecallRecord): { record: RenderedRecord; expected: Uint8Array } {
+function renderProofReceipt(
+  note: Note, recallId: RecallId | null,
+): { record: RenderedRecord; expected: Uint8Array } {
   if (note.kind !== "proof-receipt") throw new Error("A proof operation requires a proof tombstone");
-  const receipt: ProofReceiptAssets = { path: note.path, ranges: note.ranges, recallId: recall.id };
+  const receipt: ProofReceiptAssets = { path: note.path, ranges: note.ranges, recallId };
   const rendered = renderRecords([note], {
     negative: new Map(), receipt: new Map(),
     proof: new Map<string, ProofReceiptAssets>([[note.id, receipt]]),

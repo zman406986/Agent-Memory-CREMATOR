@@ -132,6 +132,7 @@ export interface SqliteLedgerOptions {
   readonly databasePath: string;
   readonly blobStore: BlobStore;
   readonly clock: Clock;
+  readonly necromancy?: boolean;
 }
 
 export type LedgerErrorCode =

@@ -8,12 +8,12 @@ import type {
 import { addCrematedSums, withTriggerScale, writePruneRound } from './prune-round-store.js';
 import type { T1KeptUnit } from './prune-round-store.js';
 import type { ResolvedRacoonsStorage } from './storage.js';
-import { foldTextOf } from './t2-fold.js';
+import { foldTextOf, putTextOf, withPutTail } from './t2-fold.js';
 import type { FoldCounts } from './t2-fold.js';
 import { buildT3ForkRequest, runT3Summary } from './t3-summary.js';
 import type { T3SummarySession } from './t3-summary.js';
 import { planTieredCut } from './tiered-cut.js';
-import { quoteTieredSpan, spliceTieredSpan } from './tiered-splice.js';
+import { quoteTieredSpan, rowTokensOf, spliceTieredSpan } from './tiered-splice.js';
 import type { TieredSpliceByteFacts } from './tiered-splice.js';
 import { countFoldedChat } from './tiered-splice.js';
 import type { FoldedChatCount } from './tiered-splice.js';
@@ -153,6 +153,7 @@ export type T2FoldQuote =
       readonly shadowedTokenCount: number;
       readonly replacementTokenCount: number;
       readonly chatCount: FoldedChatCount;
+      readonly afterCardTokens: number;
     }
   | {
       readonly ok: false;
@@ -177,8 +178,9 @@ export function quoteT2Fold(input: {
   const cut = planTieredCut(session, tiered.keepReasoningTurns, copyOriginBySeq);
   if (!cut.ok) return { ok: false, reason: cut.reason };
 
-  const { text, counts } = foldTextOf(session, cut.shadowedSeqs, copyOriginBySeq, keptNodeIds,
+  const { text: foldText, counts } = foldTextOf(session, cut.foldedSeqs, copyOriginBySeq, keptNodeIds,
     tiered.carryCheckpoints);
+  const text = withPutTail(foldText, putTextOf(session, cut.putSeqs));
   const quote = quoteTieredSpan({
     session,
     turn,
@@ -194,7 +196,8 @@ export function quoteT2Fold(input: {
   });
   if (!quote.ok) return quote;
   const chatCount = countFoldedChat({ session, estimateMessage,
-    foldTokens: quote.replacementTokenCount, keptSeqs: cut.tailSeqs });
+    foldTokens: quote.replacementTokenCount });
+  const afterCardTokens = tokensBefore(session, cut.startSeq, estimateMessage) + quote.replacementTokenCount;
   return {
     ok: true,
     text,
@@ -205,7 +208,21 @@ export function quoteT2Fold(input: {
     shadowedTokenCount: quote.shadowedTokenCount,
     replacementTokenCount: quote.replacementTokenCount,
     chatCount,
+    afterCardTokens,
   };
+}
+
+function tokensBefore(
+  session: DshMountSession, startSeq: number,
+  estimateMessage: ((msg: unknown) => number) | undefined,
+): number {
+  let total = 0;
+  for (const seq of session.surface?.nodes ?? []) {
+    if (seq >= startSeq) break;
+    const event = session.eventAt?.(seq);
+    if (event !== undefined && event !== null) total += rowTokensOf(session, estimateMessage, event);
+  }
+  return total;
 }
 
 function storedTriggerOf(entry: RacoonsSessionEntry): ReturnType<typeof withTriggerScale> {
@@ -317,8 +334,9 @@ async function applyFold(input: ApplyT2FoldInput, finishInput?: SpliceFinishInpu
     return { applied: false };
   }
 
-  const { text, counts } = foldTextOf(session, cut.shadowedSeqs, entry.copyOriginBySeq,
+  const { text: foldText, counts } = foldTextOf(session, cut.foldedSeqs, entry.copyOriginBySeq,
     keptNodeIdsOf(entry.keptUnits), tiered.carryCheckpoints);
+  const text = withPutTail(foldText, putTextOf(session, cut.putSeqs));
 
   const splice = await spliceTieredSpan({
     session,
@@ -375,6 +393,7 @@ async function applyFold(input: ApplyT2FoldInput, finishInput?: SpliceFinishInpu
     lastSeqBeforeBlock: splice.lastSeqBeforeBlock,
     shadowedRange: { start: cut.startSeq, end: cut.endSeq },
     shadowedNodes: cut.shadowedSeqs.length,
+    putNodes: cut.putSeqs.length,
     shadowedTokenCount: splice.shadowedTokenCount,
     replacementTokenCount: splice.replacementTokenCount,
     startIdx: cut.startIdx,
@@ -489,7 +508,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     endSeq: cut.endSeq,
     shadowedSeqs: cut.shadowedSeqs,
     capturedSurface,
-    replacementText: result.text,
+    replacementText: withPutTail(result.text, putTextOf(session, cut.putSeqs)),
     ...(estimateMessage === undefined ? {} : { estimateMessage }),
     ...(flush === undefined ? {} : { flush: async () => { await flush(session); } }),
     ...(signal === undefined ? {} : { signal }),
@@ -515,7 +534,6 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     session,
     estimateMessage,
     foldTokens: splice.replacementTokenCount,
-    keptSeqs: cut.tailSeqs,
   });
 
   journal('t3-summarized', {
@@ -531,6 +549,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     lastSeqBeforeBlock: splice.lastSeqBeforeBlock,
     shadowedRange: { start: cut.startSeq, end: cut.endSeq },
     shadowedNodes: cut.shadowedSeqs.length,
+    putNodes: cut.putSeqs.length,
     shadowedTokenCount: splice.shadowedTokenCount,
     replacementTokenCount: splice.replacementTokenCount,
     startIdx: cut.startIdx,
@@ -832,7 +851,11 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ? (t3SoftLine !== null && postFoldTokens >= t3SoftLine ? 't3-line' : null)
       : null;
   const automatic = manual === undefined;
-  const writeT2 = quote.ok;
+  // Over the tier-3 line no card is written; tier 3 runs directly.
+  const afterCardTokens = quote.ok ? quote.afterCardTokens : null;
+  const cardOverT3Line = afterCardTokens !== null && t3SoftLine !== null
+    && afterCardTokens >= t3SoftLine;
+  const writeT2 = quote.ok && !(automatic && cardOverT3Line);
 
   let report: ManualT2Report | null = manual === undefined ? null : {
     queued,
@@ -854,18 +877,19 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     softLine,
     t3SoftLine,
     postFoldTokens,
+    afterCardTokens,
     ...(quote.ok ? { wholeChatTokens: quote.chatCount.tokens,
       wholeChatTokensSource: quote.chatCount.source } : {}),
     ...(gateReading === undefined ? {} : { gateReading }),
     ...(manual === undefined ? {} : { item: manual.label, queued }),
     decision: writeT2 ? 'write-t2' : 'run-t3',
+    ...(cardOverT3Line ? { reason: 't2-card-over-t3-line' } : quote.ok ? {} : { reason: quote.reason }),
     ...(escalation === null ? {} : { escalation }),
     ...(!automatic && writeT2 && postFoldTokens !== null
       && t3SoftLine !== null && postFoldTokens >= t3SoftLine
       ? { nextDecision: 'measured-reading' } : {}),
     forcedT1: forced !== null,
     ...(tierOneSufficed ? { t1Sufficient: true } : {}),
-    ...(quote.ok ? {} : { reason: quote.reason }),
     ...(reason === undefined ? {} : { fallbackReason: reason }),
   });
   const runTierThree = async (
@@ -907,9 +931,12 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
   };
 
   if (!writeT2) {
+    if (automatic && quote.ok) {
+      return runTierThree(reading, readingScale, null, null, estimate);
+    }
     journal('t2-fold-skipped', {
       sessionId, turn, step, tier: 't2',
-      reason: quote.reason,
+      ...(quote.ok ? {} : { reason: quote.reason }),
       postFoldTokens, softLine,
       ...(t3SoftLine === null ? {} : { t3SoftLine }),
     });
@@ -936,16 +963,6 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     }, input);
     if (applied.applied) {
       const foldedEstimate = applied.finished?.estimate ?? estimate;
-      const measurement = applied.finished?.measurement ?? null;
-      if (automatic && measurement !== null && entry.pruneTrigger.tierThreePending) {
-        journal('tier-hijack', {
-          sessionId, turn, step, tier: 't3', source: measurement.scale,
-          reading: measurement.reading, softLine, t3SoftLine,
-          decision: 'run-t3',
-          reason: 'post-fold-harness-reading',
-        });
-        return runTierThree(measurement.reading, measurement.scale, null, null, foldedEstimate);
-      }
       return { tier: 't2', spliced: true, estimate: foldedEstimate,
         ...(report === null ? {} : { manual: report }) };
     }

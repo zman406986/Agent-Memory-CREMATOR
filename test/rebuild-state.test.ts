@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
@@ -146,7 +146,7 @@ async function withRoot(body: (root: string) => Promise<void>): Promise<void> {
   }
 }
 
-async function mountOf(root: string): Promise<{
+async function mountOf(root: string, necromancy = true): Promise<{
   storage: ReturnType<typeof resolveSessionStorage>;
   ledger: Awaited<ReturnType<typeof openLedger>>;
   hooks: ReturnType<typeof rebuildLedgerHooks>;
@@ -155,10 +155,11 @@ async function mountOf(root: string): Promise<{
 }> {
   const clock: Clock = { nowMs: () => 1234 };
   const storage = resolveSessionStorage(root, 's');
-  const ledger = await openLedger(storage, clock);
+  const ledger = await openLedger(storage, clock, necromancy);
   return {
     storage, ledger,
-    hooks: rebuildLedgerHooks({ sessionId: 's', storage, ledger, clock, journal: () => undefined }),
+    hooks: rebuildLedgerHooks({ sessionId: 's', storage, ledger, clock,
+      journal: () => undefined, necromancy }),
     statePath: join(dirname(storage.databasePath), MOUNT_STATE_FILE),
     close: () => ledger.close(),
   };
@@ -491,6 +492,26 @@ test('a rebuild with no receipt text keeps generated 0 known', async () => {
     }
   });
 });
+
+test('necromancy off: the begin row keeps no removed bytes and the store keeps no blob',
+  async () => {
+    await withRoot(async root => {
+      const mount = await mountOf(root, false);
+      try {
+        const host = fakeHost(SURFACE, mount.statePath);
+        const result = await commitRebuild(baseInput(host, mount.hooks, { necromancy: false }),
+          () => CONFIG);
+        assert.ok(result.outcome.kind === 'applied');
+        assert.ok(beginOf(root).removals.every(removal => removal.unit === undefined),
+          'the begin row names the removals but keeps no bytes');
+        assert.equal(readFileSync(mount.statePath, 'utf8')
+          .includes(Buffer.from(REASONING_BYTES).toString('base64')), false,
+          'the mount doc holds no copy of the removed bytes');
+        assert.deepEqual(existsSync(mount.storage.blobRoot) ? readdirSync(mount.storage.blobRoot) : [], [],
+          'no blob file is written');
+      } finally { await mount.close(); }
+    });
+  });
 
 runSuite("test/rebuild-state.test.ts");
 

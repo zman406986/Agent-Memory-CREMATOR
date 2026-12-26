@@ -277,24 +277,25 @@ test('a reading under the fold\'s own price leaves the saved number the fold\'s'
     'the card\'s number is the count, not the projection');
 });
 
-test('the whole chat is counted when the fold is priced, against a hand-computed kept tail', async () => {
+test('the whole chat is the card when the fold is priced, with the tail put inside', async () => {
   const run = await runFold({ reading: 150_000, queued: false, tiered: ladderKeeping(1),
     manual: true, turns: 4 });
   assert.equal(run.written, true, 'the fold is written');
   const row = run.records.find(record => record.kind === 't2-folded');
-  assert.deepEqual(row?.['shadowedRange'], { start: 3, end: 24 },
-    'the span runs to the last turn\'s user row');
+  assert.deepEqual(row?.['shadowedRange'], { start: 3, end: 27 },
+    'the span runs to the last turn\'s tool result: nothing stands after the card');
+  assert.equal(row?.['putNodes'], 2, 'the last turn\'s assistant and result rows are put word for word');
   const foldText = Number(row?.['replacementTokenCount']);
   assert.ok(foldText > 0, 'the fold text is priced');
   assert.equal(run.outcome.manual?.wholeChatTokensSource, 'host-meter',
     'the count names its counter');
-  assert.equal(run.outcome.manual?.wholeChatTokens, foldText + 7_695,
-    'the depth is the fold text plus the hand-counted kept tail');
+  assert.equal(run.outcome.manual?.wholeChatTokens, foldText,
+    'the whole chat is the card: no row is kept after it');
   const command = run.records.find(record => record.kind === 'cremate-command');
-  assert.equal(command?.['wholeChatTokens'], foldText + 7_695, 'the row carries the card number');
+  assert.equal(command?.['wholeChatTokens'], foldText, 'the row carries the card number');
 });
 
-test('a press and the host point write the same fold before the host reading decides tier 3',
+test('a press and the host point write the same fold when the card lands under the tier-3 line',
   async () => {
     const surface = { reading: 150_000, queued: true, tiered: ladderKeeping(4),
       forcedReading: 120_000 };
@@ -323,9 +324,9 @@ test('a press and the host point write the same fold before the host reading dec
     assert.equal(pressFold?.['postFoldReading'], 110_000);
     assert.equal(pressFold?.['postFoldScale'], 'local');
     assert.equal(press.trigger.snapshot().baselineReason, 'post-t2');
-    assert.equal(automatic.outcome.tier, 't3',
-      'the host reading keeps the automatic ladder at tier 3');
-    assert.equal(automatic.summaries, 1, 'the host point buys one summary');
+    assert.equal(automatic.outcome.tier, 't2',
+      'the card lands under the tier-3 line, so the point ends at tier 2');
+    assert.equal(automatic.summaries, 0, 'the host point buys no summary');
     assert.equal(press.outcome.tier, 't2', 'the manual press ends at tier 2');
     assert.equal(press.summaries, 0, 'the manual press buys no summary');
     assert.deepEqual(predictionOf(press.records), predictionOf(automatic.records),
@@ -336,21 +337,21 @@ test('a press and the host point write the same fold before the host reading dec
       0, 'the host point adds none');
   });
 
-test('a press the tier-2 line refuses still folds; the host point writes its fold too',
+test('a press the tier-2 line refuses still folds; the host point runs tier 3 instead',
   async () => {
     const surface = { reading: 195_000, queued: true, tiered: ladderKeeping(12),
       forcedReading: 195_000 };
     const automatic = await runFold({ ...surface, manual: false });
     const press = await runFold({ ...surface, manual: true });
-    assert.equal(automatic.written, true,
-      'the host point writes its fold whenever the quote is good');
-    assert.equal(automatic.records.find(record => record.kind === 'tier-hijack')?.['decision'],
-      'write-t2', 'its row names the write, not a spend');
-    const fold = automatic.records.find(record => record.kind === 't2-folded');
-    assert.equal(fold?.['foldCountVerdict'], 'over');
-    assert.equal(fold?.['tier3Decision'], 'post-fold-harness-reading');
-    assert.equal(automatic.outcome.tier, 't3', 'the count bought the summary at once');
-    assert.equal(automatic.summaries, 1, 'one paid call, in the fold\'s own step');
+    const hijack = automatic.records.find(record => record.kind === 'tier-hijack');
+    assert.equal(hijack?.['decision'], 'run-t3',
+      'the card would stand over the tier-3 line: tier 3 runs and no card is written');
+    assert.equal(hijack?.['reason'], 't2-card-over-t3-line');
+    assert.equal(automatic.written, false, 'no card is written first');
+    assert.equal(automatic.records.filter(record => record.kind === 't2-folded'
+      || record.kind === 't2-fold-skipped').length, 0, 'no fold row and no skip row');
+    assert.equal(automatic.outcome.tier, 't3');
+    assert.equal(automatic.summaries, 1, 'one paid call, the summary');
     assert.equal(press.written, true,
       'a press folds whatever the fold can fold, whatever the line says');
     assert.equal(press.summaries, 0, 'a press buys no model call, whatever the count says');
@@ -358,8 +359,6 @@ test('a press the tier-2 line refuses still folds; the host point writes its fol
     assert.equal(press.records.filter(record => record.kind === 't2-folded').length, 1,
       'the fold row is written');
     const pressFold = press.records.find(record => record.kind === 't2-folded');
-    assert.equal(pressFold?.['foldCount'], fold?.['foldCount'],
-      'both callers count the same folded chat');
     assert.equal(pressFold?.['foldCountVerdict'], 'over', 'the row states the count as it is');
     assert.equal(pressFold?.['tier3Decision'], 'manual-no-tier3');
     assert.equal(press.records.find(record => record.kind === 'cremate-command')?.['decision'],
@@ -385,18 +384,22 @@ test('a press whose tier-1 pass alone sufficed folds anyway', async () => {
   assert.equal(press.summaries, 0, 'the fold buys no model call');
 });
 
-test('a fold above the tier-3 line is written by the host point and by a press', async () => {
+test('a fold that lands under the tier-3 line is written by the host point and by a press', async () => {
   const tiered = { ...DEFAULT_TIERED_COMPACTION, t2PostPassRatio: 0.6,
     tierLineRatio: 0.2, keepReasoningTurns: 4 };
   const surface = { reading: 150_000, queued: false, tiered, forcedReading: 150_000 };
   const automatic = await runFold({ ...surface, manual: false });
   const press = await runFold({ ...surface, manual: true });
-  assert.equal(automatic.written, true,
-    'the host point writes its fold whenever the quote is good');
-  assert.equal(automatic.outcome.tier, 't3', 'the post-fold harness reading reaches tier 3');
-  assert.equal(automatic.summaries, 1, 'the host point buys the tier-3 call');
+  const hijack = automatic.records.find(record => record.kind === 'tier-hijack');
+  assert.equal(hijack?.['decision'], 'write-t2',
+    'the estimate under the tier-3 line writes the card');
+  assert.equal(automatic.written, true, 'the host point writes its fold whenever the quote is good');
+  assert.equal(automatic.outcome.tier, 't2', 'no summary is chained after the card');
+  assert.equal(automatic.summaries, 0, 'the host point buys no tier-3 call');
+  assert.equal(automatic.trigger.tierThreePending, true,
+    'the harness reading after the card arms tier 3 for a later boundary');
   assert.equal(automatic.records.find(record => record.kind === 't2-folded')?.['tier3Decision'],
-    'post-fold-harness-reading', 'the fold names the reading that escalated');
+    'post-fold-harness-reading', 'the fold names the reading that armed it');
   assert.equal(press.written, true, 'a press writes the fold whatever the tier-3 share says');
   assert.equal(press.outcome.tier, 't2', 'the fold is its rung');
   assert.equal(press.summaries, 0, 'no tier-3 call starts from a press');

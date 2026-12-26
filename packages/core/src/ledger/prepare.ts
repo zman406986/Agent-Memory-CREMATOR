@@ -18,7 +18,10 @@ export interface Preparation {
   readonly blobs: ReadonlyMap<Sha256, Bytes>;
 }
 
-export async function verifyApplication(application: PreparableApplication): Promise<Preparation> {
+export async function verifyApplication(
+  application: PreparableApplication,
+  options: { readonly necromancy?: boolean } = {},
+): Promise<Preparation> {
   const { sessionId, eventId, baseRevision, phase, applicationSha256 } = application;
   assertHash(applicationSha256);
   if (typeof sessionId !== "string" || typeof eventId !== "string" ||
@@ -28,7 +31,8 @@ export async function verifyApplication(application: PreparableApplication): Pro
   const fullHash = snapshotApplicationHash(application);
   const revertMetadata = application.mode === "revert" && application.revert !== undefined
     ? privateCopyJson(application.revert) : undefined;
-  const archives: ArchiveRecord[] = application.archives.map(archive => {
+  const stored = options.necromancy === false ? [] : application.archives;
+  const archives: ArchiveRecord[] = stored.map(archive => {
     if (archive.recall.manifest.version !== 1) mismatch("Unsupported manifest version");
     if (!isOperationKind(archive.operationKind)) {
       mismatch(`Unsupported operation kind ${String(archive.operationKind)}`);

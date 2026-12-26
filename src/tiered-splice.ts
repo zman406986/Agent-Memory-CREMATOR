@@ -134,20 +134,13 @@ export function countFoldedChat(input: {
   readonly session: TieredSpliceSession;
   readonly estimateMessage: ((msg: unknown) => number) | undefined;
   readonly foldTokens: number;
-  readonly keptSeqs: readonly number[];
 }): FoldedChatCount {
-  const { session, estimateMessage, foldTokens, keptSeqs } = input;
+  const { session, estimateMessage, foldTokens } = input;
   const source: FoldedChatCountSource =
     typeof estimateMessage === 'function' && typeof session.deriveEventMessage === 'function'
       ? 'host-meter'
       : 'chars-over-four';
-  let tokens = foldTokens;
-  for (const seq of keptSeqs) {
-    const event = session.eventAt?.(seq);
-    if (event === undefined) continue;
-    tokens += rowTokensOf(session, estimateMessage, event);
-  }
-  return { tokens, source };
+  return { tokens: foldTokens, source };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

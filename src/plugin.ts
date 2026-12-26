@@ -176,6 +176,8 @@ export interface RacoonsPluginConfig {
   readonly windowlessT1BarTokens?: number;
   readonly windowlessEscalationTokens?: number;
   readonly nativeCompactionBackstop?: boolean;
+  /** Turns necromancy off: tombstones carry no recall reference and nothing is kept. */
+  readonly necromancy?: boolean;
   readonly tieredCompaction?: Partial<TieredCompactionConfig> | boolean;
 }
 
@@ -194,6 +196,7 @@ export interface ResolvedRacoonsConfig {
   readonly windowlessT1BarTokens: number;
   readonly windowlessEscalationTokens: number;
   readonly nativeCompactionBackstop: boolean;
+  readonly necromancy: boolean;
   readonly floorBytes: number | null;
   readonly dedupeSupersededByReread: boolean;
   readonly dedupeCallEcho: boolean;
@@ -238,7 +241,7 @@ export interface RebuildHandoff {
   readonly removedUnits: ReadonlyMap<string, RebuildRemovedUnit>;
 }
 
-function handoffFactOf(sessionId: string, handoff: RebuildHandoff): RebuildHandoffFact {
+function handoffFactOf(sessionId: string, handoff: RebuildHandoff, necromancy: boolean): RebuildHandoffFact {
   return {
     sessionId,
     verdicts: handoff.verdicts.map(verdict => ({
@@ -246,7 +249,7 @@ function handoffFactOf(sessionId: string, handoff: RebuildHandoff): RebuildHando
       keepWhole: verdict.keepWhole === true,
       ...(verdict.sourceKind === undefined ? {} : { sourceKind: verdict.sourceKind }),
       nodeSeq: verdict.nodeSeq, digest: verdict.digest })),
-    removedUnits: [...handoff.removedUnits.values()].map(unit => ({
+    removedUnits: necromancy ? [...handoff.removedUnits.values()].map(unit => ({
       ...(unit.kind === 'tool-call-arguments'
         ? { kind: 'tool-call-arguments' as const, unitId: unit.unitId, nodeId: unit.nodeId,
           bytesBase64: Buffer.from(unit.bytes).toString('base64'), callId: unit.callId,
@@ -259,7 +262,7 @@ function handoffFactOf(sessionId: string, handoff: RebuildHandoff): RebuildHando
           : { kind: 'checkpoint-card' as const, unitId: unit.unitId, nodeId: unit.nodeId,
             bytesBase64: Buffer.from(unit.bytes).toString('base64'),
             sourceKind: unit.sourceKind, seq: unit.seq }),
-    })),
+    })) : [],
   };
 }
 
@@ -278,7 +281,9 @@ function handoffOfFact(fact: RebuildHandoffFact): RebuildHandoff {
           sourceKind: unit.sourceKind, seq: unit.seq });
   }
   return {
-    verdicts: fact.verdicts.map(verdict => ({
+    verdicts: fact.verdicts
+      .filter(verdict => verdict.action !== 'forgetall' || removedUnits.has(verdict.unitId))
+      .map(verdict => ({
       unitId: verdict.unitId, kind: verdict.kind as RebuildPendingVerdict['kind'],
       action: verdict.action as RebuildPendingVerdict['action'],
       ...(verdict.keepWhole ? { keepWhole: true } : {}),
@@ -868,6 +873,7 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
   const windowlessEscalationTokens = config.windowlessEscalationTokens
     ?? DEFAULT_CONFIG.windowlessEscalationTokens ?? 160_000;
   const nativeCompactionBackstop = config.nativeCompactionBackstop ?? true;
+  const necromancy = config.necromancy ?? true;
   if (episodeNoNewPathSteps !== null && !isCount(episodeNoNewPathSteps)) {
     throw new Error('cremator: episodeNoNewPathSteps must be null or a non-negative safe integer');
   }
@@ -930,6 +936,9 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
   if (typeof nativeCompactionBackstop !== 'boolean') {
     throw new Error('cremator: nativeCompactionBackstop must be a boolean');
   }
+  if (typeof necromancy !== 'boolean') {
+    throw new Error('cremator: necromancy must be a boolean');
+  }
   if (typeof dedupeSupersededByReread !== 'boolean') {
     throw new Error('cremator: dedupeSupersededByReread must be a boolean');
   }
@@ -941,6 +950,7 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
     minCutFreedBytes, enforcement, recordName,
     anchors, judgeTimeoutMs, crematorStorageRoot, contextWindowTokens,
     pruneThresholdTokens, nativeCompactionBackstop,
+    necromancy,
     windowlessT1BarTokens, windowlessEscalationTokens,
     floorBytes, dedupeSupersededByReread, dedupeCallEcho,
     pruneAskGrammar, pruneAskScope, pruneAskTurns,
@@ -1024,7 +1034,7 @@ export function engineConfig(config: ResolvedRacoonsConfig, floorBytes?: number)
     floorBytes: floorBytes ?? config.floorBytes ?? DEFAULT_FLOOR_BYTES,
     pruneAskGrammar: config.pruneAskGrammar,
     pruneAskScope: config.pruneAskScope,
-    pruneAskTurns: config.pruneAskTurns };
+    pruneAskTurns: config.pruneAskTurns, necromancy: config.necromancy };
 }
 
 function textOf(blocks: unknown): string {
@@ -1739,7 +1749,7 @@ const hijackLockJournaled = new Map<string, number>();
     sessionId: string): Promise<Ledger> {
     if (options.openLedger !== undefined) return options.openLedger(sessionId);
     try {
-      const ledger = await openLedger(target, clock);
+      const ledger = await openLedger(target, clock, config.necromancy);
       const failures = openFailures.get(sessionId) ?? 0;
       if (failures > 0) {
         openFailures.delete(sessionId);
@@ -2753,7 +2763,7 @@ const hijackLockJournaled = new Map<string, number>();
     };
     options.rebuildHandoffs.set(entry.sessionId, batch);
     if (target !== undefined) {
-      writeRebuildHandoff(target, handoffFactOf(entry.sessionId, batch), journal);
+      writeRebuildHandoff(target, handoffFactOf(entry.sessionId, batch, config.necromancy), journal);
     }
   }
 
@@ -5611,6 +5621,7 @@ function rebuildCommitInput(session: DshMountSession, facts: {
   readonly estimateMessage: ((message: unknown) => number) | null;
   readonly copyOriginBySeq?: ReadonlyMap<number, number>;
   readonly ledger?: RebuildLedgerHooks;
+  readonly necromancy: boolean;
 }, log: RebuildLogRead, flush: () => Promise<void>): RebuildCommitInput {
   const surfaceSeqs = [...(session.surface?.nodes ?? [])];
   const input: RebuildCommitInput = {
@@ -5627,6 +5638,7 @@ function rebuildCommitInput(session: DshMountSession, facts: {
     shadowedTokenCount: shadowedSeqs => rebuildPriceOf(session, shadowedSeqs, facts.estimateMessage),
     origins: log.origins,
     removedUnits: facts.handoff.removedUnits,
+    necromancy: facts.necromancy,
     newMessageId: randomUUID,
     surfaceSeqs,
     headerEvents: log.headerEvents,
@@ -6156,6 +6168,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           pruneThreshold: config.pruneThresholdTokens,
           estimate: 'harness-context',
           nativeCompactionBackstop: config.nativeCompactionBackstop,
+          necromancy: config.necromancy,
           ...(config.tieredCompaction === null ? {} : { tieredCompaction: config.tieredCompaction }),
         });
         mount.emitJournal(mountedLine.kind, { ...mountedLine });
@@ -6681,9 +6694,11 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           ...(readers === null ? {} : { readers }),
           estimateMessage: cachedHostMeter,
           copyOriginBySeq: sessionEntry.copyOriginBySeq,
+          necromancy: config.necromancy,
           ledger: rebuildLedgerHooks({
             sessionId: session.id, storage: repairStorage, ledger: sessionEntry.ledger,
             clock: { nowMs }, journal: wiringJournal,
+            necromancy: config.necromancy,
           }),
         }, rebuildLogOf(session), async () => {
           await ctx.sessions?.flush?.(session);

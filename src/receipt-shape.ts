@@ -1,6 +1,15 @@
-const RECEIPT_LINE = /^\[not retained\] .+ · necromancy recall:sha256:[0-9a-f]{64}$/u;
+const RECEIPT_LINE = /^\[not retained\] .+(?: · necromancy recall:sha256:[0-9a-f]{64})?$/u;
+const RECALL_REFERENCE = / · necromancy recall:sha256:[0-9a-f]{64}/gu;
 
 export const RECEIPT_LINE_PREFIX = '[not retained] ';
+
+/** Drops the recall reference from tombstone lines. */
+export function withoutRecallReferences(text: string): string {
+  if (!text.includes(RECEIPT_LINE_PREFIX)) return text;
+  return text.split('\n')
+    .map(line => line.includes(RECEIPT_LINE_PREFIX) ? line.replace(RECALL_REFERENCE, '') : line)
+    .join('\n');
+}
 
 export function isReceiptShapeText(text: string): boolean {
   const lines = text.split('\n');

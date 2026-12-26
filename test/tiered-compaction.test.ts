@@ -350,7 +350,8 @@ test('a pass-armed tier 2 waits for the host hijack and is written there', async
     assert.equal(t2Line['foldCountSource'], 'kept-rows');
     assert.equal(t2Line['foldCountLine'], 180_001);
     assert.equal(t2Line['foldCountBand'], 18_000);
-    assert.equal(t2Line['foldCountVerdict'], 'within-band');
+    assert.equal(t2Line['foldCountVerdict'], 'under',
+      'the tail sits inside the card, so the count is the card and it is under the line');
     assert.equal(t2Line['tier3Decision'], 'post-fold-harness-reading');
     assert.equal(t2Line['hostCount'], 110_000, 'the probe\'s count is on the row');
     assert.equal(t2Line['hostCountSource'], 'host');
@@ -394,7 +395,8 @@ test('a fallback hijack reading with no billed row keeps the local tag', async (
     contextWindowTokens: 200_000,
     pruneAskGrammar: '3option',
     pruneThresholdTokens: 20_000,
-    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.55 },
+    // Tier-3 share 90% so the card is written; this case is about the reading's scale.
+    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.9 },
   });
   const mount = createRacoonsMount({
     config,
@@ -706,7 +708,7 @@ test('a DSH cold boundary consumes a below-bar first reading as its baseline', a
     const entry = (await mount.runStep(session, { turn: 1, step: 1 })).entry;
     assert.equal(entry.triggerView().hostPointTokens, 320_000);
 
-    // The real compaction/end seam takes noteNativeCompaction() then noteColdBoundary() (src/plugin.ts:4789-4803): the pre-compaction row is dropped and the next reading is the baseline.
+    // The real compaction/end seam takes noteNativeCompaction() then noteColdBoundary(): the pre-compaction row is dropped and the next reading is the baseline.
     mount.observe(session, session.append('compaction/end', {
       turn: 1, compactionId: 'cmp-1175',
     }));
@@ -734,7 +736,7 @@ test('a DSH cold boundary consumes a below-bar first reading as its baseline', a
     assert.equal(fired.tier, 't1');
     assert.equal(route.rearmAt, 180_000, 'the route target equals the firing reading');
 
-    // The deferred seam (src/plugin.ts:6140-6154) takes the same two calls when an ask/apply window was open; the real pass then closes it and flushes the owed re-arm.
+    // The deferred seam takes the same two calls when an ask/apply window was open; the real pass then closes it and flushes the owed re-arm.
     const deferredSession = makeMockSession('sess-1175-cold-deferred');
     deferredSession.appendTurn(1, 1, 'seed1', 20_000);
     const deferredEntry = (await mount.runStep(deferredSession, { turn: 1, step: 1 })).entry;
@@ -1005,8 +1007,8 @@ test('a refused replacement names the landed summary row in the skip line', asyn
   }
 });
 
-test('the chain uses the host reading after each tier', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-chain-'));
+test('a card that would leave the surface over the tier-3 line is not written; tier 3 runs at the point', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-r4-'));
   const records: RacoonsJournalRecord[] = [];
   const kit = tierLlm('keepall');
   let probeCalls = 0;
@@ -1014,7 +1016,9 @@ test('the chain uses the host reading after each tier', async () => {
     crematorStorageRoot: root,
     contextWindowTokens: 200_000,
     pruneAskGrammar: '3option',
-    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.55 },
+    // Tier-3 share 10% (line 20,001): the card keeps four turns word for word,
+    // so the surface after it stays over that line.
+    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.1 },
   });
   const mount = createRacoonsMount({
     config,
@@ -1033,28 +1037,24 @@ test('the chain uses the host reading after each tier', async () => {
     const session = makeMockSession('sess-tiered-chain');
     // Fourteen small turns keep the first reading under the 100,000 bar, so nothing fires and nothing arms: no hold stands at the point.
     for (let t = 1; t <= 14; t += 1) session.appendTurn(t, 1, `seed${t}`, 20_000);
-    // This boundary is AT the point, so the chain runs — one forced tier-1 pass, then the fold — even though the latch armed no hold.
+    // This boundary is AT the point, so the chain runs — one forced tier-1 pass, then the choice — though the latch armed no hold.
     const initial = await mount.runStep(session, { turn: 26, step: 1 });
     const entry = initial.entry;
     assert.equal(entry.pruneTrigger.tierTwoQueued, false, 'no hold stands: nothing armed it');
-    assert.ok(probeCalls >= 2, 'the host is re-read after the fold');
     const forced = records.find(r => r.kind === 'tier-hijack-t1');
     assert.ok(forced !== undefined, 'the forced tier-1 pass runs first');
     const hijack = records.find(r => r.kind === 'tier-hijack');
     assert.ok(hijack !== undefined, 'the point triggers the chain whether or not a hold stands');
-    assert.equal(hijack['decision'], 'write-t2', 'the fold is written at the point');
-    assert.equal(records.filter(r => r.kind === 't2-folded').length, 1);
-    // The fold row carries its kept-row count and host count for telemetry.
-    const fold = records.find(r => r.kind === 't2-folded');
-    assert.equal(fold?.['foldCountVerdict'], 'under',
-      'the kept-row count remains available for diagnostics');
-    assert.equal(fold?.['tier3Decision'], 'post-fold-harness-reading');
-    assert.equal(fold?.['hostCount'], 200_000);
-    assert.equal(fold?.['hostCountSource'], 'host');
-    assert.equal(fold?.['postFoldReading'], 200_000);
-    assert.equal(fold?.['postFoldScale'], 'host');
-    assert.equal(records.filter(r => r.kind === 't3-summarized').length, 1,
-      'the post-fold host reading is over the tier-3 line');
+    assert.equal(hijack['decision'], 'run-t3', 'the choice is made before anything is written');
+    assert.equal(hijack['reason'], 't2-card-over-t3-line');
+    assert.equal(hijack['t3SoftLine'], 20_001);
+    assert.ok((hijack['afterCardTokens'] as number) >= 20_001,
+      'the row carries the estimate the choice used');
+    assert.equal(records.filter(r => r.kind === 't2-folded' || r.kind === 't2-fold-skipped').length, 0,
+      'no card is written, so none is discarded');
+    assert.equal(records.filter(r => r.kind === 't3-summarized').length, 1, 'the summary lands at the point');
+    assert.equal(kit.compactionAsks(), 1, 'one summary call');
+    assert.ok(probeCalls >= 2, 'the host is re-read after the summary');
     assert.equal(entry.pruneTrigger.tierState.t2Count, 0);
     assert.equal(entry.pruneTrigger.snapshot().baselinePending, false,
       'the summary establishes its own baseline');
@@ -1064,7 +1064,7 @@ test('the chain uses the host reading after each tier', async () => {
   }
 });
 
-test('a post-fold harness reading over the tier-3 line runs tier 3 inside the hijack', async () => {
+test('the host reading after a written card is kept and arms tier 3 for a later boundary', async () => {
   const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-count-over-'));
   const records: RacoonsJournalRecord[] = [];
   const kit = tierLlm('keepall');
@@ -1073,8 +1073,9 @@ test('a post-fold harness reading over the tier-3 line runs tier 3 inside the hi
     crematorStorageRoot: root,
     contextWindowTokens: 200_000,
     pruneAskGrammar: '3option',
-    // Tier-3 share 13%: the line is 26,001; the retained-row count is telemetry.
-    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.13 },
+    // Tier-3 share 95% (line 190,001): the card's estimate is under it; the host
+    // reading after it stays at 200,000.
+    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.95 },
   });
   const mount = createRacoonsMount({
     config,
@@ -1094,32 +1095,25 @@ test('a post-fold harness reading over the tier-3 line runs tier 3 inside the hi
     for (let t = 1; t <= 14; t += 1) session.appendTurn(t, 1, `seed${t}`, 20_000);
     const run = await mount.runStep(session, { turn: 26, step: 1 });
     const entry = run.entry;
-    const fold = records.find(r => r.kind === 't2-folded');
-    assert.ok(fold !== undefined, 'the fold is written first: ' + JSON.stringify(records.slice(-12)));
+    const hijack = records.find(r => r.kind === 'tier-hijack');
+    assert.equal(hijack?.['decision'], 'write-t2', 'the card leaves the surface under the line');
+    assert.equal(records.filter(r => r.kind === 't2-folded').length, 1);
+    const fold = records.find(r => r.kind === 't2-folded')!;
     assert.equal(fold['foldCountSource'], 'kept-rows');
-    assert.equal(fold['foldCountLine'], 26_001);
-    assert.equal(fold['foldCountBand'], 2_600);
-    assert.equal(fold['foldCountVerdict'], 'over');
     assert.equal(fold['tier3Decision'], 'post-fold-harness-reading');
     assert.equal(fold['hostCount'], 200_000);
+    assert.equal(fold['hostCountSource'], 'host');
     assert.equal(fold['postFoldReading'], 200_000);
     assert.equal(fold['postFoldScale'], 'host');
-    const t3 = records.find(r => r.kind === 'tier-hijack' && r['tier'] === 't3');
-    assert.ok(t3 !== undefined, 'the summary writes its own decision row');
-    assert.equal(t3['decision'], 'run-t3');
-    assert.equal(t3['reason'], 'post-fold-harness-reading');
-    assert.equal(t3['reading'], 200_000);
-    assert.equal(t3['source'], 'host');
-    const summarized = records.find(r => r.kind === 't3-summarized');
-    assert.ok(summarized !== undefined, 'the summary lands in the fold\'s own step');
-    assert.ok(records.indexOf(fold) < records.indexOf(t3!) && records.indexOf(t3!) < records.indexOf(summarized!),
-      'the fold is written and counted, then the summary runs');
-    assert.equal(kit.compactionAsks(), 1, 'one summary call follows the harness reading');
-    assert.ok(probeCalls >= 2, 'the harness is re-read after the fold');
-    assert.equal(entry.pruneTrigger.tierState.t2Count, 0, 'the summary consumed the ladder');
-    assert.equal(entry.pruneTrigger.tierThreePending, false, 'nothing is owed after the summary');
+    assert.ok(probeCalls >= 2, 'the host is re-read after the card');
+    assert.equal(records.filter(r => r.kind === 't3-summarized').length, 0,
+      'nothing chains after the card');
+    assert.equal(kit.compactionAsks(), 0, 'no summary call');
+    assert.equal(entry.pruneTrigger.tierThreePending, true,
+      'a reading over the line after a written card arms tier 3 for a later boundary');
+    assert.equal(entry.pruneTrigger.tierState.t2Count, 1, 'the card is one fold on the ladder');
     assert.equal(entry.pruneTrigger.snapshot().baselinePending, false,
-      'the summary\'s own result is the baseline');
+      'the card\'s own result is the baseline');
   } finally {
     await mount.close();
     rmSync(root, { recursive: true, force: true });
@@ -1215,12 +1209,12 @@ function slowCompaction(inner: DshLlmService, waitMs: number): {
   return { llm, signals };
 }
 
-/** One real mount to the hijack's paid tier-3 ask through the shipped call sites: forced tier-1 pass then tier 3, since the four-turn tail leaves the fold unable to reach 45%. */
+/** One real mount to the hijack's paid tier-3 ask through the shipped call sites; the card holds the whole tail, so the summary runs on later turns. */
 async function hijackT3ThroughMount(options: {
   readonly root: string;
   readonly llm: DshLlmService;
   readonly judgeTimeoutMs: number;
-  /** Runs after the fold at step 11 and before the boundary that owes tier 3. */
+  /** Runs after the fold at step 11 and four later turns, before the summary. */
   readonly afterFold?: (session: MockSession) => void;
 }): Promise<RacoonsJournalRecord[]> {
   const records: RacoonsJournalRecord[] = [];
@@ -1261,6 +1255,7 @@ async function hijackT3ThroughMount(options: {
     hijackStep = true;
     mount.observe(session, session.emitUsage(95_000, 10, 1));
     await mount.runStep(session, { turn: 11, step: 1 });
+    for (const t of [11, 12, 13, 14]) session.appendTurn(t, 1, 'late', 200);
     options.afterFold?.(session);
     // Exercise the summary directly to test the stream deadline.
     await applyT3Summary({
@@ -1529,7 +1524,7 @@ test('a model switch recomputes a ratio bar against the new window', async () =>
 
 test('a stored absolute bar arms the latch but is unread without a window',
   async () => {
-    // The policy field's old doc said an absolute bar works without a window. The shipped rule: it arms the latch, but windowReady suppresses the observation and the manual pass refuses no-window.
+    // An absolute bar without a window arms the latch, but windowReady suppresses the observation and the manual pass refuses no-window.
     const root = mkdtempSync(join(tmpdir(), 'cremator-policy-bar-no-window-'));
     const records: RacoonsJournalRecord[] = [];
     const config = resolvePluginConfig({
@@ -2015,7 +2010,7 @@ test('a `/cremate` marker step never runs the queued tier 2', async () => {
   }
 });
 
-test('a forced tier-1 pass precedes the fold, then the folded surface decides tier 3',
+test('a forced tier-1 pass precedes the fold; a reading over the tier-3 line after the card arms tier 3 for a later boundary',
   async () => {
     const root = mkdtempSync(join(tmpdir(), 'cremator-tiered-t1-t3-'));
     const records: RacoonsJournalRecord[] = [];
@@ -2053,7 +2048,7 @@ test('a forced tier-1 pass precedes the fold, then the folded surface decides ti
       const initial = await mount.runStep(session, { turn: 9, step: 1 });
       const entry = initial.entry;
 
-      // The ordinary tier-1 pass runs at the crossing; the queue arms and is served in the next step, where the four-turn tail leaves the fold unable to reach 45%.
+      // The queue is served in the next step, where the fold leaves the reading over the tier-3 line.
       mount.observe(session, session.emitUsage(1_050, 9, 1));
       preHijackReading = 105_000;
       await mount.runStep(session, { turn: 10, step: 1 });
@@ -2076,20 +2071,24 @@ test('a forced tier-1 pass precedes the fold, then the folded surface decides ti
       const fold = records.find(r => r.kind === 't2-folded');
       assert.ok(fold !== undefined, 'the tier-2 replacement lands');
       assert.equal(fold['postFoldReading'], 150_000);
-      const t3 = records.find(r => r.kind === 'tier-hijack' && r['tier'] === 't3');
-      assert.equal(t3?.['reading'], 150_000, 'the summary uses the folded reading');
-      const t3Ask = records.find(r => r.kind === 't3-compact-ask');
-      assert.ok(t3Ask !== undefined);
-      assert.ok(records.indexOf(forced) < records.indexOf(hijack)
-        && records.indexOf(hijack) < records.indexOf(fold)
-        && records.indexOf(fold) < records.indexOf(t3Ask),
-      'the order is tier 1, then the fold, then the paid tier 3');
-      assert.ok(records.some(r => r.kind === 't3-summarized'));
-      assert.equal(kit.compactionAsks(), 1, 'tier 3 is the only paid call');
-      assert.equal(entry.pruneTrigger.tierState.t2Queued, false);
-      // The summary's attempt consumes every tier counter, so the fold's own count is spent with it.
-      assert.equal(entry.pruneTrigger.tierState.t2Count, 0);
+      // No summary chains after the card in the same hijack; the reading over the
+      // line arms tier 3 for a later boundary.
+      assert.equal(records.some(r => r.kind === 'tier-hijack' && r['tier'] === 't3'), false,
+        'no tier-3 decision runs inside the hijack that wrote the card');
+      assert.equal(kit.compactionAsks(), 0, 'the fold is the only tier that runs');
+      assert.equal(entry.pruneTrigger.tierThreePending, true,
+        'the reading over the line after the card arms tier 3');
+      assert.equal(entry.pruneTrigger.tierState.t2Queued, true,
+        'the armed tier 3 is what the next boundary serves');
+      assert.equal(entry.pruneTrigger.tierState.t2Count, 1);
       assert.equal(entry.pruneTrigger.tierState.t1Failed45, false);
+      mount.observe(session, session.emitUsage(150_000, 11, 1));
+      await mount.runStep(session, { turn: 12, step: 1 });
+      assert.ok(records.some(r => r.kind === 'tier-hijack' && r['tier'] === 't3'
+        && r['reason'] === 'post-fold-line'), 'the next boundary serves the armed tier 3');
+      assert.ok(records.some(r => r.kind === 't3-summary-skipped'
+        && r['reason'] === 'not-enough-turns'), 'no turn stands outside the card yet');
+      assert.equal(kit.compactionAsks(), 0, 'no paid call is made for a summary with nothing to cut');
     } finally {
       await mount.close();
       rmSync(root, { recursive: true, force: true });
@@ -2476,7 +2475,9 @@ test('a crash after the tier-3 rows land cannot re-hijack or pay again',
       crematorStorageRoot: root,
       contextWindowTokens: 200_000,
       pruneAskGrammar: '3option',
-      tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
+      // Tier-3 share 10% (line 20,001): four 80,000-byte turns make a card over
+      // it, so tier 3 runs at the point without a card.
+      tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.1 },
     });
     let hijackStep = false;
     let preHijackReading = 50_000;
@@ -2498,7 +2499,7 @@ test('a crash after the tier-3 rows land cannot re-hijack or pay again',
     });
     try {
       const session = makeMockSession(sessionId);
-      for (let t = 1; t <= 8; t += 1) session.appendTurn(t, 1, 'tiny', 200);
+      for (let t = 1; t <= 8; t += 1) session.appendTurn(t, 1, 'tiny', 80_000);
       const initial = await mount.runStep(session, { turn: 9, step: 1 });
       mount.observe(session, session.emitUsage(1_050, 9, 1));
       preHijackReading = 105_000;
@@ -2507,7 +2508,7 @@ test('a crash after the tier-3 rows land cannot re-hijack or pay again',
       mount.observe(session, session.emitUsage(950, 10, 1));
       preHijackReading = 95_000;
       await mount.runStep(session, { turn: 11, step: 1 });
-      assert.equal(compactionCalls, 1, 'the post-fold reading bought tier 3 once');
+      assert.equal(compactionCalls, 1, 'the estimate over the tier-3 line bought tier 3 once');
       hijackStep = false;
       preHijackReading = 150_000;
       mount.observe(session, session.emitUsage(1_500, 11, 1));
@@ -2997,11 +2998,14 @@ test('the host point runs the ladder before ordinary tier-1 growth reaches its t
 
       const fold = records.find(record => record.kind === 't2-folded');
       assert.equal(fold?.['postFoldReading'], 140_001);
-      const t3Row = records.find(record => record['kind'] === 'tier-hijack'
-        && record['decision'] === 'run-t3');
-      assert.equal(t3Row?.['reading'], 140_001, 'the measured fold reaches the tier-3 line');
-      assert.equal(records.filter(record => record['kind'] === 't3-summarized').length, 1,
-        'the summary lands at the host point');
+      // The choice was made before the card, on an estimate under the line; the
+      // reading over the line after it arms tier 3 for a later boundary.
+      assert.equal(records.some(record => record['kind'] === 'tier-hijack'
+        && record['decision'] === 'run-t3'), false);
+      assert.equal(records.filter(record => record['kind'] === 't3-summarized').length, 0,
+        'no summary lands at the host point');
+      assert.equal(entry.pruneTrigger.tierThreePending, true,
+        'the measured fold reaches the tier-3 line and arms tier 3');
 
       records.length = 0;
       hostReading = 4_000;
@@ -3476,10 +3480,18 @@ test('a landed tier 2 fold carries its exact raw byte sums', async () => {
          yield { type: 'finish', reason: 'stop' };
          return;
        }
+       const text = lastAskText(options);
+       if (text.includes('maps every index above to its decision')) {
+         // Every pass forgets every unit, so the card stays under the line and lands.
+         const indices = askIndices(text);
+         yield { type: 'text-delta', index: 0,
+           text: `{${indices.map(index => `"${index}":{"forgetall":"test"}`).join(',')}}` };
+         yield { type: 'finish', reason: 'stop' };
+         return;
+       }
        yield* kit.llm.stream(options);
      },
-   };
-  let hostReading = 50_000;
+   };  let hostReading = 50_000;
   const config = resolvePluginConfig({
     crematorStorageRoot: root,
     contextWindowTokens: 200_000,
@@ -3575,6 +3587,16 @@ test('a refused tier 2 fold adds nothing and a landed tier 3 keeps separate sums
      async *stream(options: DshLlmStreamOptions): AsyncIterable<DshLlmChunk> {
        if (options['purpose'] === 'compaction') {
          yield { type: 'text-delta', index: 0, text: 'checkpoint body' };
+         yield { type: 'finish', reason: 'stop' };
+         return;
+       }
+       const text = lastAskText(options);
+       if (text.includes('maps every index above to its decision')) {
+         // Every pass forgets every unit, so the card stays under the tier-3 line
+         // and the hijack writes it.
+         const indices = askIndices(text);
+         yield { type: 'text-delta', index: 0,
+           text: `{${indices.map(index => `"${index}":{"forgetall":"test"}`).join(',')}}` };
          yield { type: 'finish', reason: 'stop' };
          return;
        }
@@ -3924,7 +3946,7 @@ test('the popover view says when the window is not known and names the default w
     assert.equal('windowKnown' in known, false, 'a known window adds no flag');
     assert.equal('defaultWindowTokens' in known, false, 'and names no default');
 
-    // A configured window is a window in force, so it is drawn as known too. The removed `windowFromDefault` state would have marked it a default; a default window is never drawn as in force.
+    // A configured window is a window in force, so it is drawn as known too; a default window is never drawn as in force.
     const configuredRoot = mkdtempSync(join(tmpdir(), 'cremator-view-window-configured-'));
     const configuredConfig = resolvePluginConfig({
       crematorStorageRoot: configuredRoot,

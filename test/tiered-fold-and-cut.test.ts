@@ -6,7 +6,7 @@ import { runSuite, describe, it } from './support/cases.mjs';
 import { DEFAULT_TIERED_COMPACTION } from '@cremator/core';
 import { planTieredCut } from '../src/tiered-cut.js';
 import type { TieredCutSession } from '../src/tiered-cut.js';
-import { actionLineFor, foldItemsOf, foldTextOf } from '../src/t2-fold.js';
+import { actionLineFor, foldItemsOf, foldTextOf, putTextOf } from '../src/t2-fold.js';
 import type { TieredFoldSession } from '../src/t2-fold.js';
 import type { DshMountSession } from '../src/plugin.js';
 import { quoteT2Fold } from '../src/tiered-compaction.js';
@@ -138,12 +138,14 @@ describe('planTieredCut', () => {
     if (!plan.ok) return;
     assert.equal(plan.cutBasis, 'reasoning-turns');
     assert.equal(plan.startIdx, 1);
-    assert.equal(plan.cutIdx, 6);
-    assert.equal(plan.startSeq, 1);
-    assert.equal(plan.endSeq, 5);
-    assert.deepEqual(plan.shadowedSeqs, [1, 20, 3, 4, 5]);
-    assert.deepEqual(plan.prefixSeqs, [0, 1, 20, 3, 4, 5]);
-    assert.equal(plan.priorSummaryCount, 0);
+   assert.equal(plan.cutIdx, 6);
+   assert.equal(plan.startSeq, 1);
+   assert.equal(plan.endSeq, 6, 'the span runs to the last surface row');
+   assert.deepEqual(plan.foldedSeqs, [1, 20, 3, 4, 5], 'history before the cut is condensed');
+   assert.deepEqual(plan.putSeqs, [6], 'the tail is put word for word');
+   assert.deepEqual(plan.shadowedSeqs, [1, 20, 3, 4, 5, 6]);
+   assert.deepEqual(plan.prefixSeqs, [0, 1, 20, 3, 4, 5]);
+   assert.equal(plan.priorSummaryCount, 0);
   });
 
   it('counts stripped reasoning turns via copyOriginBySeq', () => {
@@ -169,11 +171,13 @@ describe('planTieredCut', () => {
 
     assert.equal(plan.ok, true);
     if (!plan.ok) return;
-    assert.equal(plan.cutBasis, 'reasoning-turns');
-    assert.deepEqual(plan.shadowedSeqs, [1, 2, 3]);
-    assert.equal(plan.startSeq, 1);
-    assert.equal(plan.endSeq, 3);
-  });
+   assert.equal(plan.cutBasis, 'reasoning-turns');
+   assert.equal(plan.startSeq, 1);
+   assert.deepEqual(plan.foldedSeqs, [1, 2, 3]);
+   assert.deepEqual(plan.putSeqs, [10, 11, 15]);
+   assert.deepEqual(plan.shadowedSeqs, [1, 2, 3, 10, 11, 15]);
+   assert.equal(plan.endSeq, 15);
+ });
 
   it('falls back to assistant-turns when no assistant message has reasoning', () => {
     const events = new Map<number, FakeEvent>([
@@ -190,9 +194,11 @@ describe('planTieredCut', () => {
 
     assert.equal(plan.ok, true);
     if (!plan.ok) return;
-    assert.equal(plan.cutBasis, 'assistant-turns');
-    assert.deepEqual(plan.shadowedSeqs, [1, 2, 3, 4, 5]);
-    assert.equal(plan.keptTurns, 1);
+   assert.equal(plan.cutBasis, 'assistant-turns');
+   assert.deepEqual(plan.foldedSeqs, [1, 2, 3, 4, 5]);
+   assert.deepEqual(plan.putSeqs, [6]);
+   assert.deepEqual(plan.shadowedSeqs, [1, 2, 3, 4, 5, 6]);
+   assert.equal(plan.keptTurns, 1);
   });
 
   it('preserves leading system message and prior cremator-summary nodes', () => {
@@ -210,10 +216,12 @@ describe('planTieredCut', () => {
 
     assert.equal(plan.ok, true);
     if (!plan.ok) return;
-    assert.equal(plan.startIdx, 3);
-    assert.equal(plan.priorSummaryCount, 2);
-    assert.deepEqual(plan.shadowedSeqs, [3, 4, 5]);
-    assert.deepEqual(plan.prefixSeqs, [0, 1, 2, 3, 4, 5]);
+   assert.equal(plan.startIdx, 3);
+   assert.equal(plan.priorSummaryCount, 2);
+   assert.deepEqual(plan.foldedSeqs, [3, 4, 5]);
+   assert.deepEqual(plan.putSeqs, [6]);
+   assert.deepEqual(plan.shadowedSeqs, [3, 4, 5, 6]);
+   assert.deepEqual(plan.prefixSeqs, [0, 1, 2, 3, 4, 5]);
   });
 
   it('walks back past trailing developer/message control nodes before cut', () => {
@@ -227,11 +235,13 @@ describe('planTieredCut', () => {
     const session = makeSession(events, [0, 1, 2, 3, 4]);
     const plan = planTieredCut(session, 1);
 
-    assert.equal(plan.ok, true);
-    if (!plan.ok) return;
-    assert.deepEqual(plan.shadowedSeqs, [1, 2]);
-    assert.equal(plan.endSeq, 2);
-  });
+   assert.equal(plan.ok, true);
+   if (!plan.ok) return;
+   assert.deepEqual(plan.foldedSeqs, [1, 2]);
+   assert.deepEqual(plan.putSeqs, [3, 4], 'the developer row before the cut goes into the tail');
+   assert.deepEqual(plan.shadowedSeqs, [1, 2, 3, 4]);
+   assert.equal(plan.endSeq, 4);
+ });
 
   it('enforces tool-call/result pairing balance across the cut boundary', () => {
     const events = new Map<number, FakeEvent>([
@@ -252,13 +262,15 @@ describe('planTieredCut', () => {
     const session = makeSession(events, [0, 1, 2, 3, 4, 5, 6]);
     const plan = planTieredCut(session, 1);
 
-    assert.equal(plan.ok, true);
-    if (!plan.ok) return;
-    assert.deepEqual(plan.shadowedSeqs, [1, 2, 3]);
-    assert.equal(plan.endSeq, 3);
-  });
+   assert.equal(plan.ok, true);
+   if (!plan.ok) return;
+   assert.deepEqual(plan.foldedSeqs, [1, 2, 3]);
+   assert.deepEqual(plan.putSeqs, [4, 5, 6]);
+   assert.deepEqual(plan.shadowedSeqs, [1, 2, 3, 4, 5, 6]);
+   assert.equal(plan.endSeq, 6);
+ });
 
-  it('returns not-enough-turns when fewer than keepReasoningTurns exist', () => {
+ it('returns not-enough-turns when fewer than keepReasoningTurns exist', () => {
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'u1')],
@@ -268,6 +280,42 @@ describe('planTieredCut', () => {
     const plan = planTieredCut(session, 2);
 
     assert.deepEqual(plan, { ok: false, reason: 'not-enough-turns' });
+  });
+});
+
+describe('putTextOf', () => {
+  it('puts the tail word for word under a label naming each row, in surface order', () => {
+    const events = new Map<number, FakeEvent>([
+      [5, userEv(5, '  Fix the bug in a.ts.\nKeep the blank line above.  ')],
+      [6, assistantEv(6, [
+        { type: 'reasoning', text: 'Read the file first.' },
+        { type: 'text', text: 'Reading it now.' },
+        { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.ts"}' },
+      ])],
+      [7, toolResultEv(7, 'c1', 'line 1\nline 2')],
+      [8, devEv(8, 'mind the lint rules')],
+    ]);
+    const session = makeSession(events, [5, 6, 7, 8]);
+
+    assert.equal(putTextOf(session, [5, 6, 7, 8]), [
+      '[user]',
+      '  Fix the bug in a.ts.\nKeep the blank line above.  ',
+      '',
+      '[reasoning]',
+      'Read the file first.',
+      '',
+      '[assistant]',
+      'Reading it now.',
+      '',
+      '[tool call read]',
+      '{"file_path":"a.ts"}',
+      '',
+      '[tool result]',
+      'line 1\nline 2',
+      '',
+      '[developer]',
+      'mind the lint rules',
+    ].join('\n'));
   });
 });
 

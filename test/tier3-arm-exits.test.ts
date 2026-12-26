@@ -64,7 +64,7 @@ async function retainedArmExitCase(): Promise<void> {
         source: { kind: 'cremator-summary', part: 1 } },
     }, { surfaceOp: 'append' });
     for (let turn = 1; turn <= 12; turn += 1) {
-      step(session, oversizedBody(15_000), `early-${String(turn)}`,
+      step(session, oversizedBody(5_000), `early-${String(turn)}`,
         `early-${String(turn)}.txt`, turn);
       session.append('turn/end', { turn });
     }

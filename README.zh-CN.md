@@ -53,6 +53,8 @@ Tier 1 的工作也可以提前在后台预取：当读数走到距离下一道 
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
+necromancy 默认开启：每条墓碑都带召回 id，被删的原文存在该会话的存储里，智能体用 `necromancy` 工具能取回。设 `necromancy: false` 即关闭：墓碑不再带召回 id，删掉的内容哪里都不保留，找不回来；关闭前已存下的内容不会删除，仍可召回。
+
 共享的会话设置在 CREMATOR 的弹出面板里；按模型区分的设置在 CREMATOR 插件行的配置页上。默认情况下，所有模型共用一套设置：CREMATOR 要不要自动运行，以及 Tier 1 清理从多大开始。
 
 - 想让某个模型单独设置，在这个配置页里打开“differentiate settings for different models”（按模型区分设置），选中这个模型，再设“Auto cremate for this model”（这个模型是否自动焚化）和“T1 trigger size for this model”（这个模型的 T1 触发大小，可以填上下文窗口的百分比，也可以填 token 数）。

@@ -5,6 +5,7 @@ import {
   PruneWindowTrigger,
   planEarlyCompactCut,
   renderFoldedContext,
+  renderPutItems,
   summaryInstruction,
   summaryPartOf,
   wrapSummary,
@@ -335,6 +336,21 @@ test("t3-summary: a tag-only reply whose body is empty is empty", () => {
   assert.equal(wrapSummary(1, '<cremator-summary part="1">   </cremator-summary>'), "");
   assert.equal(wrapSummary(1, '<cremator-summary>\n</cremator-summary>'), "");
   assert.equal(wrapSummary(2, '<cremator-summary part="2">\n\t\n</cremator-summary>'), "");
+});
+
+test("put tail: every row is written under its own label, word for word and in surface order", () => {
+  const text = renderPutItems([
+    { kind: "user", text: "  Fix a.ts.\nKeep the names.  " },
+    { kind: "reasoning", text: "Read it first." },
+    { kind: "tool-call", name: "read", arguments: '{"file_path":"a.ts"}' },
+    { kind: "tool-result", text: "line 1\nline 2" },
+    { kind: "other", label: "developer note", text: "stay put" },
+  ]);
+  assert.equal(text,
+    "[user]\n  Fix a.ts.\nKeep the names.  \n\n[reasoning]\nRead it first.\n\n"
+    + '[tool call read]\n{"file_path":"a.ts"}\n\n[tool result]\nline 1\nline 2\n\n'
+    + "[developer-note]\nstay put");
+  assert.equal(renderPutItems([]), "");
 });
 runSuite("packages/core/test/tiered-compaction.test.ts");
 
