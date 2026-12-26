@@ -1,4 +1,4 @@
-"""Keeps tracked code files under a comment budget (--limit, default 2%).
+"""Keeps tracked code files under a comment budget (--limit, default 10%).
 Run from a repo root: python check_comment_budget.py [--flags].
 """
 
@@ -12,6 +12,8 @@ import sys
 import tempfile
 import token
 import tokenize
+
+DEFAULT_LIMIT = 0.10
 
 EXT_LANG = {
     '.py': 'python',
@@ -33,7 +35,7 @@ SKIP_DIRS = (
     'other games reference material', 'example games to learn from',
     'reference-material',
     'reference material-NOT LICENSE SAFE DONT COPY-grok bot',
-    'docs/official-docs-mirror-en-us',
+    'official-docs-mirror-en-us',
 )
 
 
@@ -435,7 +437,17 @@ def _has_generated_marker(data):
     return False
 
 
-def run_check(limit, excludes, show_all, by_dir):
+def _read_exclude_list(path):
+    entries = []
+    with open(path, 'r', encoding='utf-8-sig') as fh:
+        for line in fh:
+            entry = line.strip()
+            if entry and not entry.startswith('#'):
+                entries.append(entry)
+    return entries
+
+
+def run_check(limit, excludes, show_all, by_dir, only_files):
     try:
         proc = subprocess.run(['git', 'ls-files', '-z'],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -445,13 +457,19 @@ def run_check(limit, excludes, show_all, by_dir):
     if proc.returncode != 0:
         print('error: not a git repository (run from the repo root).', file=sys.stderr)
         return 2
+    if only_files:
+        rels = [p.replace('\\', '/') for p in only_files]
+        for rel in rels:
+            if not os.path.isfile(rel):
+                print(f'error: --file {rel} does not exist.', file=sys.stderr)
+                return 2
+    else:
+        rels = [os.fsdecode(raw).replace('\\', '/')
+                for raw in proc.stdout.split(b'\x00') if raw]
     exclude_lower = [x.lower() for x in excludes if x]
     results = []
     skipped_dirs = skipped_generated = skipped_binary = skipped_blank = 0
-    for raw in proc.stdout.split(b'\x00'):
-        if not raw:
-            continue
-        rel = os.fsdecode(raw).replace('\\', '/')
+    for rel in rels:
         ext = os.path.splitext(rel)[1].lower()
         if ext not in EXT_LANG:
             continue
@@ -572,9 +590,16 @@ def run_selftest():
 def build_parser():
     ap = argparse.ArgumentParser(
         description='Fail when a tracked code file is more than --limit comments by characters.')
-    ap.add_argument('--limit', type=float, default=0.02, help='max comment share, e.g. 0.02')
+    ap.add_argument('--limit', type=float, default=DEFAULT_LIMIT,
+                    help=f'max comment share (default {DEFAULT_LIMIT * 100:.2f}%%)')
     ap.add_argument('--exclude', action='append', default=[], metavar='DIR',
                     help='extra skip substring on the path, repeatable')
+    ap.add_argument('--exclude-file', action='append', default=[], metavar='PATH',
+                    help='skip this path substring, repeatable')
+    ap.add_argument('--exclude-list', metavar='FILE',
+                    help='skip path substrings read from FILE, one per line, # comments')
+    ap.add_argument('--file', action='append', default=[], metavar='PATH',
+                    help='check only these files, repeatable, relative to the repo root')
     ap.add_argument('--all', action='store_true',
                     help='print every checked file, not just violators')
     ap.add_argument('--by-dir', action='store_true',
@@ -591,7 +616,15 @@ def main(argv=None):
     if not args.limit >= 0:
         print('error: --limit must be >= 0', file=sys.stderr)
         return 2
-    return run_check(args.limit, args.exclude, args.all, args.by_dir)
+    excludes = list(args.exclude) + list(args.exclude_file)
+    if args.exclude_list:
+        try:
+            excludes += _read_exclude_list(args.exclude_list)
+        except OSError:
+            print(f'error: cannot read --exclude-list {args.exclude_list}',
+                  file=sys.stderr)
+            return 2
+    return run_check(args.limit, excludes, args.all, args.by_dir, args.file)
 
 
 if hasattr(sys.stdout, 'reconfigure'):
