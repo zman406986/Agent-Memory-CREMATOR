@@ -6,11 +6,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runSuite, test } from './support/cases.mjs';
 import {
-  BACKUP_SUFFIX, SETUP_BLOCK_END, SETUP_BLOCK_START, SETUP_HELP, SETUP_REFUSAL,
+  BACKUP_SUFFIX, SETUP_BLOCK_END, SETUP_BLOCK_START, SETUP_HELP,
   discoverProfiles, resolveHarnessHome, runSetup,
 } from '../src/setup.js';
 import { CREMATOR_ROW_NAME, buildPresetOverride } from '../src/setup-preset.js';
-import { PROVIDES_COMPACTION_SERVICE } from '../src/compaction-service.js';
 import { exitCodeFor, parseArgs } from '../src/setup-cli.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -100,118 +99,132 @@ test('the harness home resolves like dsh does', () => {
     resolve('relative-dsh'), 'a relative DSH_HOME resolves against the cwd, as dsh reads it');
 });
 
-test('a dry run writes nothing and reports the plan', () => {
+test('a dry run shows the trim row and writes nothing', () => {
   const home = scratch();
   try {
     const dir = writeProfile(home, 'headless', {
       bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] }, '# mine\n[]\n');
     const before = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
-    const result = runSetup({ dshHome: home, ...ENABLED });
+    const result = runSetup({ dshHome: home });
     assert.equal(result.status, 'done');
     assert.equal(result.wrote, 0);
     assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), before,
       'the profile config is untouched');
     assert.equal(existsSync(join(dir, `cordis.patch.yml${BACKUP_SUFFIX}`)), false,
       'a dry run creates no backup');
-    assert.ok(result.profiles[0]?.notes.some(note => /turn off compaction-basic/u.test(note)));
+    const notes = result.profiles[0]?.notes.join('\n') ?? '';
+    assert.match(notes, /turn off tool-result-pruner/u);
+    assert.equal(notes.includes('compaction-basic'), false, 'the summary compaction is not mentioned');
     assert.equal(result.profiles[0]?.files[0]?.action, 'update');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('the base shape turns the native rows off, backs up once and is idempotent', () => {
+test('the base shape turns off the trim only, and the service flag unlocks the summary compaction', () => {
   const home = scratch();
   try {
     const dir = writeProfile(home, 'headless', {
       bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] }, '# mine\n[]\n');
     const original = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
-    const first = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const first = runSetup({ dshHome: home, dryRun: false });
     assert.equal(first.wrote, 1);
     const text = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
-    assert.ok(text.includes(SETUP_BLOCK_START) && text.includes(SETUP_BLOCK_END));
-    assert.match(text, /- id: compaction-basic\n  name: '@deepseek-ai\/dsh-compaction-basic'\n  disabled: true/u);
-    assert.match(text, /- id: tool-result-pruner\n  name: '@deepseek-ai\/dsh-compaction-tool-result-pruner'\n  disabled: true/u);
     assert.ok(text.startsWith('# mine\n'), 'the user bytes before the block are preserved');
+    assert.ok(text.includes(SETUP_BLOCK_START) && text.includes(SETUP_BLOCK_END));
+    assert.match(text, /- id: tool-result-pruner\n  disabled: true\n# <<< cremator-setup/u);
+    assert.equal(text.includes('compaction-basic'), false,
+      'the summary compaction is left on and never mentioned');
+    assert.equal(text.includes('command-compact'), false, 'command-compact is never mentioned');
+    assert.equal(text.includes(CREMATOR_ROW_NAME), false, 'no slot row');
     assert.equal(text.includes('[]'), false,
       'the empty flow sequence is replaced: a block sequence cannot follow it');
-    assert.equal(text.includes('command-compact'), false,
-      'command-compact is left enabled and is never mentioned');
     const backup = join(dir, `cordis.patch.yml${BACKUP_SUFFIX}`);
     assert.equal(readFileSync(backup, 'utf8'), original, 'the backup is the pre-change file');
-    const again = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const again = runSetup({ dshHome: home, dryRun: false });
     assert.equal(again.profiles[0]?.files[0]?.action, 'unchanged');
     assert.equal(again.wrote, 0, 'a second run changes nothing');
     assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), text);
+    const unlocked = runSetup({ dshHome: home, profiles: ['headless'], ...ENABLED, dryRun: false });
+    assert.equal(unlocked.wrote, 1, 'a run that declares the service rewrites the block');
+    const full = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
+    assert.match(full, /- id: compaction-basic\n  name: '@deepseek-ai\/dsh-compaction-basic'\n  disabled: true\n- id: tool-result-pruner\n  disabled: true/u);
+    assert.ok(full.includes(CREMATOR_ROW_NAME),
+      'the slot row goes only where the summary compaction is turned off');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('a dependency-only install inserts the plugin row and the client probe', () => {
+test('a dependency-only install inserts the plugin row and the client probe, never the slot row', () => {
   const home = scratch();
   try {
     const dir = writeProfile(home, 'headless', {
       bundles: ['@deepseek-ai/dsh-base'],
       dependencies: { 'cremator-dsh': 'link:../x' } }, '[]\n');
-    runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    runSetup({ dshHome: home, dryRun: false });
     const text = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
-    assert.match(text, /- insert:\n {4}- id: cremator-compaction\n {6}name: 'cremator-dsh\/compaction'/u);
-    assert.match(text, /- id: cremator\n {6}name: 'cremator-dsh\/plugin'/u);
-    assert.match(text, /- id: cremator-client\n {6}name: 'cremator-dsh'/u);
+    assert.match(text, /- id: tool-result-pruner\n  disabled: true\n- insert:\n {4}- id: cremator\n {6}name: 'cremator-dsh\/plugin'\n {4}- id: cremator-client\n {6}name: 'cremator-dsh'/u);
+    assert.equal(text.includes(CREMATOR_ROW_NAME), false, 'no slot row');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('rows that already say disabled need no change, and a conflicting row refuses', () => {
+test('a trim row already off needs no change, a tuned one is left alone, and compaction-basic is not ours', () => {
   const home = scratch();
   try {
     const satisfied = writeProfile(home, 'done', {
-      bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] },
-    "- id: compaction-basic\n  disabled: true\n- id: tool-result-pruner\n  disabled: true\n"
-    + "- insert:\n    - id: cremator-compaction\n      name: 'cremator-dsh/compaction'\n");
+      bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] }, '- id: tool-result-pruner\n  disabled: true\n');
     const before = readFileSync(join(satisfied, 'cordis.patch.yml'), 'utf8');
-    const unchanged = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const unchanged = runSetup({ dshHome: home, profiles: ['done'], dryRun: false });
     assert.equal(unchanged.profiles[0]?.files[0]?.action, 'unchanged');
     assert.equal(readFileSync(join(satisfied, 'cordis.patch.yml'), 'utf8'), before);
     const conflicting = writeProfile(home, 'conflict', {
       bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] },
-    '- id: compaction-basic\n  config:\n    thresholdRatio: 0.7\n');
+    '- id: tool-result-pruner\n  config:\n    thresholdChars: 4096\n');
     const conflictBefore = readFileSync(join(conflicting, 'cordis.patch.yml'), 'utf8');
-    const result = runSetup({ dshHome: home, profiles: ['conflict'], ...ENABLED, dryRun: false });
-    assert.equal(result.profiles[0]?.files[0]?.action, 'refused');
+    const refused = runSetup({ dshHome: home, profiles: ['conflict'], dryRun: false });
+    assert.equal(refused.profiles[0]?.files[0]?.action, 'refused');
     assert.equal(readFileSync(join(conflicting, 'cordis.patch.yml'), 'utf8'), conflictBefore,
-      'a conflicting user row is reported, never overwritten');
+      'a user row is reported, never overwritten');
+    const tuned = writeProfile(home, 'tuned', {
+      bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] },
+    '- id: compaction-basic\n  config:\n    thresholdRatio: 0.7\n');
+    const tunedResult = runSetup({ dshHome: home, profiles: ['tuned'], dryRun: false });
+    assert.equal(tunedResult.profiles[0]?.files[0]?.action, 'update', 'the trim row is still written');
+    const tunedText = readFileSync(join(tuned, 'cordis.patch.yml'), 'utf8');
+    assert.ok(tunedText.startsWith('- id: compaction-basic\n  config:\n    thresholdRatio: 0.7\n'),
+      'the user row on compaction-basic is kept as written');
+    assert.match(tunedText, /- id: tool-result-pruner\n  disabled: true/u);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('the web shape reaches inside each preset and keeps the rest of the preset', () => {
+test('the web shape turns off the trim inside each preset and keeps the rest of the preset', () => {
   const home = scratch();
   try {
     installWebBundle(home, BASE_PRESET);
     const dir = writeProfile(home, 'web', {
       bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'cremator-dsh'] },
     '# user layer\n- id: ui-theme\n  config:\n    preference: dark\n');
-    const result = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const result = runSetup({ dshHome: home, dryRun: false });
     assert.equal(result.wrote, 1);
     const text = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
     assert.ok(text.startsWith('# user layer\n'), 'the user rows stay first');
     assert.match(text, /- id: preset-standard\n  name: '@deepseek-ai\/dsh-agent-preset'\n  config:\n    id: standard\n    order: 1\n/u);
-    assert.match(text, /- id: compaction-basic\n {12}disabled: true\n {12}name: '@deepseek-ai\/dsh-compaction-basic'/u);
-    assert.match(text, /- id: tool-result-pruner\n {12}disabled: true\n {12}name: '@deepseek-ai\/dsh-compaction-tool-result-pruner'/u);
-    assert.match(text, /- id: cremator-compaction\n {12}# takes the compaction slot from the native rows above\n {12}name: 'cremator-dsh\/compaction'/u);
-    assert.match(text, /- id: command-compact\n {12}name: '@deepseek-ai\/dsh-command-compact'/u);
+    assert.match(text, /- id: compaction-basic\n {12}name: '@deepseek-ai\/dsh-compaction-basic'\n {10}- id: command-compact\n {12}name: '@deepseek-ai\/dsh-command-compact'\n {10}- id: tool-result-pruner\n {12}disabled: true\n/u,
+      'the summary compaction and command-compact keep their rows; only the trim is turned off');
+    assert.equal(text.includes(CREMATOR_ROW_NAME), false, 'no slot row');
     assert.ok(text.includes("name: '@deepseek-ai/dsh-persona'"), 'other preset plugins survive');
     assert.equal(text.includes('- insert:'), false,
       'a bundle install needs no root insert row');
-    const again = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const again = runSetup({ dshHome: home, dryRun: false });
     assert.equal(again.profiles[0]?.files[0]?.action, 'unchanged');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('a web dependency-only install inserts the plugin mount row at the root', () => {
+test('a web dependency-only install inserts the plugin mount row at the root and no slot row', () => {
   const home = scratch();
   try {
     installWebBundle(home, BASE_PRESET);
     const dir = writeProfile(home, 'web', {
       bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
       dependencies: { 'cremator-dsh': 'link:../x' } }, '[]\n');
-    const result = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const result = runSetup({ dshHome: home, dryRun: false });
     assert.equal(result.wrote, 1);
     const text = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
     const lines = text.split(/\r?\n/u);
@@ -227,8 +240,10 @@ test('a web dependency-only install inserts the plugin mount row at the root', (
       '    - id: cremator', "      name: 'cremator-dsh/plugin'",
       '    - id: cremator-client', "      name: 'cremator-dsh'",
     ], 'the root carries the mount row and the client probe, never the slot row');
-    assert.match(text, /- id: cremator-compaction\n {12}# takes the compaction slot from the native rows above\n {12}name: 'cremator-dsh\/compaction'/u);
-    const again = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    assert.match(text, /- id: tool-result-pruner\n {12}disabled: true\n {12}name: '@deepseek-ai\/dsh-compaction-tool-result-pruner'/u,
+      'the trim is turned off inside the preset');
+    assert.equal(text.includes(CREMATOR_ROW_NAME), false);
+    const again = runSetup({ dshHome: home, dryRun: false });
     assert.equal(again.profiles[0]?.files[0]?.action, 'unchanged');
     assert.equal(again.wrote, 0, 'a second run changes nothing');
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -256,41 +271,43 @@ test('a re-run after a dsh update regenerates the preset override', () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('a preset with no native rows is skipped, and a user override refuses', () => {
+test('a preset that declares no trim is skipped, and a user override refuses', () => {
   const home = scratch();
   try {
     installWebBundle(home, NO_NATIVE_PRESET, 'minimal.patch.yml');
     const dir = writeProfile(home, 'web', {
       bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'cremator-dsh'] }, '[]\n');
-    const skipped = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const skipped = runSetup({ dshHome: home, dryRun: false });
     assert.equal(skipped.profiles[0]?.files[0]?.action, 'unchanged');
-    assert.ok(skipped.profiles[0]?.notes.some(note => /no native compaction row/u.test(note)));
+    assert.ok(skipped.profiles[0]?.notes.some(note => /preset-minimal declares no tool-result-pruner row/u.test(note)),
+      'the preset is reported by name');
     assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), '[]\n');
     installWebBundle(home, BASE_PRESET);
     writeFileSync(join(dir, 'cordis.patch.yml'),
       "- id: preset-standard\n  config:\n    id: standard\n    plugins: []\n");
     const before = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
-    const refused = runSetup({ dshHome: home, ...ENABLED, dryRun: false });
+    const refused = runSetup({ dshHome: home, dryRun: false });
     assert.equal(refused.profiles[0]?.files[0]?.action, 'refused');
     assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), before);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('the command refuses, in one sentence, until the package provides the service', () => {
+test('the shipped command exits 0 and turns off the trim on a profile that has the package', () => {
   const home = scratch();
   try {
     const dir = writeProfile(home, 'headless', {
       bundles: ['@deepseek-ai/dsh-base', 'cremator-dsh'] }, '[]\n');
-    const result = runSetup({ dshHome: home });
-    assert.equal(result.status, 'refused');
-    assert.equal(result.sentence, SETUP_REFUSAL);
-    assert.equal(result.sentence?.match(/\./gu)?.length, 1, 'one sentence');
-    assert.equal(result.wrote, 0);
-    assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), '[]\n');
-    assert.equal(existsSync(join(dir, `cordis.patch.yml${BACKUP_SUFFIX}`)), false);
-    const forcedWrite = runSetup({ dshHome: home, dryRun: false });
-    assert.equal(forcedWrite.status, 'refused');
-    assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), '[]\n');
+    const dry = spawnSetupCli(['--dsh-home', home]);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /turn off tool-result-pruner/u);
+    assert.match(dry.stdout, /would update .*cordis\.patch\.yml/u);
+    assert.equal(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8'), '[]\n',
+      'the default run writes nothing');
+    const written = spawnSetupCli(['--dsh-home', home, '--write']);
+    assert.equal(written.status, 0, written.stderr);
+    const text = readFileSync(join(dir, 'cordis.patch.yml'), 'utf8');
+    assert.match(text, /- id: tool-result-pruner\n  disabled: true\n# <<< cremator-setup/u);
+    assert.equal(text.includes('compaction-basic'), false, 'the summary compaction stays on');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -381,27 +398,19 @@ test('every cremator-dsh subpath a setup row names is exported and loads', async
     exports?: Record<string, unknown>;
   };
   const names = new Set<string>();
-  const edit = buildPresetOverride(BASE_PRESET);
-  assert.equal(edit.status, 'ok');
-  if (edit.status === 'ok') {
-    for (const line of edit.override.lines) {
-      const match = /^\s*name:\s*'([^']+)'\s*$/u.exec(line);
-      if (match?.[1] !== undefined) names.add(match[1]);
-    }
-  }
   const home = scratch();
   try {
     const dir = writeProfile(home, 'headless', {
       bundles: ['@deepseek-ai/dsh-base'],
       dependencies: { 'cremator-dsh': 'link:../x' } }, '[]\n');
-    assert.equal(runSetup({ dshHome: home, ...ENABLED, dryRun: false }).wrote, 1);
+    assert.equal(runSetup({ dshHome: home, dryRun: false }).wrote, 1);
     for (const match of readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')
       .matchAll(/name:\s*'([^']+)'/gu)) names.add(match[1] ?? '');
   } finally { rmSync(home, { recursive: true, force: true }); }
   const owned = [...names].filter(name => name === 'cremator-dsh'
     || name.startsWith('cremator-dsh/'));
   assert.ok(owned.includes('cremator-dsh'), 'the setup names the package root');
-  assert.ok(owned.includes(CREMATOR_ROW_NAME), 'the preset names the compaction row');
+  assert.ok(owned.includes('cremator-dsh/plugin'), 'the setup names the mount row');
   for (const name of owned) {
     const subpath = name === 'cremator-dsh' ? '.' : `./${name.slice('cremator-dsh/'.length)}`;
     assert.ok(Object.hasOwn(manifest.exports ?? {}, subpath),
@@ -413,4 +422,3 @@ test('every cremator-dsh subpath a setup row names is exported and loads', async
 
 
 runSuite("test/setup.test.ts");
-

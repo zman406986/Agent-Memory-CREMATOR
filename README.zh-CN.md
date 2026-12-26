@@ -70,6 +70,8 @@ Tier 1 的工作也可以提前在后台预取：当读数走到距离下一道 
 dsh plugin --profile web add cremator-dsh
 ```
 
+装完后再运行 `cremator-dsh-setup`。它会把 dsh 自带的工具结果裁剪器（`tool-result-pruner`）关掉，这样只有 CREMATOR 在删工具结果。默认只打印打算改什么、不写任何文件（`--dry-run`）；加 `--write` 才真正去改。0.2.9 里它不会关掉 dsh 自己的压缩（把历史做成摘要的那一步），因为 cremator-dsh 还没有能顶替它，关掉以后长会话就没有东西来缩小上下文了。
+
 装完之后，dsh 的插件页会列出 CREMATOR，斜杠菜单里会多出 `/cremate`；直接输入 `/cremate` 也能触发同一轮清理。
 
 用 OpenCode，或者不挂 dsh、只把任一适配器当库用：

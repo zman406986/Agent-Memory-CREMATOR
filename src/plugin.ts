@@ -645,6 +645,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+type RequestOutcomeEvent = 'agent/request-error' | 'agent/request-finish';
+
+interface RequestFailure {
+  readonly session: DshMountSession;
+  readonly turn: number;
+  readonly step: number;
+  readonly code: string | undefined;
+}
+
+function requestFailureOf(event: RequestOutcomeEvent, payload: unknown): RequestFailure | undefined {
+  if (!isRecord(payload)) return undefined;
+  const agent: unknown = payload['agent'];
+  const session: unknown = isRecord(agent) ? agent['session'] : undefined;
+  const turn: unknown = payload['turn'];
+  const step: unknown = payload['step'];
+  if (session === null || typeof session !== 'object') return undefined;
+  if (typeof turn !== 'number' || !Number.isSafeInteger(turn)) return undefined;
+  if (typeof step !== 'number' || !Number.isSafeInteger(step)) return undefined;
+  let failure: unknown;
+  if (event === 'agent/request-error') {
+    failure = payload['failure'];
+  } else {
+    const reason: unknown = payload['reason'];
+    if (!isRecord(reason)) return undefined;
+    if (reason['kind'] !== 'error' && reason['kind'] !== 'aborted') return undefined;
+    failure = reason['failure'];
+  }
+  if (!isRecord(failure)) return undefined;
+  const code: unknown = failure['code'];
+  return {
+    session: session as DshMountSession, turn, step,
+    code: typeof code === 'string' ? code : undefined,
+  };
+}
+
 function nestedEnforcementOf(config: RacoonsPluginConfig): unknown {
   const protocol: unknown = config.protocol;
   if (!isRecord(protocol)) return undefined;
@@ -5143,7 +5178,7 @@ interface PruneHandoffStall {
 interface MountHookState {
   readonly preStep: WeakSet<object>;
   readonly request: WeakSet<object>;
-  readonly requestError: WeakSet<object>;
+  readonly requestOutcome: WeakSet<object>;
   readonly seenAgents: Map<string, unknown>;
   readonly rebuildHandoffs: Map<string, RebuildHandoff> | undefined;
   readonly openedRebuildSteps: WeakMap<DshMountSession, {
@@ -5152,7 +5187,11 @@ interface MountHookState {
     step: number;
   }>;
   readonly reportedMissingRebuildHooks: WeakSet<RebuildHandoff>;
-  readonly rebuiltSteps: WeakMap<DshMountSession, { stepKey: string; lastSeqBeforeBlock: number }>;
+  readonly rebuiltSteps: WeakMap<DshMountSession, {
+    stepKey: string;
+    lastSeqBeforeBlock: number;
+    failureReported: boolean;
+  }>;
   readonly pruneHandoffs: Map<string, PruneHandoff>;
   readonly pruneStalls: Map<string, PruneHandoffStall>;
   closed: boolean;
@@ -5911,7 +5950,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       const hooks: MountHookState = joined?.hooks ?? {
         preStep: new WeakSet(),
         request: new WeakSet(),
-        requestError: new WeakSet(),
+        requestOutcome: new WeakSet(),
         seenAgents: new Map(),
         rebuildHandoffs: options.rebuildHandoffs,
         openedRebuildSteps: new WeakMap(),
@@ -6507,6 +6546,9 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         if (session === undefined) return next();
         const turn = Number(payload.turn ?? 0);
         const step = Number(payload.step ?? 0);
+        const stepKey = `${String(turn)}:${String(step)}`;
+        const rebuilt = rebuiltSteps.get(session);
+        if (rebuilt !== undefined && rebuilt.stepKey === stepKey) rebuilt.failureReported = false;
         const pruneHandoff = pruneHandoffOf(session);
         if (pruneHandoff?.automatic && pruneHandoff.agent === payload.agent
           && pruneHandoff.turn === turn && pruneHandoff.step === step) {
@@ -6608,8 +6650,6 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
             return repairResult.config;
           }
         }
-        const stepKey = `${String(turn)}:${String(step)}`;
-        const rebuilt = rebuiltSteps.get(session);
         if (rebuilt !== undefined && rebuilt.stepKey === stepKey) {
           wiringJournal('rebuild-skipped', { sessionId: session.id, turn, step,
             reason: 'same-step' });
@@ -6679,7 +6719,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           : commitResult.outcome;
         const applied = journalRebuildOutcome(session.id, turn, step, entrySeq,
           { ...commitResult, outcome }, wiringJournal);
-        if (applied !== null) rebuiltSteps.set(session, { stepKey, ...applied });
+        if (applied !== null) rebuiltSteps.set(session, { stepKey, ...applied, failureReported: false });
         if (commitResult.outcome.kind === 'applied') {
           const removedBytes = commitResult.outcome.block.archives.reduce((sum, archive) =>
             sum + archive.recall.parts.reduce((partSum, part) =>
@@ -6709,24 +6749,23 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         return commitResult.config;
       }), { prepend: true });
 
-      ctx.on('agent/request-error', oncePerDispatch(hooks.requestError, async (payload: {
-        agent?: { session?: DshMountSession };
-        turn?: number;
-        step?: number;
-        failure?: { code?: unknown };
-      }, next: () => unknown) => {
-        const session = payload.agent?.session;
-        const turn = Number(payload.turn ?? 0);
-        const step = Number(payload.step ?? 0);
-        const rebuilt = session === undefined ? undefined : rebuiltSteps.get(session);
-        if (session !== undefined && rebuilt !== undefined
-          && rebuilt.stepKey === `${String(turn)}:${String(step)}`) {
-          wiringJournal('rebuild-request-failed', { sessionId: session.id, turn, step,
-            lastSeqBeforeBlock: rebuilt.lastSeqBeforeBlock,
-            ...(typeof payload.failure?.code === 'string' ? { code: payload.failure.code } : {}) });
-        }
-        return await next();
-      }));
+      const requestOutcome = (event: RequestOutcomeEvent) =>
+        oncePerDispatch(hooks.requestOutcome, async (payload: object, next: () => unknown) => {
+          const failure = requestFailureOf(event, payload);
+          if (failure !== undefined) {
+            const rebuilt = rebuiltSteps.get(failure.session);
+            if (rebuilt !== undefined && rebuilt.stepKey === `${String(failure.turn)}:${String(failure.step)}`
+              && !rebuilt.failureReported) {
+              rebuilt.failureReported = true;
+              wiringJournal('rebuild-request-failed', { sessionId: failure.session.id, turn: failure.turn,
+                step: failure.step, lastSeqBeforeBlock: rebuilt.lastSeqBeforeBlock,
+                ...(failure.code === undefined ? {} : { code: failure.code }) });
+            }
+          }
+          return await next();
+        });
+      ctx.on('agent/request-error', requestOutcome('agent/request-error'));
+      ctx.on('agent/request-finish', requestOutcome('agent/request-finish'));
       ctx.on('agent/turn-stopping', async (payload: {
         turn?: number;
         agent?: { session?: DshMountSession };

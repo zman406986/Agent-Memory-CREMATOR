@@ -86,16 +86,11 @@ function main(argv: readonly string[]): number {
       error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
-  if (result.status === 'refused') {
-    process.stdout.write(`${result.sentence ?? ''}\n`);
-    return exitCodeFor(result);
-  }
   describe(result, parsed.options.dryRun !== false, line => { process.stdout.write(`${line}\n`); });
   return exitCodeFor(result);
 }
 
 export function exitCodeFor(result: SetupResult): number {
-  if (result.status === 'refused') return 2;
   return result.status === 'error' ? 1 : 0;
 }
 

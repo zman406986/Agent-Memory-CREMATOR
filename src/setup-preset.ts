@@ -1,5 +1,12 @@
 
-export const NATIVE_COMPACTION_IDS = ['compaction-basic', 'tool-result-pruner'] as const;
+export const HOST_TRIM_ID = 'tool-result-pruner';
+
+export const NATIVE_COMPACTION_ID = 'compaction-basic';
+
+/** The trim needs no compaction service behind it; the summary compaction does. */
+export function rowsToTurnOff(providesCompactionService: boolean): readonly string[] {
+  return providesCompactionService ? [NATIVE_COMPACTION_ID, HOST_TRIM_ID] : [HOST_TRIM_ID];
+}
 
 export const COMPACTION_GROUP_ID = 'compaction';
 
@@ -62,7 +69,7 @@ function presetIdOf(lines: readonly string[], from: number): string | null {
   return null;
 }
 
-export function buildPresetOverride(text: string): PresetEdit {
+export function buildPresetOverride(text: string, providesCompactionService = false): PresetEdit {
   const lines = text.split(/\r?\n/u);
   const presetId = presetIdOf(lines, 0);
   if (presetId === null) {
@@ -105,7 +112,7 @@ export function buildPresetOverride(text: string): PresetEdit {
   const localGroupEnd = groupEnd - offset;
   const disabled: string[] = [];
   const insertions: { at: number; lines: string[] }[] = [];
-  for (const id of NATIVE_COMPACTION_IDS) {
+  for (const id of rowsToTurnOff(providesCompactionService)) {
     const at = findItem(itemLines, id, childIndent, localGroupEnd);
     if (at < 0) continue;
     const end = blockEnd(itemLines, at, childIndent);
@@ -116,10 +123,12 @@ export function buildPresetOverride(text: string): PresetEdit {
     insertions.push({ at: at + 1, lines: [`${' '.repeat(childIndent + 2)}disabled: true`] });
   }
   if (disabled.length === 0) {
-    return { status: 'skip', reason: `${presetId} declares no native compaction row` };
+    const rows = rowsToTurnOff(providesCompactionService).join(' or ');
+    return { status: 'skip', reason: `${presetId} declares no ${rows} row` };
   }
-  const already = findItem(itemLines, CREMATOR_ROW_ID, childIndent, localGroupEnd);
-  if (already < 0) {
+  const slot = disabled.includes(NATIVE_COMPACTION_ID)
+    && findItem(itemLines, CREMATOR_ROW_ID, childIndent, localGroupEnd) < 0;
+  if (slot) {
     let last = localGroupEnd;
     for (let index = localGroupEnd - 1; index > localGroup; index -= 1) {
       const line = itemLines[index] ?? '';

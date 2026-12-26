@@ -2,7 +2,7 @@ export const PACKAGE_NAME = 'cremator-dsh';
 
 export { PROVIDES_COMPACTION_SERVICE } from './compaction-service.js';
 export {
-  SETUP_HELP, SETUP_REFUSAL, discoverProfiles, resolveHarnessHome, runSetup,
+  SETUP_HELP, discoverProfiles, resolveHarnessHome, runSetup,
 } from './setup.js';
 export type {
   ProfileSetup, SetupFileChange, SetupOptions, SetupResult,

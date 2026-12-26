@@ -43,11 +43,12 @@ export type {
   OpencodeToolResultValue, OpencodeTokenUsage,
 } from './host.js';
 export {
-  estimateRequestSplit, estimateRequestTokens, requestKindOf, requestPrefixOf, stepEndedRow,
+  estimateRequestDepth, requestKindOf, requestPartsOf, stepEndedRow, stepUsageOf,
   tokenUsageOf, usageObservation,
 } from './meter.js';
 export type {
-  OpencodeRequestKind, OpencodeStepUsageRow, OpencodeTokenRead, OpencodeUsageRow,
+  OpencodeDepthEstimate, OpencodeRequestKind, OpencodeRequestParts, OpencodeStepUsage,
+  OpencodeStepUsageRow, OpencodeTokenRead, OpencodeUsageRow,
 } from './meter.js';
 export {
   OPENCODE_ASK_REFUSED_RETRY, OPENCODE_ASK_RETRY, OPENCODE_ASK_TIMEOUT_MS,

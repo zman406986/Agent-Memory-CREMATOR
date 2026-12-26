@@ -74,6 +74,12 @@ On dsh, install the bundle. One command, and the mount (the adapter the harness 
 dsh plugin --profile web add cremator-dsh
 ```
 
+Then run `cremator-dsh-setup`. It turns off dsh's own tool-result trimmer (`tool-result-pruner`),
+so CREMATOR is the only one that cuts tool results. By default it only prints the planned change
+and writes nothing (`--dry-run`); `--write` applies it. It does not switch off dsh's own compaction
+(the step that summarizes the history) in 0.2.9, because cremator-dsh does not yet take its place
+and a long session would then have nothing to shrink the context.
+
 The Plugins page then lists CREMATOR and the slash menu shows `/cremate`; a typed `/cremate` message
 triggers the same pass.
 

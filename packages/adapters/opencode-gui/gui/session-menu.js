@@ -37,11 +37,11 @@ function percentText(value) {
 }
 
 function muted(text) {
-  return ui.text(text, { size: 12, weight: "regular", lineHeight: 16, color: "text-muted", shrink: true, minW: 0, truncate: true });
+  return ui.text(text, { size: 12, weight: "regular", lineHeight: 16, color: "text-muted", shrink: true, minW: 0, wrap: true });
 }
 
 function strong(text) {
-  return ui.text(text, { size: 13, weight: "medium", lineHeight: 16, color: "text-chrome", shrink: true, minW: 0, truncate: true });
+  return ui.text(text, { size: 13, weight: "medium", lineHeight: 16, color: "text-chrome", shrink: true, minW: 0, wrap: true });
 }
 
 function action(key, label, onPress) {
@@ -55,7 +55,7 @@ function tierRow(env, view, language, tier, sessionId) {
   const copy = TIER_COPY[language][tier];
   const effective = view === null ? {} : (view.effectivePercent ?? {});
   const suffix = copy.suffix === "" ? "" : ` ${copy.suffix}`;
-  return ui.row({ w: "full", h: 28, px: 12, gap: 8, align: "center", justify: "between" }, [
+  return ui.row({ w: "full", minH: 28, px: 12, gap: 8, align: "center", justify: "between" }, [
     muted(`${copy.prefix} ${percentText(effective[tier])}${suffix}`),
     ui.row({ gap: 4 }, [
       action(`${tier}-down`, "−", () => env.step(sessionId, tier, -STEP)),
@@ -65,7 +65,7 @@ function tierRow(env, view, language, tier, sessionId) {
 }
 
 function switchRow(key, label, checked, disabled, onChange) {
-  return ui.row({ w: "full", h: 28, px: 12, gap: 8, align: "center", justify: "between" }, [
+  return ui.row({ w: "full", minH: 28, px: 12, gap: 8, align: "center", justify: "between" }, [
     muted(label),
     ui.switch({ key, checked, disabled, onChange }),
   ]);
@@ -106,9 +106,10 @@ function menu(env, props) {
     rows.push(ui.box({ w: "full", px: 12 }, [muted(foldLine)]));
   }
 
-  const effective = view === null ? {} : (view.effective ?? {});
-  rows.push(switchRow("auto", "Auto cremate", effective.autoPrune === true, !on, (event) => env.set(props.sessionId, { autoPrune: event.checked === true })));
-  rows.push(switchRow("stopNear", "Stop auto cremate near the compaction point", effective.stopAutoTriggerNearCompaction === true, !on, (event) => env.set(props.sessionId, { stopAutoTriggerNearCompaction: event.checked === true })));
+  const autoOn = view !== null && view.autoPrune === true;
+  const stopNearOn = view !== null && view.stopAutoTriggerNearCompaction !== false;
+  rows.push(switchRow("auto", "Auto cremate", autoOn, !on, (event) => env.set(props.sessionId, { autoPrune: event.checked === true })));
+  rows.push(switchRow("stopNear", "Stop auto cremate near the compaction point", stopNearOn, !on, (event) => env.set(props.sessionId, { stopAutoTriggerNearCompaction: event.checked === true })));
   rows.push(action("cremate", "Cremate now", () => env.command("cremate", props.sessionId)));
   rows.push(action("fold", "Trigger T2 fold now", () => env.command("cremateT2", props.sessionId)));
   rows.push(action("reset", "Reset this chat's settings", () => env.set(props.sessionId, { clear: true }, true)));
@@ -124,7 +125,7 @@ function menu(env, props) {
   else if (entry !== undefined && entry.fired === false && typeof entry.reason === "string") lastLine = `Last pass: ${panel.refusalText(entry.reason)}`;
   if (lastLine !== null) rows.push(ui.box({ w: "full", px: 12, py: 4 }, [muted(lastLine)]));
 
-  return ui.col({ w: 320, gap: 4, py: 6 }, rows);
+  return ui.col({ w: "full", gap: 4, py: 6 }, rows);
 }
 
 module.exports = { menu, TIER_COPY, languageOf, clamp };

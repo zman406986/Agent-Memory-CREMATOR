@@ -101,13 +101,14 @@ test('rebuild-hook gates: the hook fires, the guard holds, the failure names the
 
     const agent = { session: live, options: {} };
     const seed = { provider: MODEL_SOURCE.provider, model: MODEL_SOURCE.model };
-    const dispatchRequest: Dispatch = () => (ctx as WaterfallContext).waterfall(
-      scopeTarget(agent, agent), 'agent/request',
-      { agent, turn: 2, step: 1, signal: new AbortController().signal },
+    const dispatchOutcome = (event: string, payload: unknown, next: () => Promise<unknown>):
+      Promise<unknown> => (ctx as WaterfallContext).waterfall(
+        scopeTarget(agent, agent), event, payload, next);
+    const dispatchRequest: Dispatch = () => dispatchOutcome(
+      'agent/request', { agent, turn: 2, step: 1, signal: new AbortController().signal },
       () => Promise.resolve(seed));
-    const dispatchError: Dispatch = () => (ctx as WaterfallContext).waterfall(
-      scopeTarget(agent, agent), 'agent/request-error',
-      { agent, turn: 2, step: 1, provider: MODEL_SOURCE.provider,
+    const dispatchError: Dispatch = () => dispatchOutcome(
+      'agent/request-error', { agent, turn: 2, step: 1, provider: MODEL_SOURCE.provider,
         failure: { message: 'the provider refused', code: 'test-refused' },
         signal: new AbortController().signal },
       () => Promise.resolve(ERROR_SENTINEL));
@@ -306,6 +307,20 @@ test('rebuild-hook gates: the hook fires, the guard holds, the failure names the
 
     await store.flush(live);
     assert.equal(kindsOf(sink, 'rebuild-withheld').length, 1, 'the whole run withheld exactly the lost node');
+
+    const seqBeforeFinish = live.seq;
+    const finishOutcome = await dispatchOutcome('agent/request-finish', {
+      agent, turn: 2, step: 1, config: { provider: MODEL_SOURCE.provider },
+      reason: { kind: 'error', failure: { message: 'the provider refused', code: 'finish-refused' } },
+      signal: new AbortController().signal,
+    }, () => Promise.resolve(ERROR_SENTINEL));
+    assert.equal(finishOutcome, ERROR_SENTINEL, 'the finish listener returns what next() gives');
+    assert.equal(live.seq, seqBeforeFinish, 'the finish listener writes no session row');
+    const finishFailed = kindsOf(sink, 'rebuild-request-failed')
+      .filter((record) => record['code'] === 'finish-refused');
+    assert.equal(finishFailed.length, 1);
+    assert.equal(finishFailed[0]?.['lastSeqBeforeBlock'], appliedRecord?.['lastSeqBeforeBlock']);
+    console.log('[rebuild-request-finish] the finish failure journaled once with lastSeqBeforeBlock');
   } finally {
     for (const ledger of [...mainLedgers, ...perturbedLedgers, ...guardlessLedgers]) {
       try { await ledger.close(); } catch {  }
@@ -314,6 +329,221 @@ test('rebuild-hook gates: the hook fires, the guard holds, the failure names the
   }
 });
 
+test('rebuild-hook: request-finish failures share the request-outcome bridge', async () => {
+  const tree = installedDshTree();
+  const load = (path: string): Promise<unknown> =>
+    import(pathToFileURL(join(tree.packages, path)).href);
+  const { Context } = await load('cordis/lib/index.js') as { Context: new () => OnContext };
+  const llm = await load('dsh-llm/lib/index.js') as {
+    createUserMessage: (input: unknown) => unknown;
+    createAssistantMessage: (input: unknown) => Record<string, unknown>;
+    createToolResultMessage: (input: unknown) => unknown;
+  };
+  const { scopeTarget } = await load('dsh-scope/lib/index.js') as {
+    scopeTarget: (target: unknown, agent: unknown) => unknown;
+  };
+
+  const home = mkdtempSync(join(tmpdir(), 'dsh-rebuild-outcome-'));
+  process.env.DSH_HOME = home;
+  const ledgers: Ledger[] = [];
+  try {
+    const ctx = new Context();
+    const { sessions: store, live } = await openDshSession<RebuildTestSession>(ctx, {
+      id: 'rebuild-outcome-session', cwd: join(home, 'work'), packages: tree.packages,
+    });
+
+    live.append('turn/start', { turn: 1 });
+    live.append('step/start', { turn: 1, step: 1 });
+    live.append('user/message', llm.createUserMessage({
+      content: [{ type: 'text', text: 'Read src/a.ts and tell me what it exports.' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' });
+    const a1 = live.append('assistant/message', {
+      turn: 1, step: 1, stream: [],
+      message: llm.createAssistantMessage({
+        content: [
+          { type: 'tool-call', id: 'call_1', name: 'read_file', arguments: ARGS },
+          { type: 'text', text: 'Reading the file.' },
+        ],
+        source: MODEL_SOURCE,
+      }),
+    }, { surfaceOp: 'append' });
+    const callRow = live.append('tool/call', {
+      turn: 1, step: 1, callId: 'call_1', name: 'read_file', arguments: ARGS });
+    live.append('tool/result', {
+      turn: 1, step: 1,
+      message: llm.createToolResultMessage({
+        callId: 'call_1', content: [{ type: 'text', text: 'export const a = 1;' }], isError: false }),
+    }, { surfaceOp: 'append', sourceEventSeqs: [callRow.seq] });
+    live.append('step/end', { turn: 1, step: 1 });
+    live.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    live.append('turn/start', { turn: 2 });
+    live.append('step/start', { turn: 2, step: 1 });
+
+    const root = join(home, 'storages', 'outcome');
+    const sink: RacoonsJournalRecord[] = [];
+    const handoffs = new Map<string, RebuildHandoff>();
+    await createRacoonsPlugin({
+      storage: { root },
+      openLedger: async (sessionId: string): Promise<Ledger> => {
+        const ledger = await openLedger(
+          resolveSessionStorage(resolveStorage({ root }, undefined).root ?? root, sessionId),
+          { nowMs: () => Date.now() });
+        ledgers.push(ledger);
+        return ledger;
+      },
+      journal: (record) => sink.push(record),
+      rebuildHostBase: tree.packages,
+      rebuildHandoffs: handoffs,
+    }).apply(ctx as DshMountContext, {});
+
+    const kindsOf = (records: readonly RacoonsJournalRecord[], kind: string):
+      readonly Record<string, unknown>[] =>
+      records.filter((record) => record.kind === kind) as readonly Record<string, unknown>[];
+    const failedRows = (): readonly Record<string, unknown>[] =>
+      kindsOf(sink, 'rebuild-request-failed');
+    const agent = { session: live, options: {} };
+    const seed = { provider: MODEL_SOURCE.provider, model: MODEL_SOURCE.model };
+    const continuation = { kind: 'continuation' };
+    let nextCalls = 0;
+    const dispatchOutcome = (event: string, payload: Record<string, unknown>): Promise<unknown> =>
+      (ctx as WaterfallContext).waterfall(scopeTarget(agent, agent), event, payload,
+        async () => { nextCalls += 1; return continuation; });
+    const dispatchRequest = (): Promise<unknown> => (ctx as WaterfallContext).waterfall(
+      scopeTarget(agent, agent), 'agent/request',
+      { agent, turn: 2, step: 1, signal: new AbortController().signal },
+      () => Promise.resolve(seed));
+    const takeOutcome = async (event: string, payload: Record<string, unknown>):
+      Promise<unknown> => {
+      nextCalls = 0;
+      const result = await dispatchOutcome(event, payload);
+      assert.equal(nextCalls, 1, 'the outcome listener calls next exactly once');
+      return result;
+    };
+    const finishPayload = (kind: 'error' | 'aborted', code: string):
+      Record<string, unknown> => ({
+      agent, turn: 2, step: 1, config: { provider: MODEL_SOURCE.provider },
+      reason: { kind, failure: { message: 'the provider refused', code } },
+      signal: new AbortController().signal,
+    });
+    const errorPayload = (code: string): Record<string, unknown> => ({
+      agent, turn: 2, step: 1, provider: MODEL_SOURCE.provider,
+      failure: { message: 'the provider refused', code },
+      signal: new AbortController().signal,
+    });
+
+    const argsUnit: RebuildRemovedUnit = {
+      kind: 'tool-call-arguments', unitId: 'unit-args-outcome',
+      nodeId: `dsh:${live.id}:arguments:call_1`, bytes: toBytes(ARGS),
+      callId: 'call_1', callOrdinal: 1, toolName: 'read_file',
+    };
+    const argsVerdict: RebuildPendingVerdict = {
+      unitId: 'unit-args-outcome', kind: 'tool-call-arguments', action: 'forgetall',
+      nodeSeq: a1.seq, digest: sha256Sync(toBytes(ARGS)),
+    };
+    handoffs.set(live.id, {
+      verdicts: [argsVerdict], removedUnits: new Map([[argsUnit.unitId, argsUnit]]),
+    });
+    await dispatchRequest();
+    const applied = kindsOf(sink, 'rebuild-applied');
+    assert.equal(applied.length, 1, 'the block applied before the outcome bridge is exercised');
+    const blockLastSeq = applied[0]?.['lastSeqBeforeBlock'];
+    const malformedFinishes: readonly [string, Record<string, unknown>][] = [
+      ['missing agent', { ...finishPayload('error', 'malformed'), agent: undefined }],
+      ['missing agent.session', { ...finishPayload('error', 'malformed'), agent: {} }],
+      ['non-record agent.session', { ...finishPayload('error', 'malformed'), agent: { session: 'not-a-session' } }],
+      ['fractional turn', { ...finishPayload('error', 'malformed'), turn: 2.5 }],
+      ['unsafe turn', { ...finishPayload('error', 'malformed'), turn: Number.MAX_SAFE_INTEGER + 1 }],
+      ['fractional step', { ...finishPayload('error', 'malformed'), step: 1.5 }],
+      ['missing reason', { ...finishPayload('error', 'malformed'), reason: undefined }],
+      ['non-record reason', { ...finishPayload('error', 'malformed'), reason: 'error' }],
+      ['unknown reason.kind', { ...finishPayload('error', 'malformed'), reason: { kind: 'mystery' } }],
+      ['missing reason.failure', { ...finishPayload('error', 'malformed'), reason: { kind: 'error' } }],
+      ['non-record reason.failure', { ...finishPayload('error', 'malformed'), reason: { kind: 'error', failure: 'not-a-record' } }],
+    ];
+    for (const [label, payload] of malformedFinishes) {
+      assert.equal(await takeOutcome('agent/request-finish', payload), continuation, `${label} returns the continuation`);
+      assert.equal(failedRows().length, 0, `${label} writes no rebuild-request-failed row`);
+    }
+
+    const seqBeforeFinish = live.seq;
+    const firstFinish = await takeOutcome('agent/request-finish', finishPayload('error', 'finish-refused'));
+    assert.equal(firstFinish, continuation, 'the finish listener returns the continuation result');
+    assert.equal(live.seq, seqBeforeFinish, 'the finish listener leaves the session sequence unchanged');
+    const firstFailed = failedRows();
+    assert.equal(firstFailed.length, 1, 'the finish failure journals exactly one rebuild-request-failed row');
+    assert.equal(firstFailed[0]?.['lastSeqBeforeBlock'], blockLastSeq);
+    assert.equal(firstFailed[0]?.['code'], 'finish-refused');
+    assert.equal(firstFailed[0]?.['sessionId'], live.id);
+    assert.equal(firstFailed[0]?.['turn'], 2);
+    assert.equal(firstFailed[0]?.['step'], 1);
+
+    await takeOutcome('agent/request-finish', finishPayload('error', 'finish-refused'));
+    assert.equal(failedRows().length, 1, 'a repeated notice adds no line');
+
+    await dispatchRequest();
+    await takeOutcome('agent/request-error', errorPayload('old-first'));
+    assert.equal(failedRows().length, 2);
+    await takeOutcome('agent/request-finish', finishPayload('error', 'new-second'));
+    assert.equal(failedRows().length, 2, 'old then new for one attempt writes one line');
+    assert.equal(failedRows()[1]?.['code'], 'old-first');
+
+    await dispatchRequest();
+    await takeOutcome('agent/request-finish', finishPayload('error', 'new-first'));
+    assert.equal(failedRows().length, 3);
+    await takeOutcome('agent/request-error', errorPayload('old-second'));
+    assert.equal(failedRows().length, 3, 'new then old for one attempt writes one line');
+    assert.equal(failedRows()[2]?.['code'], 'new-first');
+
+    await dispatchRequest();
+    await takeOutcome('agent/request-finish', finishPayload('error', 'finish-refused'));
+    assert.equal(failedRows().length, 4,
+      'a different request attempt with the same code is not collapsed');
+    assert.equal(failedRows().filter((row) => row['code'] === 'finish-refused').length, 2);
+
+    await dispatchRequest();
+    await takeOutcome('agent/request-finish', finishPayload('aborted', 'finish-aborted'));
+    assert.equal(failedRows().length, 5);
+    assert.equal(failedRows()[4]?.['code'], 'finish-aborted');
+
+    await dispatchRequest();
+    nextCalls = 0;
+    const successful = await dispatchOutcome('agent/request-finish', {
+      agent, turn: 2, step: 1, config: { provider: MODEL_SOURCE.provider },
+      reason: { kind: 'stop' }, signal: new AbortController().signal,
+    });
+    assert.equal(successful, continuation, 'a successful finish returns the continuation result');
+    assert.equal(nextCalls, 1, 'a successful finish calls next once');
+    assert.equal(failedRows().length, 5, 'a successful finish writes no journal row');
+
+    nextCalls = 0;
+    await dispatchOutcome('agent/request-finish', { ...finishPayload('error', 'finish-wrong-step'), step: 2 });
+    assert.equal(nextCalls, 1);
+    assert.equal(failedRows().length, 5, 'a wrong step writes no line');
+
+    const stranger = { session: { id: 'no-rebuild-marker' }, options: {} };
+    nextCalls = 0;
+    const strangerResult = await (ctx as WaterfallContext).waterfall(
+      scopeTarget(stranger, stranger), 'agent/request-finish', {
+        agent: stranger, turn: 2, step: 1, config: { provider: MODEL_SOURCE.provider },
+        reason: { kind: 'error', failure: { message: 'the provider refused', code: 'no-marker' } },
+        signal: new AbortController().signal,
+      }, async () => { nextCalls += 1; return continuation; });
+    assert.equal(strangerResult, continuation);
+    assert.equal(nextCalls, 1);
+    assert.equal(failedRows().length, 5, 'a missing rebuild marker writes no line');
+
+    await takeOutcome('agent/request-finish', finishPayload('error', 'finish-after-misses'));
+    assert.equal(failedRows().length, 6, 'a miss leaves the attempt open for its real notice');
+
+    await store.flush(live);
+  } finally {
+    for (const ledger of ledgers) {
+      try { await ledger.close(); } catch {  }
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 test('rebuild-hook: a skipped repair returns the config once', async () => {
   const tree = installedDshTree();
   const load = (path: string): Promise<unknown> =>
@@ -880,6 +1110,19 @@ test('joined holders rebuild once for one request on their shared event bus', as
     assert.equal(observed.length, 2);
     assert.ok(observed.every(value => value === payload));
     assert.equal(sink.filter(row => row.kind === 'rebuild-applied').length, 1);
+
+    let finishCalls = 0;
+    const finishContinuation = { kind: 'finish-continuation' };
+    const finishResult = await ctx.waterfall(scopeTarget(agent, agent), 'agent/request-finish', {
+      agent, turn: 1, step: 2, config: { provider: MODEL_SOURCE.provider },
+      reason: { kind: 'error', failure: { message: 'the provider refused', code: 'joined-refused' } },
+      signal: new AbortController().signal,
+    }, async () => { finishCalls += 1; return finishContinuation; });
+    assert.equal(finishResult, finishContinuation, 'the shared request-outcome listener yields one continuation');
+    assert.equal(finishCalls, 1, 'the shared request-outcome listener runs one underlying continuation');
+    const sharedFailed = sink.filter(row => row.kind === 'rebuild-request-failed') as readonly Record<string, unknown>[];
+    assert.equal(sharedFailed.length, 1, 'the shared request-outcome bridge writes one shared journal line');
+    assert.equal(sharedFailed[0]?.['code'], 'joined-refused');
 
     const target = resolveSessionStorage(resolveStorage({ root }, undefined).root ?? root, live.id);
     const rows = readRebuildRows(target, live.seq, () => {}, live.id);

@@ -38,7 +38,7 @@ import type {
 } from '../src/plugin.js';
 import { requestSnapshotPath } from '../src/request-snapshot.js';
 import { emptyTierState } from '../src/tier-state.js';
-import { estimateRequestTokens, requestPrefixOf } from '../src/meter.js';
+import { estimateRequestDepth, requestPartsOf } from '../src/meter.js';
 import type { OpencodePortOptions } from '../src/port.js';
 import { createOpencodePort } from '../src/port.js';
 import type { OpencodeStaging } from '../src/port.js';
@@ -344,17 +344,20 @@ function assertLocalDepthAt(
     'the request prefix sets the local estimate');
 }
 
+function requestDepth(
+  messages: readonly OpencodeMessage[],
+  context: { readonly system?: unknown; readonly tools?: unknown },
+): number {
+  return estimateRequestDepth(requestPartsOf(context), messages, null, null).totalTokens;
+}
+
 async function transformAtDepth(
   mount: ReturnType<typeof createOpencodeMount>,
   messages: readonly OpencodeMessage[], targetTokens: number,
   context: Pick<OpencodeSessionContext, 'model'> = {},
 ): Promise<number> {
   const requestContext = { ...depthContext(messages, targetTokens), ...context };
-  const reading = estimateRequestTokens(
-    new Meter(new CharHeuristicTokenMeter()),
-    deriveOpencodeSnapshot(messages, { sessionId }).snapshot,
-    requestPrefixOf(requestContext),
-  );
+  const reading = requestDepth(messages, requestContext);
   await mount.transform(sessionId, messages, requestContext);
   return reading;
 }
@@ -366,22 +369,16 @@ function setIdleDepth(
   const entry = mount.sessions.get(sessionId);
   assert.ok(entry !== undefined, 'the session has an observed request');
   entry.lastMessages = messages;
-  entry.lastPrefix = requestPrefixOf(depthContext(messages, targetTokens));
-  return estimateRequestTokens(
-    new Meter(new CharHeuristicTokenMeter()),
-    deriveOpencodeSnapshot(messages, { sessionId }).snapshot,
-    entry.lastPrefix,
-  );
+  const parts = requestPartsOf(depthContext(messages, targetTokens));
+  entry.lastParts = parts;
+  return estimateRequestDepth(parts, messages, null, null).totalTokens;
 }
 
 function depthContext(
   messages: readonly OpencodeMessage[], targetTokens: number,
 ): Pick<OpencodeSessionContext, 'system'> {
-  const snapshot = deriveOpencodeSnapshot(messages, { sessionId }).snapshot;
-  const meter = new Meter(new CharHeuristicTokenMeter());
-  const estimate = (length: number): number => estimateRequestTokens(
-    meter, snapshot, requestPrefixOf({ system: ['x'.repeat(length)] }),
-  );
+  const estimate = (length: number): number => requestDepth(messages,
+    { system: ['x'.repeat(length)] });
   let low = 0;
   let high = Math.max(1_024, targetTokens * 8);
   while (estimate(high) < targetTokens) high *= 2;
@@ -4182,19 +4179,23 @@ test('a model switch re-arms the single-tier latch', async () => {
       assistantMessage('msg_model_inside', [text('Done.')]),
     ];
     await mount.event(stepUsage('msg_model_inside', 60_001));
-    const insideReading = await transformAtDepth(mount, inside, 60_001, { model: MODEL_B });
+    await transformAtDepth(mount, inside, 60_001, { model: MODEL_B });
     const insideRow = lines.of('prune-threshold').at(-1);
     assert.equal(insideRow?.['crossed'], false,
       'the below-bar baseline did not become an excursion');
-    assertLocalDepthAt(insideRow, insideReading, 60_001);
+    assert.equal(insideRow?.['barReading'], 'step-usage-and-estimate',
+      'nothing follows the step, so its usage is the reading');
+    assert.equal(insideRow?.['estimatedTokens'], 60_001 + 1,
+      'the usage is input plus the reply\'s one output token');
+    assert.equal(insideRow?.['providerInputTokens'], 60_001, 'provider usage remains telemetry');
 
     const target = [
       userMessage('msg_model_u', [text('Small.')]),
       assistantMessage('msg_model_target', [text('Done.')]),
     ];
     await mount.event(stepUsage('msg_model_target', 90_000));
-    const targetReading = await transformAtDepth(mount, target, 90_000, { model: MODEL_B });
-    assertLocalDepthAt(lines.of('prune-threshold').at(-1), targetReading);
+    await transformAtDepth(mount, target, 90_000, { model: MODEL_B });
+    assert.equal(lines.of('prune-threshold').at(-1)?.['estimatedTokens'], 90_000 + 1);
     assert.equal(lines.of('prune-threshold').at(-1)?.['crossed'], true,
       'the fire lands at baseline plus the bar');
   } finally { await mount.close(); }
@@ -4786,13 +4787,11 @@ test('the depth fallback reads the whole request before the first usage row', as
     await mount.transform(sessionId, messages, context);
     const entry = mount.sessions.get(sessionId);
     assert.ok(entry !== undefined, 'the context hook built the session');
-    const snapshot = entry.port.observe(messages);
-    const prefix = requestPrefixOf(context);
-    assert.ok(prefix !== null, 'the request prefix is measurable');
-    const whole = estimateRequestTokens(
-      new Meter(new CharHeuristicTokenMeter()), snapshot, prefix);
-    const contentOnly = estimateRequestTokens(
-      new Meter(new CharHeuristicTokenMeter()), snapshot);
+    const parts = requestPartsOf(context);
+    assert.ok(parts.system.length === 1 && Object.keys(parts.tools).length === 1,
+      'the request parts are read');
+    const whole = estimateRequestDepth(parts, messages, null, null).totalTokens;
+    const contentOnly = estimateRequestDepth(requestPartsOf({}), messages, null, null).totalTokens;
     assert.ok(whole > contentOnly,
       'the whole request is strictly larger than the transcript alone');
     const first = lines.of('prune-threshold')[0];

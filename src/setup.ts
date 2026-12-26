@@ -5,13 +5,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { PROVIDES_COMPACTION_SERVICE } from './compaction-service.js';
 import {
-  CREMATOR_ROW_ID, CREMATOR_ROW_NAME, NATIVE_COMPACTION_IDS, buildPresetOverride,
+  CREMATOR_ROW_ID, CREMATOR_ROW_NAME, NATIVE_COMPACTION_ID, buildPresetOverride, rowsToTurnOff,
 } from './setup-preset.js';
 
-export const SETUP_REFUSAL = 'cremator-dsh does not provide the compaction service yet, so '
-  + 'this command will not turn native compaction off.';
-
-export const SETUP_BLOCK_START = '# >>> cremator-setup: native compaction off '
+export const SETUP_BLOCK_START = '# >>> cremator-setup: harness trim off '
   + '(generated; re-run after a dsh update)';
 export const SETUP_BLOCK_END = '# <<< cremator-setup';
 
@@ -23,19 +20,18 @@ const PROFILE_PATCH_FILE = 'cordis.patch.yml';
 
 export const BACKUP_SUFFIX = '.cremator.bak';
 
-export const SETUP_HELP = `cremator-dsh-setup — turn off dsh's native compaction and mount cremator-dsh in its place.
+export const SETUP_HELP = `cremator-dsh-setup — turn off dsh's own tool-result trimmer.
 
 Usage: cremator-dsh-setup [--write | --dry-run] [--profile <name> ...] [--dsh-home <dir>]
 
 Default is a dry run: it prints the planned changes and writes nothing.
 --write applies them. The command edits only each profile's cordis.patch.yml
 and, on a web profile, one generated override per agent preset that declares
-native compaction rows. It turns compaction-basic and tool-result-pruner off,
-keeps command-compact, and puts one cremator-dsh/compaction row in their place.
-Each file is backed up once as <file>.cremator.bak. Re-run after a dsh update.
+the trimmer row. It turns tool-result-pruner off and leaves compaction-basic
+and command-compact on. Each file is backed up once as <file>.cremator.bak.
+Re-run after a dsh update.
 
-Exit codes: 0 done or nothing to do, 2 refused (this build does not provide
-the compaction service), 1 usage or read error.`;
+Exit codes: 0 done or nothing to do, 1 usage or read error.`;
 
 export interface SetupOptions {
   readonly dshHome?: string;
@@ -61,8 +57,7 @@ export interface ProfileSetup {
 }
 
 export interface SetupResult {
-  readonly status: 'refused' | 'done' | 'error';
-  readonly sentence: string | null;
+  readonly status: 'done' | 'error';
   readonly home: string;
   readonly profiles: readonly ProfileSetup[];
   readonly wrote: number;
@@ -190,10 +185,11 @@ interface Desired {
   readonly error: string | null;
 }
 
-function baseDesired(installedAsBundle: boolean, patch: PatchRead): Desired {
+function baseDesired(installedAsBundle: boolean, providesCompactionService: boolean,
+  patch: PatchRead): Desired {
   const body: string[] = [];
   const notes: string[] = [];
-  for (const id of NATIVE_COMPACTION_IDS) {
+  for (const id of rowsToTurnOff(providesCompactionService)) {
     const existing = patch.rows.find(row => row.id === id);
     if (existing !== undefined) {
       if (rowSaysDisabled(existing)) {
@@ -204,22 +200,26 @@ function baseDesired(installedAsBundle: boolean, patch: PatchRead): Desired {
         conflict: `the profile config already sets ${id} and does not turn it off; `
           + 'edit that row by hand or remove it, then re-run' };
     }
-    const name = id === 'compaction-basic'
-      ? '@deepseek-ai/dsh-compaction-basic'
-      : '@deepseek-ai/dsh-compaction-tool-result-pruner';
-    body.push(`- id: ${id}`, `  name: '${name}'`, '  disabled: true');
+    // Only the summary row names its package; the trim row is its id and the switch.
+    body.push(`- id: ${id}`);
+    if (id === NATIVE_COMPACTION_ID) {
+      body.push(`  name: '@deepseek-ai/dsh-compaction-basic'`);
+    }
+    body.push('  disabled: true');
     notes.push(`turn off ${id}`);
   }
   const mounted = patch.outsideLines
     .some(line => /name:\s*['"]?cremator-dsh\/plugin['"]?/u.test(line));
-  const slotPresent = patch.outsideLines
-    .some(line => /name:\s*['"]?cremator-dsh\/compaction['"]?/u.test(line));
   const inserts: string[] = [];
-  if (!slotPresent) {
-    inserts.push(`    - id: ${CREMATOR_ROW_ID}`, `      name: '${CREMATOR_ROW_NAME}'`);
-    notes.push(`add one ${CREMATOR_ROW_NAME} row`);
-  } else {
-    notes.push(`a ${CREMATOR_ROW_NAME} row is already present`);
+  if (providesCompactionService) {
+    const slotPresent = patch.outsideLines
+      .some(line => /name:\s*['"]?cremator-dsh\/compaction['"]?/u.test(line));
+    if (!slotPresent) {
+      inserts.push(`    - id: ${CREMATOR_ROW_ID}`, `      name: '${CREMATOR_ROW_NAME}'`);
+      notes.push(`add one ${CREMATOR_ROW_NAME} row`);
+    } else {
+      notes.push(`a ${CREMATOR_ROW_NAME} row is already present`);
+    }
   }
   if (!installedAsBundle && !mounted) {
     inserts.push('    - id: cremator', `      name: 'cremator-dsh/plugin'`,
@@ -232,7 +232,8 @@ function baseDesired(installedAsBundle: boolean, patch: PatchRead): Desired {
   return { body, notes, conflict: null, error: null };
 }
 
-function webDesired(patch: PatchRead, profileDir: string, installedAsBundle: boolean): Desired {
+function webDesired(patch: PatchRead, profileDir: string, installedAsBundle: boolean,
+  providesCompactionService: boolean): Desired {
   const notes: string[] = [];
   const webDir = resolveWebAppDir(profileDir);
   if (webDir === null) {
@@ -253,7 +254,7 @@ function webDesired(patch: PatchRead, profileDir: string, installedAsBundle: boo
     notes.push('add the mount row and the client probe row');
   }
   for (const file of files) {
-    const edit = buildPresetOverride(readFileSync(file, 'utf8'));
+    const edit = buildPresetOverride(readFileSync(file, 'utf8'), providesCompactionService);
     if (edit.status === 'skip') { notes.push(`${basename(file)}: ${edit.reason}`); continue; }
     if (edit.status === 'error') {
       return { body: [], notes, conflict: null, error: `${basename(file)}: ${edit.reason}` };
@@ -266,8 +267,9 @@ function webDesired(patch: PatchRead, profileDir: string, installedAsBundle: boo
     }
     body.push(`# cremator-setup: ${presetId} generated from ${WEB_BUNDLE} ${basename(file)}`,
       ...edit.override.lines);
-    notes.push(`${presetId}: turned off ${edit.override.disabled.join(', ')} and added `
-      + CREMATOR_ROW_NAME);
+    const slot = edit.override.lines.some(line => line.includes(CREMATOR_ROW_NAME));
+    notes.push(`${presetId}: turned off ${edit.override.disabled.join(', ')}`
+      + (slot ? ` and added ${CREMATOR_ROW_NAME}` : ''));
   }
   return { body, notes, conflict: null, error: null };
 }
@@ -320,7 +322,8 @@ function withBlock(text: string, read: PatchRead, desired: readonly string[]): s
   return `${kept.join(eol)}${kept.length === 0 ? '' : `${eol}${eol}`}${block.join(eol)}${eol}`;
 }
 
-function setupProfile(dir: string, dryRun: boolean, named: boolean): ProfileSetup {
+function setupProfile(dir: string, dryRun: boolean, named: boolean,
+  providesCompactionService: boolean): ProfileSetup {
   const profile = basename(dir);
   const manifestRead = readManifest(dir);
   if ('error' in manifestRead) {
@@ -343,7 +346,8 @@ function setupProfile(dir: string, dryRun: boolean, named: boolean): ProfileSetu
   const before = existsSync(file) ? readFileSync(file, 'utf8') : '';
   const read = readPatch(before);
   const desired = shape === 'web'
-    ? webDesired(read, dir, installedAsBundle) : baseDesired(installedAsBundle, read);
+    ? webDesired(read, dir, installedAsBundle, providesCompactionService)
+    : baseDesired(installedAsBundle, providesCompactionService, read);
   const details = [...desired.notes];
   if (desired.error !== null) {
     return { profile, shape, notes: [...details, desired.error],
@@ -370,16 +374,14 @@ function setupProfile(dir: string, dryRun: boolean, named: boolean): ProfileSetu
 
 export function runSetup(options: SetupOptions = {}): SetupResult {
   const home = options.dshHome ?? resolveHarnessHome(options.env, options.home);
-  if (!(options.providesCompactionService ?? PROVIDES_COMPACTION_SERVICE)) {
-    return { status: 'refused', sentence: SETUP_REFUSAL, home, profiles: [], wrote: 0 };
-  }
+  const providesCompactionService = options.providesCompactionService ?? PROVIDES_COMPACTION_SERVICE;
   const dryRun = options.dryRun ?? true;
   const named = options.profiles;
   const profiles: readonly ProfileSetup[] = named === undefined
-    ? discoverProfiles(home).map(dir => setupProfile(dir, dryRun, false))
+    ? discoverProfiles(home).map(dir => setupProfile(dir, dryRun, false, providesCompactionService))
     : named.map(name => {
       const dir = join(home, 'profiles', name);
-      return existsSync(dir) ? setupProfile(dir, dryRun, true)
+      return existsSync(dir) ? setupProfile(dir, dryRun, true, providesCompactionService)
         : { profile: name, shape: 'unknown', files: [],
           notes: [`the profile named ${name} was not found under ${join(home, 'profiles')}`] };
     });
@@ -387,5 +389,5 @@ export function runSetup(options: SetupOptions = {}): SetupResult {
     : profiles.reduce((sum, profile) => sum + profile.files
       .filter(change => change.action === 'create' || change.action === 'update').length, 0);
   const failed = named !== undefined && profiles.some(profile => profile.shape === 'unknown');
-  return { status: failed ? 'error' : 'done', sentence: null, home, profiles, wrote };
+  return { status: failed ? 'error' : 'done', home, profiles, wrote };
 }

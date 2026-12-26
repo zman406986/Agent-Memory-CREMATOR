@@ -17,7 +17,7 @@ import type {
   LedgerSourceReader,
   MeterReading, NodeId, PruneAnswerRow, PruneAskRow,
   PruneCorrectionReason, ProcessingUnit, RecallId,
-  RequestPrefix, SessionSnapshot, TieredCompactionConfig, ToolResultNode, UnitId, WireAnswer,
+  SessionSnapshot, TieredCompactionConfig, ToolResultNode, UnitId, WireAnswer,
 } from '@cremator/core';
 import { deriveOpencodeRevert, opencodeBankedRemovalOf } from './apply.js';
 import type { OpencodeAppliedPlan, OpencodeAppliedPlanIndex } from './apply.js';
@@ -39,10 +39,13 @@ import type {
   OpencodeToolContext, OpencodeToolDefinition,
 } from './host.js';
 import {
-  costOf, estimateRequestSplit, estimateRequestTokens, generateUsageRow, isAskStepRequest,
-  requestKindOf, requestPrefixOf, stepEndedRow, usageObservation,
+  costOf, estimateRequestDepth, generateUsageRow, hasRequestParts, isAskStepRequest,
+  requestKindOf, requestPartsOf, stepEndedRow, stepUsageOf, usageObservation,
 } from './meter.js';
-import type { OpencodeStepUsageRow, OpencodeUsageRow } from './meter.js';
+import type {
+  OpencodeDepthEstimate, OpencodeRequestParts, OpencodeStepUsage, OpencodeStepUsageRow,
+  OpencodeUsageRow,
+} from './meter.js';
 import { createOpencodePort, opencodeAppliedPlansFromLedger } from './port.js';
 import type {
   OpencodeApplyRefusal, OpencodeCommitKind, OpencodePortOptions, OpencodePortSnapshotOptions,
@@ -488,7 +491,8 @@ export interface OpencodeSessionEntry {
   deferredT1Pass: boolean;
   completedThroughTurnOrdinal: number | null;
   applyingClosedEpisodeNodes: ReadonlySet<NodeId> | null;
-  lastPrefix: RequestPrefix | null;
+  lastParts: OpencodeRequestParts | null;
+  stepUsage: OpencodeStepUsage | null;
   readonly installState: 'fresh' | 'restart' | 'fork' | 'no-durable-state';
   compactionGeneration: number;
   hostCompactionGeneration: number;
@@ -1096,7 +1100,6 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
   }
   const unavailable = new Set<string>();
   let idleAskOnEvent = true;
-  const estimateMeter = new Meter(new CharHeuristicTokenMeter());
   const declared: CapabilityFlags = createOpencodeCapabilities({
     wireRevert: true, askEnabled: askGrammar !== undefined,
   });
@@ -1700,7 +1703,8 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       deferredFailures: seededAsk?.deferredFailures ?? 0, deferredT1Pass: false,
       completedThroughTurnOrdinal: null,
       applyingClosedEpisodeNodes: null,
-      lastPrefix: null,
+      lastParts: null,
+      stepUsage: null,
     };
     applyPolicy(entry);
     maybeJournalTierBarUnreachable(entry);
@@ -1714,11 +1718,12 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (entry !== undefined) entry.reasoningRouteRefused = false;
     const row = stepEndedRow(data);
     if (row === null) return;
-    feedStepRow(sessionId, data, row);
+    feedStepRow(sessionId, data, row, false);
   }
 
   function feedStepRow(
     sessionId: string, data: Readonly<Record<string, unknown>>, row: OpencodeStepUsageRow,
+    failed: boolean,
   ): void {
     const requestKind = requestKindOf(data);
     const entry = sessions.get(sessionId);
@@ -1753,6 +1758,9 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     }
     if (entry.usageSeen.has(row.messageId)) return;
     entry.usageSeen.add(row.messageId);
+    if (!failed && row.kind === 'usage' && row.usage.inputTokens > 0) {
+      entry.stepUsage = stepUsageOf(row, entry.observedModel?.provider ?? null);
+    }
     const keepUnpairedReading = (inputTokens: number): void => {
       if (!entry.meterRowStale) return;
       entry.meterRowStale = false;
@@ -1829,7 +1837,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       }
     }
     const row = stepEndedRow(data);
-    if (row !== null) feedStepRow(sessionId, data, row);
+    if (row !== null) feedStepRow(sessionId, data, row, true);
   }
 
   function promoteShippedNodes(entry: OpencodeSessionEntry): void {
@@ -1900,29 +1908,19 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       path, removed });
   }
 
-  function observeDepth(
-    entry: OpencodeSessionEntry, snapshot?: SessionSnapshot | null,
-    prefix: RequestPrefix | null = entry.lastPrefix,
-  ): boolean {
+  function depthEstimate(
+    entry: OpencodeSessionEntry, messages: readonly OpencodeMessage[],
+    use: { readonly stepUsage?: boolean } = {},
+  ): OpencodeDepthEstimate {
+    const stepUsage = use.stepUsage === false || entry.meterRowStale ? null : entry.stepUsage;
+    return estimateRequestDepth(entry.lastParts ?? requestPartsOf({}), messages, stepUsage,
+      entry.observedModel?.provider ?? null);
+  }
+
+  function observeDepth(entry: OpencodeSessionEntry, messages: readonly OpencodeMessage[]): boolean {
     if (entry.windowTokens === null) return false;
-    let local = 0;
-    let contentTokens: number | null = null;
-    let prefixTokens: number | null = null;
-    if (snapshot !== undefined && snapshot !== null) {
-      const split = estimateRequestSplit(estimateMeter, snapshot, prefix);
-      local = split.totalTokens;
-      contentTokens = split.contentTokens;
-      prefixTokens = split.prefixTokens;
-    } else {
-      for (let i = entry.pendingEstimates.length - 1; i >= 0; i -= 1) {
-        const estimate = entry.pendingEstimates[i];
-        if (estimate !== null && estimate !== undefined) {
-          local = estimate.inputTokens;
-          break;
-        }
-      }
-    }
-    const reading = local;
+    const estimate = depthEstimate(entry, messages);
+    const reading = estimate.totalTokens;
     const latch = entry.pruneTrigger.snapshot();
     const decision = entry.pruneTrigger.observeTier(reading, {
       billed: false, armFromEstimate: true,
@@ -1930,9 +1928,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const crossed = decision.fired;
     journal('prune-threshold', {
       sessionId: entry.sessionId, estimatedTokens: reading,
-      barReading: 'local-estimate',
-      estimate: prefix === null ? 'content' : 'content+prefix',
-      ...(contentTokens === null ? {} : { contentTokens, prefixTokens }),
+      barReading: estimate.stepUsageTokens > 0 ? 'step-usage-and-estimate' : 'local-estimate',
+      estimate: hasRequestParts(entry.lastParts) ? 'content+prefix' : 'content',
+      contentTokens: estimate.contentTokens, prefixTokens: estimate.prefixTokens,
+      stepUsageTokens: estimate.stepUsageTokens,
       threshold: entry.pruneTrigger.threshold,
       bar: entry.pruneTrigger.threshold,
       skipAt: entry.pruneTrigger.skipThreshold,
@@ -2266,8 +2265,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       return;
     }
     entry.lastMessages = messages;
-    entry.lastPrefix = requestPrefixOf(context ?? {});
-    const prefix = entry.lastPrefix;
+    entry.lastParts = requestPartsOf(context ?? {});
     entry.stepAskFired = false;
     entry.queueArmedThisStep = false;
     promoteShippedNodes(entry);
@@ -2298,9 +2296,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
                 + 'settles' });
           } else {
             const wire = tierWireFields(entry.meter.latest(), entry.tiers.liveRevision);
-            const localRequestTokens = estimateRequestSplit(
-              estimateMeter, observeRequest(messages), prefix,
-            ).totalTokens;
+            const localRequestTokens = depthEstimate(entry, messages).totalTokens;
             const queuedBeforeBoundary = entry.tiers.trigger.t2Queued;
             let observedAtLine = false;
             const outcome = await evaluateAndApplyTierBoundary({
@@ -2404,12 +2400,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
           }
         }
         const deferred = entry.deferredApply;
-        const post = observeRequest(messages);
         const crossed = deferred
           ? false
           : (tiered !== null
             ? tierOutcome?.t1Crossed === true
-            : (entry.pruneTrigger.enabled ? observeDepth(entry, post, prefix) : true));
+            : (entry.pruneTrigger.enabled ? observeDepth(entry, messages) : true));
         const needPass = deferred || crossed || entry.askVerdicts.size > 0
           || entry.passRemovalsApplied || entry.appliedPlans.size > 0;
         let batch: OpencodeAskBatch | null = null;
@@ -2504,7 +2499,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
               entry, messages, snapshot: snap, plan: batch.plan, answers,
               bankedRows: batch.bankedRows,
               window: entry.windowTokens
-                ?? Math.max(1, estimateRequestTokens(estimateMeter, snap, prefix)),
+                ?? Math.max(1, depthEstimate(entry, messages).totalTokens),
               hostWindow: entry.windowTokens,
               journal,
               onWithheld: async (outcome) => {
@@ -2643,11 +2638,10 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         ? observeRequest(messages) : await entry.port.snapshot();
       shippedRevision = shipped.revision;
       entry.lastShippedRevision = shipped.revision;
-      entry.lastShippedLocalEstimate = tiered === null
-        ? null : estimateRequestSplit(estimateMeter, shipped, prefix).totalTokens;
+      const shippedEstimate = depthEstimate(entry, messages).totalTokens;
+      entry.lastShippedLocalEstimate = tiered === null ? null : shippedEstimate;
       recordShippedNodes(entry, shipped);
-      entry.pendingEstimates.push({ revision: shipped.revision,
-        inputTokens: estimateRequestTokens(estimateMeter, shipped, prefix) });
+      entry.pendingEstimates.push({ revision: shipped.revision, inputTokens: shippedEstimate });
       if (entry.pendingEstimates.length > 16) {
         const lost = entry.pendingEstimates.shift();
         entry.droppedEstimates += 1;
@@ -2894,9 +2888,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     if (nextTiers === null) return skip('anchor-failed');
     const afterMessages = [...messages];
     afterMessages.splice(cut.startMsgIdx, cut.cutMsgIdx - cut.startMsgIdx, replacement);
-    const afterLocal = estimateRequestSplit(
-      estimateMeter, entry.port.observe(afterMessages), entry.lastPrefix,
-    ).totalTokens;
+    const afterLocal = depthEstimate(entry, afterMessages, { stepUsage: false }).totalTokens;
     const afterScaled = afterLocal;
     entry.compactionGeneration += 1;
     entry.pruneTrigger.noteTierSpliceCompleted(afterScaled, false);
@@ -2965,15 +2957,11 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     suppressAsk = false,
   ): Promise<{ readonly ok: boolean; readonly reading: number }> {
     const sessionId = entry.sessionId;
-    const localBefore = estimateRequestSplit(
-      estimateMeter, entry.port.observe(messages), entry.lastPrefix,
-    ).totalTokens;
+    const localBefore = depthEstimate(entry, messages, { stepUsage: false }).totalTokens;
     const finish = (
       ok: boolean, reading: number, fields: Record<string, unknown>,
     ): { readonly ok: boolean; readonly reading: number } => {
-      const localAfter = estimateRequestSplit(
-        estimateMeter, entry.port.observe(messages), entry.lastPrefix,
-      ).totalTokens;
+      const localAfter = depthEstimate(entry, messages, { stepUsage: false }).totalTokens;
       const removedLocalTokens = Math.max(0, localBefore - localAfter);
       journal('tier-hijack-t1', {
         sessionId, requestKind: 'compaction', reason: 'hijack-forced',
@@ -3044,7 +3032,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
       try {
         const snapshot = entry.port.observe(messages);
         const window = entry.windowTokens
-          ?? Math.max(1, estimateRequestTokens(estimateMeter, snapshot, entry.lastPrefix));
+          ?? Math.max(1, depthEstimate(entry, messages).totalTokens);
         try {
           const outcome = await applyOpencodeAskVerdictsWithOutcome({
             entry,
@@ -3091,9 +3079,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
         releaseApplyGate();
         settleCompactionRearm(entry);
       }
-      const postPassReading = estimateRequestSplit(
-        estimateMeter, entry.port.observe(messages), entry.lastPrefix,
-      ).totalTokens;
+      const postPassReading = depthEstimate(entry, messages, { stepUsage: false }).totalTokens;
       passFinished = true;
       return finish(true, postPassReading, {
           asked, rows: batch.rows.length, answers: answers.size,
@@ -3202,11 +3188,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const firstHookMessageId = hostMessages !== null && hostMessages[0] !== undefined
       && typeof hostMessages[0].id === 'string' && hostMessages[0].id.length > 0
       ? hostMessages[0].id : null;
-    const localEstimate = hostMessages === null ? 0 : estimateRequestSplit(
-      estimateMeter,
-      entry.port.observe(hostMessages),
-      entry.lastPrefix,
-    ).totalTokens;
+    const localEstimate = hostMessages === null ? 0 : depthEstimate(entry, hostMessages).totalTokens;
     const fallback = (reason: string): 'unchanged' => {
       journal('tier-hijack-fallback', {
         sessionId, requestKind: 'compaction', reason,
@@ -3304,9 +3286,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     };
     entry.persistTierState();
     const postPassReading = pass.reading;
-    const postPassLocalEstimate = estimateRequestSplit(
-      estimateMeter, entry.port.observe(messages), entry.lastPrefix,
-    ).totalTokens;
+    const postPassLocalEstimate = depthEstimate(entry, messages, { stepUsage: false }).totalTokens;
     let foldOnlyReason: 'prefix-call' | 'invalid-window' | null = null;
     let foldOnlyCall: 'full' | 'prefix' | null = null;
     let tierOneSufficed = false;
@@ -3390,9 +3370,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     const saving = shadowedTokenCount - replacementTokenCount;
     const foldedMessages = [...messages];
     foldedMessages.splice(cut.startMsgIdx, cut.cutMsgIdx - cut.startMsgIdx, replacement);
-    const postFoldTokens = estimateRequestSplit(
-      estimateMeter, entry.port.observe(foldedMessages), entry.lastPrefix,
-    ).totalTokens;
+    const postFoldTokens = depthEstimate(entry, foldedMessages, { stepUsage: false }).totalTokens;
     const t3SoftLine = entry.pruneTrigger.t3SoftLine;
     journal('tier-hijack', {
       sessionId, requestKind: 'compaction',
@@ -3642,7 +3620,7 @@ export function createOpencodeMount(options: OpencodeMountOptions = {}): Opencod
     try {
       const snapshot = entry.port.observe(messages);
       const window = entry.windowTokens
-        ?? Math.max(1, estimateRequestTokens(estimateMeter, snapshot, entry.lastPrefix));
+        ?? Math.max(1, depthEstimate(entry, messages).totalTokens);
       const outcome = await applyOpencodeSettledRemovals({
         entry, kind, messages, snapshot, window, journal,
       });
@@ -4414,7 +4392,7 @@ async function cremateT2(sessionId: string): Promise<OpencodeCremateResult> {
       revalidateRestoredBaseline(entry);
       idleSnapshot = entry.port.observe(entry.lastMessages);
       crossed = tiered !== null ? false
-        : (entry.pruneTrigger.enabled ? observeDepth(entry, idleSnapshot, entry.lastPrefix) : true);
+        : (entry.pruneTrigger.enabled ? observeDepth(entry, entry.lastMessages) : true);
       if (crossed) {
         standdown = await opencodeAskStanddown(entry.ledger, entry.sessionId);
         if (standdown !== null) {
