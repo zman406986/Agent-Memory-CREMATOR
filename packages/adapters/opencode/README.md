@@ -89,7 +89,7 @@ compaction rows used only when opting into single-tier `crematorAskScope: "expan
 OpenCode loads the `./server` export (`dist/server.js`, `{ id: "cremator-opencode", setup(context) }`).
 The `./tui` and `./gui-experimental` exports add the `/cremate` menu entry and display-only status
 surface (composer pill on desktop, toasts in terminal). For a local checkout, build first
-and set `package` to `file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode`.
+and set `package` to `file:///path/to/your/checkout/packages/adapters/opencode`.
 
 OpenCode 2.4.0 calls `setup` once per location in one server process. Locations sharing a storage
 root join one process-wide mount (one ledger and ask lane per session); later locations with
@@ -115,7 +115,7 @@ shows on the `crematorStorageRoot` row above):
 {
   "plugins": [
     {
-      "package": "file:///C:/Users/<user>/Desktop/racoons/packages/adapters/opencode",
+      "package": "file:///path/to/your/checkout/packages/adapters/opencode",
       "options": {
         "crematorStorageRoot": "C:/Users/<user>/.cremator/opencode",
         "excludeTools": ["subagent"]
