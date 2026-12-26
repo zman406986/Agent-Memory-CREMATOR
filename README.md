@@ -15,37 +15,11 @@ A coding agent's context fills with tool output that may no longer matter. Tradi
 
 CREMATOR favors choice-driven forgetting over summarization, letting the agent decide what memory to burn away when no longer needed.
 
-## Performance
-
-Across continuous 105-task coding sessions, the product as it stands finished all three runs without a host compaction, its fold taking the compaction's place, at a median of 39.8% less billed than control runs. The two earlier shapes delay compaction and save tokens, against turn-matched unmodified harness runs, proving the efficacy of the tool's components, which deliver even at incomplete shapes.
-
-[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
-
-**Product as it stands against unmodified runs (these pairs used dsh v0.2.3)**
-
-| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| CREMATOR v0.2.0 (Scope expanded) | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
-| Unmodified harness | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
-
-**Earlier shapes against earlier unmodified runs (these pairs used dsh v0.2.1)**
-
-| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| CREMATOR v0.1.3 (tool-results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
-| Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
-
-Median results across three 105-task continuous sessions per condition on dsh (400,000-token window). Total tokens and cost include main turns, removal queries, and host compactions or folds; savings are measured against each condition's unmodified run. † Fold in the compaction's place.
-
-From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
-
 ## How it works
 
 CREMATOR works primarily by scheduling judgement passes (Tier 1) when new context reaches a preset threshold. It sends the agent a table with one row per memory candidate and asks which rows it can safely forget. Each forgotten row is replaced by a tombstone saying what and why was deleted, preventing re-reading, and carries a recall id, which the agent can use to get the text back.
 
 If the context is still too large after the pass (usually several hundred turns into the session), a more aggressive step (Tier 2) takes compaction's place: folds older history but preserving user messages, key reasoning and tool-results, and skills evoked, so the agent still remembers the complete journey of how it got here, but with details about the first few hundred steps simplified. Tier 3 is a summary-based fallback, expected to be useful only when turn numbers rise into the thousands.
-
-Tier 1 work can also be prefetched before it is due: once the reading reaches 80% of the way to the next Tier 1 bar (while automatic triggering is enabled), CREMATOR starts the judgement ask in the background from the current context and prefix cache, so ordinary steps do not wait for the ask; when the verdict is ready it is applied synchronously at the next safe step or turn end. Prefetching is off by default; set `prunePrefetch: true` to enable it, which means one early judgement ask per Tier 1 window that may be discarded if the context changes before it is applied (a discarded ask may still be billed). With it off, passes stay synchronous. The early start can be adjusted with `prunePrefetchRatio` (a number in (0, 1), default 0.8). When prefetching is enabled and the reading reaches a Tier 1 bar or the host compaction point while the ask is still in flight, the step waits up to `prunePrefetchWaitMs` (milliseconds, default 30000; 0 disables waiting) for it to settle, then applies the verdict and re-reads the host point instead of forcing another pass; on timeout or abort it falls back to the existing cancel-and-synchronous path; turn-end application never waits. The popover has the same switch under Auto cremate ("background in cremate (saves less but won't interrupt)"); it can be changed only while Auto cremate is on; a session with no saved value takes the all-sessions default, else the plugin config, else off.
 
 Two illustrative ask-table rows; below them, one tombstone. That forget drops a whole result, so the
 tombstone names no line ranges:
@@ -57,11 +31,9 @@ tombstone names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-Necromancy is on by default: every tombstone carries a recall id, and the removed text is kept in the session's store so the agent can get it back with the `necromancy` tool. Set `necromancy: false` to turn it off: tombstones then carry no recall id and nothing removed is kept anywhere, so that content is gone for good; what was stored earlier is not deleted and still recalls.
+The session settings are in the CREMATOR popover. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
 
-Shared session settings are in the CREMATOR popover; per-model settings are on the config page of the CREMATOR plugin row. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
-
-- To give a model its own settings, open that page, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
+- To give a model its own settings, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
 - "subagents always inherit parent session's settings" is a second switch. On, a subagent uses the parent session's settings, whatever model it runs. A forked session is not changed by it.
 - With the first switch off, every model uses the one set of settings, as before.
 - On OpenCode the same settings are written in its JSON config.
@@ -75,12 +47,6 @@ On dsh, install the bundle. One command, and the mount (the adapter the harness 
 ```sh
 dsh plugin --profile web add cremator-dsh
 ```
-
-Then run `cremator-dsh-setup`. It turns off dsh's own tool-result trimmer (`tool-result-pruner`),
-so CREMATOR is the only one that cuts tool results. By default it only prints the planned change
-and writes nothing (`--dry-run`); `--write` applies it. It does not switch off dsh's own compaction
-(the step that summarizes the history) in 0.2.9, because cremator-dsh does not yet take its place
-and a long session would then have nothing to shrink the context.
 
 The Plugins page then lists CREMATOR and the slash menu shows `/cremate`; a typed `/cremate` message
 triggers the same pass.
@@ -103,10 +69,52 @@ For OpenCode, its config keys and storage layout are in
 | --- | --- |
 | [`@cremator/core`](packages/core/README.md) | Meter, episodes, rules, cremation families, guard, ledger, revert planner, engine; the core never imports harness code. |
 | `cremator-dsh` | dsh adapter: seam mapping, the mount entry, the `forget` and `necromancy` tools (`necromancy` restores forgotten bytes by recall id). |
-| [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode adapter: a thin seam mapping over OpenCode 2.4.0's context hooks and menu parts. |
+| [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode adapter: a thin seam mapping over OpenCode 2.4.0's context hooks and menu parts; functional tests only, live evidence withdrawn. |
 
 Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 `@cremator/core` installs as a dependency.
+
+## Changelog
+
+### 0.2.0 (not published yet)
+
+- Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
+  host compaction's place, and a summary that runs only if the context is still too large after the
+  fold.
+- When the agent says to forget a tool call's arguments or one of its own reasoning blocks, a default
+  install now removes them. Before, that answer was stored but nothing was removed.
+- A default install now writes a journal file. When the steps that should run at the host's compaction
+  point do not start, the journal says why.
+
+- Settings can differ per model: whether CREMATOR runs on its own for a model, and the size at which
+  the Tier 1 pass starts for it.
+- The popover now shows two notes it did not show before: the Tier 1 pass is stood down, and a
+  trigger bar is set above the context window.
+- Until the app reports a model's context window, the popover shows token counts on a default window
+  and marks the count as a default.
+- In OpenCode, the session settings popover's buttons now have a visible edge, a button surface, and
+  hover, pressed and keyboard-focus looks.
+
+## Performance
+
+Both columns used the same model and the same 105 SWE tasks; each number is the median of three
+runs, the library's runs on 2026-12-09 and the unmodified runs on 2026-12-10, one day apart.
+
+| | Unmodified harness | With CREMATOR | Saving |
+| --- | --- | --- | --- |
+| Tasks solved (of 105) | 71 | 70 | one fewer |
+| Cost per run | $1.317 | $0.793 | 40% |
+| Tokens per run | 201.76M | 128.43M | 36% |
+| Host compactions per run | 4 | 0 (1 fold) | all four |
+| Turns per run | 935 | 817 | 13% |
+
+The cost saving does not depend on this model's cheap cache. Cache hits here cost about two percent
+of the raw input price, and the same runs, priced at any cache price from there to one as dear as
+raw input, keep the cost saving between about 36 and 39 percent, with output at four times input.
+On GLM 5.3, whose cache hits cost about a fifth of its input price, the saving is about 37
+percent. That is because CREMATOR removed more of the input paid at full price than of the input
+re-sent from the cache. The model behind the API changes over time, so runs from different weeks
+are not compared with each other.
 
 ## Limitations
 
