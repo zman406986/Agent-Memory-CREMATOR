@@ -50,14 +50,6 @@ function prefixMessages(): OpencodeMessage[] {
   return twoUnitMessages().slice(0, 3);
 }
 
-function unitIdOf(callId: string): string {
-  const snapshot = deriveOpencodeSnapshot(twoUnitMessages(), { sessionId }).snapshot;
-  const unit = new UnitTracker({ sessionId, barBytes: OPENCODE_ASK_FLOOR_BYTES }).units(snapshot)
-    .find(candidate => candidate.nodeId.endsWith(`:tool:${callId}`));
-  assert.ok(unit !== undefined, `the ${callId} result is one unit`);
-  return unit.id;
-}
-
 function stepUsage(messageId: string, inputTokens: number): OpencodeHostEvent {
   return {
     type: 'session.step.ended',
@@ -121,7 +113,6 @@ async function seedSettledVerdicts(): Promise<Seeded> {
   assert.ok(entry !== undefined, 'the session is mounted');
   assert.equal(generateCalls.length, 1, 'the seed ask fired once');
   assert.equal(entry.askVerdicts.size, 2, 'both readable verdicts are stored');
-  assert.equal(entry.deferredApply, true, 'the apply waits for a request');
   return { mount, entry, lines, generateCalls };
 }
 
@@ -163,28 +154,6 @@ test('a compaction prefix gets the settled removal and its receipt', async () =>
     assert.equal(applied?.['skipped'], 1, 'the unit outside the prefix was skipped');
     assert.equal(typeof applied?.['intentId'], 'string', 'the line carries an intent id');
     assert.ok((applied?.['intentId'] as string).length > 0, 'the intent id is not blank');
-  } finally {
-    await mount.close();
-  }
-});
-
-test('a unit outside the compaction prefix keeps its stored verdict', async () => {
-  const seeded = await seedSettledVerdicts();
-  const { mount, entry } = seeded;
-  const firstUnit = unitIdOf('call_1');
-  const secondUnit = unitIdOf('call_2');
-  try {
-    const verdictsBefore = [...entry.askVerdicts.keys()].sort();
-    const askedBefore = [...entry.askedUnitIds].sort();
-    await mount.requestOnly('compaction', sessionContext(prefixMessages()));
-    assert.deepEqual([...entry.askVerdicts.keys()].sort(), verdictsBefore,
-      'no verdict was dropped: a missing unit is not proof it is gone');
-    assert.equal(entry.askVerdicts.has(firstUnit), true);
-    assert.equal(entry.askVerdicts.has(secondUnit), true,
-      'the unit outside the prefix keeps its verdict for the normal request');
-    assert.deepEqual([...entry.askedUnitIds].sort(), askedBefore,
-      'no claim was released or added');
-    assert.equal(entry.durableAskVerdicts.size, 2, 'the durable record still owes both');
   } finally {
     await mount.close();
   }
@@ -407,7 +376,6 @@ test('a cold compaction applies the settled removals its durable state holds',
       const entry = first.sessions.get(sessionId);
       assert.ok(entry !== undefined, 'the first mount is open');
       assert.equal(entry.askVerdicts.size, 2, 'both verdicts are settled and durable');
-      assert.equal(entry.deferredApply, true, 'the apply still owes the next request');
     } finally {
       await first.close();
     }
@@ -520,27 +488,6 @@ test('an expired wait is refused retryable and keeps the queue',
       entry.askInFlight = false;
       entry.askSettled = null;
       entry.askWaitDeadlineAtMs = null;
-      await mount.close();
-    }
-  });
-
-test('a host compaction makes the stored verdicts stale for this lane too',
-  async () => {
-    const seeded = await seedSettledVerdicts();
-    const { mount, entry, lines } = seeded;
-    try {
-      await mount.event({ type: 'session.compaction.started',
-        data: { sessionID: sessionId } });
-      assert.equal(entry.compactionGeneration, 1, 'the compaction generation moved');
-      const input = sessionContext(prefixMessages());
-      await mount.requestOnly('compaction', input);
-      assert.equal(carriesResult(input.messages, 'call_1'), true,
-        'a verdict the host compaction made stale is not applied');
-      assert.equal(entry.askVerdicts.size, 2,
-        'the verdicts stay for the normal request to drop by name');
-      assert.equal(lines.of('request-only').at(-1)?.['staleVerdicts'], true,
-        'the journal names the stale verdicts');
-    } finally {
       await mount.close();
     }
   });

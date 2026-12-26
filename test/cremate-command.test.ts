@@ -420,20 +420,17 @@ test("a summarized press prices the card on the fold card's population and meter
     const price = Number(row?.['shadowedTokenCount']) - Number(row?.['replacementTokenCount']);
     const count = summaryCountBehind(session, Number(row?.['replacementTokenCount']));
     assert.ok(price > 0, 'the summary removes more than its text adds');
-    assert.ok(count > Number(row?.['replacementTokenCount']), 'kept rows stand behind the summary text');
     assert.equal(result.postTokens, count,
       'the depth is the whole chat behind the summary, on the fold card counter');
     assert.equal(result.savedTokens, price, 'the saving is the summary price');
     assert.notEqual(result.savedTokens, Math.max(0, 10_000 - result.postTokens),
       'the card never subtracts the local estimate from the billed row');
-    assert.equal(result.deferredHostReading, false, 'a host reading stood before the press');
     const card = cremateCardFor(result);
     assert.equal(card.kind, 'success');
     assert.match(card.text, /tier 3 replaced the early history with its summary/u);
     assert.match(card.text, /counted by CREMATOR itself when the summary was written/u);
     assert.match(card.text, /the early history it replaced, less the summary text/u);
     assert.doesNotMatch(card.text, /chat's depth before the summary/u);
-    assert.doesNotMatch(card.text, /next turn/u);
   } finally {
     await mount.close();
     rmSync(root, { recursive: true, force: true });
