@@ -1,0 +1,99 @@
+# CREMATOR · 记忆焚化工
+
+Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
+
+CREMATOR 是一个给编码智能体用的 TypeScript 库。工具输出落地后不久，它就把其中能证明已经没用的、或者被智能体标为“已忘掉”的内容删掉。它的办法是做减法：没用的、标为已忘的直接删，原地只留一条短记录——一次搜索落空，就留一条负面事实——而不是把历史改写成摘要。
+
+[English](README.md) · [中文](README.zh-CN.md)
+
+## 问题在哪
+
+工具输出会不断堆进编码智能体的上下文，其中不少可能早已没用。传统的压缩，基本上就是让智能体来做摘要，这样做有损，而且常常让智能体把同样的文件白白再读一遍，垃圾又把上下文填满。有些现成的工具尝试确定性地删除或截断工具结果，但这样分不清哪些结果还有用、哪些是真垃圾，同样可能造成有损的结果。
+
+CREMATOR 更偏向有选择的遗忘，而不是做摘要：记忆不再需要时，让智能体自己决定烧掉哪些。
+
+## CREMATOR 做什么
+
+CREMATOR 主要这样工作：每当新上下文到达预设阈值，就安排一轮清理（Tier 1），交给智能体判断。它给智能体发一张表，每个候选记忆占一行，问它哪些行可以放心忘掉。被忘掉的行各换成一条墓碑，写明删了什么、为什么删，省得智能体再去重读；墓碑里带着召回 id，智能体凭它能取回原文。
+
+这一轮清理之后上下文还是太大（通常是在会话进行到几百轮之后），就有更激进的一步（Tier 2）顶替宿主的压缩：把较早的历史折叠起来，但用户消息、关键推理和工具结果，以及调用过的 skill 都保留，所以智能体仍然记得自己是怎样一路走到这里的全过程，只是开头几百步的细节简化了。Tier 3 是基于摘要的兜底办法，预计只有轮数涨到几千时才用得上。
+
+下面截一段示意：表里只列两行，墓碑只列一条——那次 forget 删的是整个结果，所以墓碑里没有行范围：
+
+```text
+1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
+2. [Read] config.ts (call #1) — line 60 of 201 ends with "retries: 3" · line 140 of 201 ends with "exit 1" [201 lines]
+
+[not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
+```
+
+会话设置在 CREMATOR 的弹出面板里。默认情况下，所有模型共用一套设置：CREMATOR 要不要自动运行，以及 Tier 1 清理从多大开始。
+
+- 想让某个模型单独设置，先打开“differentiate settings for different models”（按模型区分设置），选中这个模型，再设“Auto cremate for this model”（这个模型是否自动焚化）和“T1 trigger size for this model”（这个模型的 T1 触发大小，可以填上下文窗口的百分比，也可以填 token 数）。
+- “subagents always inherit parent session's settings”（子智能体一律沿用父会话的设置）是另一个开关。打开后，子智能体不管跑的是哪个模型，都用父会话的设置。分叉出来的会话不受它影响。
+- 第一个开关关着时，所有模型仍共用那一套设置，和以前一样。
+- 在 OpenCode 上，同样的设置写在它的 JSON 配置里。
+
+## 安装
+
+需要 Node `>=22.16.0 <23.0.0 || >=24.0.0`。
+
+在 dsh 上装插件包，一条命令，挂载（harness 实例化出来的适配器）随包一起来：
+
+```sh
+dsh plugin --profile web add cremator-dsh
+```
+
+装完之后，dsh 的插件页会列出 CREMATOR，斜杠菜单里会多出 `/cremate`；直接输入 `/cremate` 也能触发同一轮清理。
+
+用 OpenCode，或者不挂 dsh、只把任一适配器当库用：
+
+```sh
+npm install cremator-dsh
+npm install cremator-opencode
+```
+
+`@cremator/core` 会自动装上。
+
+OpenCode 的配置键和存储布局见 [packages/adapters/opencode/README.md](packages/adapters/opencode/README.md)。
+
+## 包
+
+| 包 | 内容 |
+| --- | --- |
+| [`@cremator/core`](packages/core/README.md) | 计量器、片段、规则、各类焚化规则、守卫、账本、回退规划器、引擎；core 从不导入 harness 代码。 |
+| `cremator-dsh` | dsh 适配器：接缝映射、挂载入口、`forget` 和 `necromancy` 两个工具（`necromancy` 按召回 id 把忘掉的字节还原）。 |
+| [`cremator-opencode`](packages/adapters/opencode/README.md) | OpenCode 适配器：在 OpenCode 2.4.0 的上下文钩子和菜单部件上包一层很薄的接缝映射；只有功能测试，真实运行的证据已撤回。 |
+
+用 `npm install cremator-dsh` 或 `npm install cremator-opencode` 安装；`@cremator/core` 会作为依赖装上。
+
+## 更新日志
+
+### 0.2.0（尚未发布）
+
+- 删除现在分三层：一轮清理，问智能体该忘掉什么；一次折叠，顶替宿主的压缩；还有一篇摘要，只在折叠之后上下文仍然太大时才写。
+- 智能体要求忘掉某次工具调用的参数、或者它自己的某段推理时，按默认配置安装的版本现在会真的删掉。以前，这个回答只是存了下来，什么也没删。
+- 按默认配置安装时，现在会写一个日志文件。本该在宿主压缩点运行的步骤没有启动时，日志会写明原因。
+
+- 设置可以按模型区分：某个模型要不要自动运行 CREMATOR，以及它的 Tier 1 清理从多大开始。
+- 弹出面板现在会显示两条以前不显示的提示：Tier 1 清理已停用；触发线设得比上下文窗口还高。
+- 应用还没报告模型的上下文窗口时，面板先按默认窗口算 token 数，并标明这是默认值。
+- 在 OpenCode 上，会话设置弹出面板里的按钮现在有边框和底色，鼠标悬停、按下、键盘聚焦时也各有样子。
+
+## 性能
+
+表中两列用的是同一个模型和同一批 105 道 SWE 题；每个数都是三次运行的中位数，其中装上 CREMATOR 的三次在 2026-12-09 跑，原版 harness 的三次在 2026-12-10 跑，中间隔一天。
+
+| | 原版 harness | 装上 CREMATOR | 节省 |
+| --- | --- | --- | --- |
+| 解出的题数（共 105 道） | 71 | 70 | 少了一道 |
+| 每次运行的成本 | $1.317 | $0.793 | 40% |
+| 每次运行的 token 数 | 201.76M | 128.43M | 36% |
+| 每次运行的宿主压缩次数 | 4 | 0（1 次折叠） | 四次全省了 |
+| 每次运行的轮数 | 935 | 817 | 13% |
+
+省下的成本并不取决于这个模型的缓存有多便宜。这里缓存命中的价格大约是未缓存输入的 2%；同一批运行，把缓存价从这个价一路调到和未缓存输入一样贵，不管按其中哪一档计价，成本节省都在 36% 到 39% 左右，前提是输出价是输入价的四倍。GLM 5.3 缓存命中的价格大约是输入价的五分之一，在它上面，节省约为 37%。这是因为 CREMATOR 删掉的输入里，按全价计费的那部分比从缓存重发的那部分多。API 背后的模型会随时间变化，所以不拿不同星期的运行互相比较。
+
+## 局限
+
+CREMATOR 需要四条接缝：结果拦截、历史重写或程序化回退、追加式注册工具，以及静止期钩子（模型调用之间运行的钩子）。缺任何一条的 harness 都不支持。让它跑在目前不支持的 harness 上（比如 Claude Code、Codex 或 WorkBuddy）原则上做得到：在发往模型的请求到达 harness 前后拦截并转发这些请求。不过这是以后的事。
