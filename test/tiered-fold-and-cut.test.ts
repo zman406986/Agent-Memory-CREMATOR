@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runSuite, describe, it } from './support/cases.mjs';
-import { DEFAULT_TIERED_COMPACTION } from '@cremator/core';
+import { byteLengthOf, DEFAULT_CONFIG, DEFAULT_TIERED_COMPACTION } from '@cremator/core';
 import { planTieredCut } from '../src/tiered-cut.js';
 import type { TieredCutSession } from '../src/tiered-cut.js';
 import { actionLineFor, foldItemsOf, foldTextOf, putTextOf } from '../src/t2-fold.js';
@@ -33,6 +33,15 @@ function makeSession(
     length: length ?? maxSeq + 1,
     eventAt: (seq: number) => eventsBySeq.get(seq),
   };
+}
+
+const BAR = DEFAULT_CONFIG.protocol.barBytes;
+const RECEIPT = '[not retained] file src/a.ts lines 3-9 — about: old read · necromancy recall:sha256:'
+  + 'a'.repeat(64);
+
+/** A partial keep as it stands on the surface, `bytes` long: the kept lines, then the receipt line. */
+function partialKeep(bytes: number): string {
+  return `${'x'.repeat(bytes - byteLengthOf(RECEIPT) - 1)}\n${RECEIPT}`;
 }
 
 function sysEv(seq: number, text = 'system prompt'): FakeEvent {
@@ -521,8 +530,8 @@ describe('foldItemsOf and foldTextOf', () => {
     ]);
   });
 
-  it('carries a T1-kept file result verbatim under its label', () => {
-    const content = 'export function parse() {}\nexport const x = 1;';
+  it('carries a T1-kept result at the bar verbatim, its receipt line included', () => {
+    const content = partialKeep(BAR);
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'read the parser')],
@@ -542,6 +551,29 @@ describe('foldItemsOf and foldTextOf', () => {
     const { text } = foldTextOf(session, [1, 2, 3], undefined, kept);
     assert.ok(text.includes(`[kept read file: src/parser.ts]\n${content}`));
     assert.ok(!text.includes('\nread file: src/parser.ts'));
+  });
+
+  it('drops a kept body below the bar with its receipt line, like any undersized result', () => {
+    const content = partialKeep(BAR - 1);
+    const events = new Map<number, FakeEvent>([
+      [0, sysEv(0)],
+      [1, userEv(1, 'read the parser')],
+      [2, assistantEv(2, [
+        { type: 'tool-call', id: 'c_read', name: 'read', arguments: JSON.stringify({ file_path: 'src/parser.ts' }) },
+      ])],
+      [3, toolResultEv(3, 'c_read', content)],
+    ]);
+    const session = makeSession(events, [0, 1, 2, 3]);
+    const kept = new Set(['dsh:test-session:result:c_read']);
+
+    const items = foldItemsOf(session, [1, 2, 3], undefined, kept);
+    assert.deepEqual(items, [
+      { kind: 'user', text: 'read the parser' },
+      { kind: 'action', line: 'read file: src/parser.ts' },
+    ]);
+    const { text } = foldTextOf(session, [1, 2, 3], undefined, kept);
+    assert.ok(!text.includes('[kept'));
+    assert.ok(!text.includes('not retained'));
   });
 
   it('carries a T1-kept argument block verbatim under its call label', () => {
@@ -572,7 +604,7 @@ describe('foldItemsOf and foldTextOf', () => {
 
   it('keeps indentation and CRLF endings in a live skill and a T1-kept result', () => {
     const skillBody = '    first skill line\r\n    second skill line\r\n';
-    const keptBody = '    first kept line\r\n    second kept line\r\n';
+    const keptBody = '    first kept line\r\n    second kept line\r\n' + 'x'.repeat(BAR);
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'load the skill and read the file')],
@@ -644,7 +676,7 @@ describe('foldItemsOf and foldTextOf', () => {
 
   it('carries a kept result whose body only opens with the receipt words', () => {
     const body = '[not retained] is the heading this file prints.\n'
-      + 'The rest of the body is the file the task still needs.';
+      + 'The rest of the body is the file the task still needs.' + 'x'.repeat(BAR);
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'read the notes')],
@@ -685,7 +717,7 @@ describe('foldItemsOf and foldTextOf', () => {
 
   it("carries a kept result whose body opens with another tool's removal words", () => {
     const body = '[racoons] kept 0 of 12 lines for src/a.ts\n'
-      + 'and the kept lines follow as ordinary content.';
+      + 'and the kept lines follow as ordinary content.' + 'x'.repeat(BAR);
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'read the file')],
@@ -747,7 +779,7 @@ describe('foldItemsOf and foldTextOf', () => {
 
 describe('quoteT2Fold kept content', () => {
   it('prices T1-kept content into the dry quote', () => {
-    const content = 'line one\nline two\nline three\nline four';
+    const content = partialKeep(BAR);
     const events = new Map<number, FakeEvent>([
       [0, sysEv(0)],
       [1, userEv(1, 'read the file')],
@@ -771,16 +803,20 @@ describe('quoteT2Fold kept content', () => {
 
     const without = quoteT2Fold(common);
     const withKept = quoteT2Fold({ ...common, keptNodeIds: kept });
+    const overBar = quoteT2Fold({ ...common, keptNodeIds: kept, barBytes: BAR + 1 });
 
     assert.equal(without.ok, true);
     assert.equal(withKept.ok, true);
-    if (!without.ok || !withKept.ok) return;
+    assert.equal(overBar.ok, true);
+    if (!without.ok || !withKept.ok || !overBar.ok) return;
     assert.ok(without.text.includes('read file: src/a.ts'));
     assert.ok(!without.text.includes(content));
     assert.ok(withKept.text.includes(`[kept read file: src/a.ts]\n${content}`));
+    assert.ok(!overBar.text.includes(content), 'a bar above the body leaves it out of the quote');
     assert.equal(withKept.replacementTokenCount > without.replacementTokenCount, true,
       'the carried content is priced into the replacement');
     assert.equal(withKept.shadowedTokenCount, without.shadowedTokenCount);
+    assert.equal(overBar.replacementTokenCount, without.replacementTokenCount);
   });
 });
 
@@ -819,18 +855,19 @@ describe('kept-unit durable record', () => {
       assert.equal(writePruneRound(target, 3, () => {}, 's-keep'), true);
       assert.deepEqual(readKeptUnits(target), rows);
 
+      const body = partialKeep(BAR);
       const events = new Map<number, FakeEvent>([
         [0, sysEv(0)],
         [1, userEv(1, 'read the file')],
         [2, assistantEv(2, [
           { type: 'tool-call', id: 'c_read', name: 'read', arguments: JSON.stringify({ file_path: 'src/a.ts' }) },
         ])],
-        [3, toolResultEv(3, 'c_read', 'file body')],
+        [3, toolResultEv(3, 'c_read', body)],
       ]);
       const session = makeSession(events, [0, 1, 2, 3], undefined, 's-keep');
       const keptNodeIds = new Set(readKeptUnits(target).map(unit => unit.nodeId));
       const { text } = foldTextOf(session, [1, 2, 3], undefined, keptNodeIds);
-      assert.ok(text.includes('[kept read file: src/a.ts]\nfile body'));
+      assert.ok(text.includes(`[kept read file: src/a.ts]\n${body}`));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

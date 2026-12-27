@@ -3460,6 +3460,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const outcome = await runHijackPoint({
         ...hostProbe,
         session, entry, tiered,
+        barBytes: config.barBytes,
         turn: ordinals.turn, step: ordinals.step,
         reading, estimate, prefix,
         llm: options.llm,
@@ -4381,6 +4382,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               session,
               entry,
               tiered: config.tieredCompaction,
+              barBytes: config.barBytes,
               turn: ordinals.turn,
               step: ordinals.step,
               reading: hijackReading,

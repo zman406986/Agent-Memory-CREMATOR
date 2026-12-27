@@ -38,6 +38,8 @@ export interface ApplyT2FoldInput {
   readonly session: DshMountSession;
   readonly entry: RacoonsSessionEntry;
   readonly tiered: TieredCompactionConfig;
+  /** The bar Tier 1 lists a tool result at; a kept body under it is not carried. */
+  readonly barBytes?: number;
   readonly turn: number;
   readonly step: number;
   readonly journal: MountJournal;
@@ -90,6 +92,7 @@ export interface RunHijackPointInput {
   readonly session: DshMountSession;
   readonly entry: RacoonsSessionEntry;
   readonly tiered: TieredCompactionConfig;
+  readonly barBytes?: number;
   readonly turn: number;
   readonly step: number;
   readonly reading: number;
@@ -165,6 +168,7 @@ export type T2FoldQuote =
 export function quoteT2Fold(input: {
   readonly session: DshMountSession;
   readonly tiered: TieredCompactionConfig;
+  readonly barBytes?: number;
   readonly turn: number;
   readonly step: number;
   readonly copyOriginBySeq?: ReadonlyMap<number, number>;
@@ -179,7 +183,7 @@ export function quoteT2Fold(input: {
   if (!cut.ok) return { ok: false, reason: cut.reason };
 
   const { text: foldText, counts } = foldTextOf(session, cut.foldedSeqs, copyOriginBySeq, keptNodeIds,
-    tiered.carryCheckpoints);
+    tiered.carryCheckpoints, input.barBytes);
   const text = withPutTail(foldText, putTextOf(session, cut.putSeqs));
   const quote = quoteTieredSpan({
     session,
@@ -335,7 +339,7 @@ async function applyFold(input: ApplyT2FoldInput, finishInput?: SpliceFinishInpu
   }
 
   const { text: foldText, counts } = foldTextOf(session, cut.foldedSeqs, entry.copyOriginBySeq,
-    keptNodeIdsOf(entry.keptUnits), tiered.carryCheckpoints);
+    keptNodeIdsOf(entry.keptUnits), tiered.carryCheckpoints, input.barBytes);
   const text = withPutTail(foldText, putTextOf(session, cut.putSeqs));
 
   const splice = await spliceTieredSpan({
@@ -834,6 +838,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
   const quote = quoteT2Fold({
     session,
     tiered,
+    ...(input.barBytes === undefined ? {} : { barBytes: input.barBytes }),
     turn,
     step,
     copyOriginBySeq: entry.copyOriginBySeq,
@@ -952,6 +957,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       session,
       entry,
       tiered,
+      ...(input.barBytes === undefined ? {} : { barBytes: input.barBytes }),
       turn,
       step,
       journal,

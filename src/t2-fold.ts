@@ -1,5 +1,5 @@
 
-import { renderFoldedContext, renderPutItems } from '@cremator/core';
+import { byteLengthOf, DEFAULT_CONFIG, renderFoldedContext, renderPutItems } from '@cremator/core';
 import type { FoldItem, PutItem } from '@cremator/core';
 import { resolvedOriginSeq } from './rebuild-plan.js';
 import { isReceiptShapeText, withoutTombstoneLines } from './receipt-shape.js';
@@ -257,6 +257,7 @@ export function foldItemsOf(
   copyOriginBySeq?: ReadonlyMap<number, number>,
   keptNodeIds?: ReadonlySet<string>,
   carryCheckpoints = true,
+  barBytes = DEFAULT_CONFIG.protocol.barBytes,
 ): FoldItem[] {
   const toolResultTextByCallId = new Map<string, string>();
   const receiptedCallIds = new Set<string>();
@@ -473,7 +474,8 @@ export function foldItemsOf(
   function keptResultTextOf(callId: string): string | null {
     if (!isKept('result', callId)) return null;
     const text = toolResultTextByCallId.get(callId) ?? '';
-    return text.trim() !== '' && !receiptedCallIds.has(callId) ? text : null;
+    if (text.trim() === '' || receiptedCallIds.has(callId)) return null;
+    return byteLengthOf(text) >= barBytes ? text : null;
   }
 
   const items: FoldItem[] = [];
@@ -590,9 +592,10 @@ export function foldTextOf(
   copyOriginBySeq?: ReadonlyMap<number, number>,
   keptNodeIds?: ReadonlySet<string>,
   carryCheckpoints = true,
+  barBytes = DEFAULT_CONFIG.protocol.barBytes,
 ): { readonly text: string; readonly counts: FoldCounts } {
   const items = foldItemsOf(session, shadowedSeqs, copyOriginBySeq, keptNodeIds,
-    carryCheckpoints);
+    carryCheckpoints, barBytes);
   let reasoning = 0;
   let assistant = 0;
   let user = 0;
