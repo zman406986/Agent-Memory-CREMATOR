@@ -42,7 +42,7 @@ The session settings are in the CREMATOR popover. By default every model uses on
 
 Requires Node `>=22.16.0 <23.0.0 || >=24.0.0`.
 
-On dsh, install the bundle. One command, and the mount (the adapter the harness instantiates) comes with it:
+On dsh, install the bundle:
 
 ```sh
 dsh plugin --profile web add cremator-dsh
@@ -60,6 +60,33 @@ npm install cremator-opencode
 
 `@cremator/core` installs automatically.
 
+### OpenCode settings
+
+For OpenCode 2.6 and later, list both packages in the `plugins` list of `opencode.json`; a local path
+must be a folder, not a package file. Options go under the plugin's `options`.
+
+```json
+{
+  "plugins": [
+    { "package": "cremator-opencode", "options": { "crematorAskGrammar": "prune-two-option" } },
+    "cremator-opencode-gui"
+  ]
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `crematorStorageRoot` | `<home>/.cremator/opencode` | Folder for each session's ledger, saved bytes and settings files; an absolute path. |
+| `excludeTools` | none | Tool names whose definitions CREMATOR drops from the model's request. |
+| `crematorAskGrammar` | none | `"prune-two-option"`, the only value, turns on the Tier 1 ask: the table that asks the agent what to forget. |
+| `crematorAskScope` | `results` | `results` asks about tool results only; `expanded` also about tool-call arguments and the agent's reasoning blocks. `expanded` when `crematorTieredCompaction` is on. |
+| `crematorContextWindowTokens` | none | The context window in tokens. Unset, the window OpenCode reports for the model is used; with no window, automatic passes stay off. |
+| `crematorPruneThresholdTokens` | none | New tokens that start a Tier 1 pass; `100000` when `crematorTieredCompaction` is on. |
+| `crematorDedupeClasses` | both off | `supersededByReread` and `callEcho`: removals CREMATOR proves without asking the agent; set a class to `true` to turn it on. |
+| `crematorAskTimeoutMs` | `300000` | Milliseconds CREMATOR waits for the agent's answer to the ask; `0` is the default. |
+| `crematorTieredCompaction` | off | `true` turns on the Tier 2 fold and the Tier 3 summary with their defaults; an object sets `pruneThresholdTokens`, `t2PostPassRatio`, `tierLineRatio` and `keepReasoningTurns`. |
+| `crematorModelSettings` | none | `differentiateModels`, `subagentsInheritParent`, and per-model `enabled`, `t1Percent` and `t1Tokens` under `models`. |
+
 ## Packages
 
 | Package | What it carries |
@@ -67,30 +94,10 @@ npm install cremator-opencode
 | `@cremator/core` | Meter, episodes, rules, cremation families, guard, ledger, revert planner, engine; the core never imports harness code. |
 | `cremator-dsh` | dsh adapter: seam mapping, the mount entry, the `forget` and `necromancy` tools (`necromancy` restores forgotten bytes by recall id). |
 | `cremator-opencode` | OpenCode adapter: a thin seam mapping over OpenCode 2.4.0's context hooks and menu parts. |
+| `cremator-opencode-gui` | OpenCode 2.6.0 and later panel: the CREMATOR pill and the session settings popover; it drives `cremator-opencode`. |
 
 Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 `@cremator/core` installs as a dependency.
-
-## Changelog
-
-### 0.2.0 (not published yet)
-
-- Removal now runs in three tiers: a pass that asks the agent what to forget, a fold that takes the
-  host compaction's place, and a summary that runs only if the context is still too large after the
-  fold.
-- When the agent says to forget a tool call's arguments or one of its own reasoning blocks, a default
-  install now removes them. Before, that answer was stored but nothing was removed.
-- A default install now writes a journal file. When the steps that should run at the host's compaction
-  point do not start, the journal says why.
-
-- Settings can differ per model: whether CREMATOR runs on its own for a model, and the size at which
-  the Tier 1 pass starts for it.
-- The popover now shows two notes it did not show before: the Tier 1 pass is stood down, and a
-  trigger bar is set above the context window.
-- Until the app reports a model's context window, the popover shows token counts on a default window
-  and marks the count as a default.
-- In OpenCode, the session settings popover's buttons now have a visible edge, a button surface, and
-  hover, pressed and keyboard-focus looks.
 
 ## Performance
 

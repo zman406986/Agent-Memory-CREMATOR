@@ -38,7 +38,7 @@ CREMATOR 主要这样工作：每当新上下文到达预设阈值，就安排�
 
 需要 Node `>=22.16.0 <23.0.0 || >=24.0.0`。
 
-在 dsh 上装插件包，一条命令，挂载（harness 实例化出来的适配器）随包一起来：
+在 dsh 上装插件包：
 
 ```sh
 dsh plugin --profile web add cremator-dsh
@@ -55,6 +55,32 @@ npm install cremator-opencode
 
 `@cremator/core` 会自动装上。
 
+### OpenCode 设置
+
+OpenCode 2.6 及之后的版本，把两个包都列进 `opencode.json` 的 `plugins` 列表；本地路径必须是一个文件夹，不能是包文件。选项写在插件的 `options` 下面。
+
+```json
+{
+  "plugins": [
+    { "package": "cremator-opencode", "options": { "crematorAskGrammar": "prune-two-option" } },
+    "cremator-opencode-gui"
+  ]
+}
+```
+
+| 选项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `crematorStorageRoot` | `<home>/.cremator/opencode` | 存放每个会话的账本、保存的字节和设置文件的文件夹；必须是一个绝对路径。 |
+| `excludeTools` | 无 | CREMATOR 从发给模型的请求里去掉这些工具的定义。 |
+| `crematorAskGrammar` | 无 | 填 `"prune-two-option"`（唯一可填的值）打开 Tier 1 询问：给智能体发一张表，问它哪些行可以放心忘掉。 |
+| `crematorAskScope` | `results` | `results` 只问工具结果；`expanded` 还问工具调用的参数和智能体自己的推理块。`crematorTieredCompaction` 打开时默认是 `expanded`。 |
+| `crematorContextWindowTokens` | 无 | 上下文窗口的 token 数。不填时用 OpenCode 报告的模型窗口；没有窗口时，自动清理不会触发。 |
+| `crematorPruneThresholdTokens` | 无 | 新增多少 token 触发一次 Tier 1 清理；`crematorTieredCompaction` 打开时是 `100000`。 |
+| `crematorDedupeClasses` | 两类都关 | `supersededByReread` 和 `callEcho`：不问智能体、只凭证明就能做的删除；把某一类设为 `true` 即打开。 |
+| `crematorAskTimeoutMs` | `300000` | 等智能体回答那张表的毫秒数；`0` 表示默认值。 |
+| `crematorTieredCompaction` | 关 | `true` 按默认值打开 Tier 2 折叠和 Tier 3 摘要；填对象可以设 `pruneThresholdTokens`、`t2PostPassRatio`、`tierLineRatio` 和 `keepReasoningTurns`。 |
+| `crematorModelSettings` | 无 | `differentiateModels`、`subagentsInheritParent`，以及 `models` 下按模型设的 `enabled`、`t1Percent` 和 `t1Tokens`。 |
+
 ## 包
 
 | 包 | 内容 |
@@ -62,21 +88,9 @@ npm install cremator-opencode
 | `@cremator/core` | 计量器、片段、规则、各类焚化规则、守卫、账本、回退规划器、引擎；core 从不导入 harness 代码。 |
 | `cremator-dsh` | dsh 适配器：接缝映射、挂载入口、`forget` 和 `necromancy` 两个工具（`necromancy` 按召回 id 把忘掉的字节还原）。 |
 | `cremator-opencode` | OpenCode 适配器：在 OpenCode 2.4.0 的上下文钩子和菜单部件上包一层很薄的接缝映射。 |
+| `cremator-opencode-gui` | OpenCode 2.6.0 及之后版本的桌面面板：CREMATOR 状态标记和会话设置弹出面板；它驱动 `cremator-opencode`。 |
 
 用 `npm install cremator-dsh` 或 `npm install cremator-opencode` 安装；`@cremator/core` 会作为依赖装上。
-
-## 更新日志
-
-### 0.2.0（尚未发布）
-
-- 删除现在分三层：一轮清理，问智能体该忘掉什么；一次折叠，顶替宿主的压缩；还有一篇摘要，只在折叠之后上下文仍然太大时才写。
-- 智能体要求忘掉某次工具调用的参数、或者它自己的某段推理时，按默认配置安装的版本现在会真的删掉。以前，这个回答只是存了下来，什么也没删。
-- 按默认配置安装时，现在会写一个日志文件。本该在宿主压缩点运行的步骤没有启动时，日志会写明原因。
-
-- 设置可以按模型区分：某个模型要不要自动运行 CREMATOR，以及它的 Tier 1 清理从多大开始。
-- 弹出面板现在会显示两条以前不显示的提示：Tier 1 清理已停用；触发线设得比上下文窗口还高。
-- 应用还没报告模型的上下文窗口时，面板先按默认窗口算 token 数，并标明这是默认值。
-- 在 OpenCode 上，会话设置弹出面板里的按钮现在有边框和底色，鼠标悬停、按下、键盘聚焦时也各有样子。
 
 ## 性能
 
