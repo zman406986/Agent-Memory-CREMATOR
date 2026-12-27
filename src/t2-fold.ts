@@ -2,7 +2,7 @@
 import { renderFoldedContext, renderPutItems } from '@cremator/core';
 import type { FoldItem, PutItem } from '@cremator/core';
 import { resolvedOriginSeq } from './rebuild-plan.js';
-import { isReceiptShapeText, withoutRecallReferences } from './receipt-shape.js';
+import { isReceiptShapeText, withoutTombstoneLines } from './receipt-shape.js';
 import type { TieredCutSession } from './tiered-cut.js';
 
 export interface TieredFoldSession extends TieredCutSession {
@@ -567,12 +567,16 @@ export function foldItemsOf(
       } else if (sourceKind === 'cremator-folded'
         || sourceKind === 'cremator-summary'
         || isCrematorFoldSourceOf(ev, message)) {
-        items.push({ kind: 'folded', text: withoutRecallReferences(text) });
+        const folded = withoutTombstoneLines(text);
+        if (folded.trim() !== '') items.push({ kind: 'folded', text: folded });
       } else if (carryCheckpoints && isReplacementEvent(ev)) {
         // A replacement card from the host or another compactor (its source
         // kind names the producer). Carry its text into the fold under that
         // kind so shadowing the card does not silently drop what it says.
-        items.push({ kind: 'checkpoint', label: sourceKind ?? 'unknown', text: withoutRecallReferences(text) });
+        const carried = withoutTombstoneLines(text);
+        if (carried.trim() !== '') {
+          items.push({ kind: 'checkpoint', label: sourceKind ?? 'unknown', text: carried });
+        }
       }
     }
   }

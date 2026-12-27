@@ -226,7 +226,7 @@ async function withRoot(body: (root: string) => Promise<void>): Promise<void> {
   }
 }
 
-async function mountOf(root: string, finishFails: boolean): Promise<{
+async function mountOf(root: string, finishFails: boolean, necromancy = true): Promise<{
   storage: ReturnType<typeof resolveSessionStorage>;
   ledger: Awaited<ReturnType<typeof openLedger>>;
   hooks: ReturnType<typeof rebuildLedgerHooks>;
@@ -235,7 +235,8 @@ async function mountOf(root: string, finishFails: boolean): Promise<{
   const clock: Clock = { nowMs: () => 1234 };
   const storage = resolveSessionStorage(root, 's');
   const ledger = await openLedger(storage, clock);
-  const hooks = rebuildLedgerHooks({ sessionId: 's', storage, ledger, clock, journal: () => undefined });
+  const hooks = rebuildLedgerHooks({ sessionId: 's', storage, ledger, clock, journal: () => undefined,
+    ...(necromancy ? {} : { necromancy: false }) });
   return {
     storage, ledger,
     hooks: finishFails
@@ -246,7 +247,7 @@ async function mountOf(root: string, finishFails: boolean): Promise<{
 }
 
 function commitInput(host: ReturnType<typeof fakeHost>,
-  hooks: ReturnType<typeof rebuildLedgerHooks>): RebuildCommitInput {
+  hooks: ReturnType<typeof rebuildLedgerHooks>, necromancy = true): RebuildCommitInput {
   return {
     nodes: fakeLog(),
     programmaticCallIds: new Set<string>(),
@@ -266,6 +267,7 @@ function commitInput(host: ReturnType<typeof fakeHost>,
     session: host.session,
     flush: async () => undefined,
     ledger: hooks,
+    ...(necromancy ? {} : { necromancy: false }),
   };
 }
 
@@ -397,17 +399,17 @@ async function wholeBlockSurface(): Promise<ReturnType<typeof surfaceOf>> {
 async function runCut(root: string, cutAt: CutAt,
   closedCallIds: readonly string[],
   readers: HostRebuildReaders | null = ACCEPTING_READERS,
-  omitPriceMeter = false): Promise<{
+  omitPriceMeter = false, necromancy = true): Promise<{
     host: ReturnType<typeof fakeHost>;
     begin: RebuildBeginRecord;
     outcome: RebuildRepairOutcome;
     journal: readonly JournalLine[];
     logLength: number;
   }> {
-  const mount = await mountOf(root, cutAt === 'finish');
+  const mount = await mountOf(root, cutAt === 'finish', necromancy);
   try {
     const host = fakeHost(cutAt);
-    const commit = commitRebuild(commitInput(host, mount.hooks), () => CONFIG);
+    const commit = commitRebuild(commitInput(host, mount.hooks, necromancy), () => CONFIG);
     if (cutAt === 0) {
       const result = await commit;
       assert.ok(result.outcome.kind === 'refused');
@@ -536,6 +538,22 @@ test('the cut after the price row is repaired: the replacement and the copies ar
       const landed: readonly RebuildLandedRow[] = cut.outcome.landed;
       assert.deepEqual(landed.map(row => row.index),
         Array.from({ length: BLOCK_ROWS }, (_, index) => index));
+    });
+  });
+
+test('necromancy off: an interrupted rebuild closes without rebuilding the copies',
+  async () => {
+    await withRoot(async root => {
+      const cut = await runCut(root, 2, [], ACCEPTING_READERS, false, false);
+      assert.ok(cut.outcome.kind === 'abandoned', JSON.stringify(cut.outcome));
+      assert.equal(cut.outcome.reason,
+        'necromancy is off: the begin row kept no removed bytes to rebuild from');
+      assert.equal(cut.outcome.landed.length, 2, 'the price row and the card stay landed');
+      assert.equal(JSON.stringify(cut.host.events).includes('[not retained]'), false,
+        'the log carries no tombstone text');
+      const rows = readRebuildRows(resolveSessionStorage(root, 's'), cut.logLength);
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0]?.finish !== null, 'the row is closed');
     });
   });
 
@@ -949,4 +967,3 @@ test('an aborted signal skips the repair by name and appends nothing', async () 
 });
 
 runSuite("test/rebuild-repair.test.ts");
-

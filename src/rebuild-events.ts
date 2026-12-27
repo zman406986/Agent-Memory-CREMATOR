@@ -1,5 +1,5 @@
 
-import { canonicalManifestBytes, receiptLine, sha256Sync } from '@cremator/core';
+import { canonicalManifestBytes, receiptLine, REMOVED_MARKER, sha256Sync } from '@cremator/core';
 import type {
   ArchiveRecord, HashedRange, RecallManifest, RecallManifestPart, RecallPart,
   RecallRecord,
@@ -184,11 +184,24 @@ export interface RebuildBlockInput {
 }
 
 export function argumentsMarkerFor(recallId: string | null): string {
-  if (recallId === null) return JSON.stringify({ cremator: 'removed', v: 1 });
+  if (recallId === null) return REMOVED_MARKER;
   if (recallId.length === 0) {
     throw new Error('cremator: an arguments marker needs a recall id');
   }
   return JSON.stringify({ cremator: 'removed', v: 1, recall: recallId });
+}
+
+export interface RebuildReceiptEntry {
+  readonly unit: RebuildRemovedUnit;
+  readonly recallId: string;
+}
+
+/** The replacement row's text: a tombstone line per unit, or the marker once when necromancy is off. */
+export function receiptTextOf(entries: readonly RebuildReceiptEntry[], necromancy: boolean): string {
+  if (!necromancy) return REMOVED_MARKER;
+  return entries.map(entry => receiptLine({
+    path: receiptSlotFor(entry.unit), ranges: [], label: null, recallId: entry.recallId,
+  })).join('\n');
 }
 
 export function receiptSlotFor(unit: RebuildRemovedUnit): string {
@@ -219,7 +232,7 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
   const units = new Map<string, RebuildRemovedUnit>();
   const archives: ArchiveRecord[] = [];
   const recallIdByUnit = new Map<string, string | null>();
-  const receiptLines: string[] = [];
+  const receiptEntries: RebuildReceiptEntry[] = [];
   for (const removal of input.plan.removals) {
     const unit = input.removedUnits.get(removal.unitId);
     if (unit === undefined) {
@@ -246,11 +259,9 @@ export function buildRebuild(input: RebuildBlockInput): RebuildBlock {
     archives.push(archive);
     const recallId = input.necromancy === false ? null : archive.recall.id;
     recallIdByUnit.set(removal.unitId, recallId);
-    receiptLines.push(receiptLine({
-      path: receiptSlotFor(unit), ranges: [], label: null, recallId,
-    }));
+    receiptEntries.push({ unit, recallId: archive.recall.id });
   }
-  const receiptText = receiptLines.join('\n');
+  const receiptText = receiptTextOf(receiptEntries, input.necromancy !== false);
 
   const rows: RebuildRow[] = [
     {

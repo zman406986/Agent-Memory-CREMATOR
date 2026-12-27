@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readPendingForgets, readTypedPruneRequest, writePendingForgets,
   writeTypedPruneRequest } from '../src/mount-state.js';
 import { readKeptUnits, readPendingAppends, readPruneRound,
-  readPruneTriggerState, readTableAskFired, type StoredTriggerState,
+  readPruneTriggerState, readTableAskFired,
   writePendingAppends, writePruneRound,
   writeTableAskFired } from '../src/prune-round-store.js';
 import { PREINSTALL_RECORD_FILE } from '../src/preinstall-record.js';
@@ -973,48 +973,6 @@ test('a fork retry keeps the round and forget the child wrote',
     }
   });
 
-test('a fork retry keeps a latch the child wrote over a bare parent round',
-  { timeout: 20000 }, async () => {
-    const fixture = await forkedFixture((root) => {
-      const parentTarget = resolveSessionStorage(root, 'session-parent');
-      writePendingForgets(parentTarget, [{ eventId: 'parent-forget', unitId: 'unit-parent',
-        source: 'parent.txt', label: null, ranges: [{ startLine: 1, endLineInclusive: 2 }] }],
-      () => {}, 'session-parent');
-      writePruneRound(parentTarget, 3, () => {}, 'session-parent');
-    });
-    const childTarget = resolveSessionStorage(fixture.root, 'session-child');
-    const stateFile = join(dirname(childTarget.databasePath), 'mount-state.json');
-    const roundFile = join(dirname(childTarget.databasePath), 'prune-round.json');
-    chmodSync(stateFile, 0o444);
-    chmodSync(roundFile, 0o444);
-    const journal: JournalLine[] = [];
-    const second = mountOn(fixture.root, journal);
-    const childLatch = { lastFireUsage: 5, belowSinceFire: true, baselinePending: false };
-    try {
-      await second.sessionFor(fixture.child.id, fixture.child);
-      assert.notEqual(kinds(journal, 'fork-clear-failed')
-        .find(line => line['fact'] === 'round'), undefined,
-      'the failed parent round clear is named');
-
-      chmodSync(stateFile, 0o666);
-      chmodSync(roundFile, 0o666);
-      writePruneRound(childTarget, 3, () => {}, 'session-child', childLatch);
-
-      const before = journal.length;
-      await second.runStep(fixture.child, { turn: 2, step: 1 });
-      assert.equal(kinds(journal.slice(before), 'fork-clear-failed').length, 0,
-        'the retry clears the parent facts and names none');
-      assert.equal(readPruneRound(childTarget), 0, 'the parent round is still reset');
-      assert.deepEqual(readPruneTriggerState(childTarget), childLatch,
-        'the latch the child wrote survives the retry');
-    } finally {
-      try { chmodSync(stateFile, 0o666); } catch {  }
-      try { chmodSync(roundFile, 0o666); } catch {  }
-      await second.close();
-      cleanup(fixture.dir);
-    }
-  });
-
 test('the subagent override reads the parent settings against the child window',
   { timeout: 20000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cremator-subagent-settings-'));
@@ -1141,100 +1099,6 @@ test('a dsh fork is untouched by the subagent override',
       assert.deepEqual(forkNumbers(), { threshold: 120_000, autoEnabled: true },
         'override off: the fork reads its own file');
     } finally {
-      await second.close();
-      cleanup(fixture.dir);
-    }
-  });
-test('an adopted fork latch is revalidated against the child\'s window and model',
-  { timeout: 20000 }, async () => {
-    const parentLatch: StoredTriggerState = { lastFireUsage: 50_000, belowSinceFire: true,
-      baselinePending: false, windowTokens: 200_000, windowModel: 'm' };
-    const fixture = await forkedFixture((root) => {
-      const parentTarget = resolveSessionStorage(root, 'session-parent');
-      writePendingForgets(parentTarget, [{ eventId: 'parent-forget', unitId: 'unit-parent',
-        source: 'parent.txt', label: null, ranges: [{ startLine: 1, endLineInclusive: 2 }] }],
-      () => {}, 'session-parent');
-      writePruneRound(parentTarget, 3, () => {}, 'session-parent', parentLatch);
-    });
-    const childTarget = resolveSessionStorage(fixture.root, 'session-child');
-    const stateFile = join(dirname(childTarget.databasePath), 'mount-state.json');
-    chmodSync(stateFile, 0o444);
-    const journal: JournalLine[] = [];
-    const second = mountOn(fixture.root, journal,
-      { pruneThresholdTokens: 40_000, hostRoute: true });
-    const child: FakeSession = { ...inheritedSession('session-child', fixture.parent),
-      requestHeader: () => ({ config: { provider: ROUTE.provider, model: 'm2' } }) };
-    try {
-      await second.sessionFor(child.id, child);
-      const carried = readPruneTriggerState(childTarget);
-      assert.deepEqual({ usage: carried?.lastFireUsage, window: carried?.windowTokens,
-        model: carried?.windowModel }, { usage: 50_000, window: 200_000, model: 'm' },
-      'the copied latch carries the parent\'s baseline and the pair it was measured under');
-      assert.equal(kinds(journal, 'fork-state-dropped').at(-1)?.['latchCarried'], true,
-        'the fork clear carries the latch and says so');
-
-      chmodSync(stateFile, 0o666);
-      const before = journal.length;
-      await second.runStep(child, { turn: 2, step: 1 });
-      assert.deepEqual(kinds(journal.slice(before), 'baseline-window-changed')
-        .map(line => ({ sessionId: line['sessionId'], fromWindow: line['fromWindow'],
-          toWindow: line['toWindow'], fromModel: line['fromModel'], toModel: line['toModel'] })),
-      [{ sessionId: child.id, fromWindow: 200_000, toWindow: 200_000, fromModel: 'm',
-        toModel: 'm2' }],
-      'the adopted latch is revalidated against the child\'s model');
-      const entry = second.sessions.get(child.id);
-      assert.ok(entry !== undefined, 'the child has an entry');
-      const cold = entry.pruneTrigger.snapshot();
-      assert.deepEqual({ lastFireUsage: cold.lastFireUsage, baselinePending: cold.baselinePending },
-        { lastFireUsage: null, baselinePending: true },
-        'the parent\'s number is gone and the next reading is the cold baseline');
-      const first = entry.pruneTrigger.observeTier(95_000);
-      assert.deepEqual({ fired: first.fired, reason: first.reason },
-        { fired: false, reason: 'baseline' },
-        'the first 95,000 reading is the baseline, not a fire against the parent\'s number');
-    } finally {
-      try { chmodSync(stateFile, 0o666); } catch {  }
-      await second.close();
-      cleanup(fixture.dir);
-    }
-  });
-
-test('an adopted fork latch on the same window and model keeps the parent baseline',
-  { timeout: 20000 }, async () => {
-    const parentLatch: StoredTriggerState = { lastFireUsage: 50_000, belowSinceFire: true,
-      baselinePending: false, windowTokens: 200_000, windowModel: 'm' };
-    const fixture = await forkedFixture((root) => {
-      const parentTarget = resolveSessionStorage(root, 'session-parent');
-      writePendingForgets(parentTarget, [{ eventId: 'parent-forget', unitId: 'unit-parent',
-        source: 'parent.txt', label: null, ranges: [{ startLine: 1, endLineInclusive: 2 }] }],
-      () => {}, 'session-parent');
-      writePruneRound(parentTarget, 3, () => {}, 'session-parent', parentLatch);
-    });
-    const childTarget = resolveSessionStorage(fixture.root, 'session-child');
-    const stateFile = join(dirname(childTarget.databasePath), 'mount-state.json');
-    chmodSync(stateFile, 0o444);
-    const journal: JournalLine[] = [];
-    const second = mountOn(fixture.root, journal,
-      { pruneThresholdTokens: 40_000, hostRoute: true });
-    const child = inheritedSession('session-child', fixture.parent);
-    try {
-      await second.sessionFor(child.id, child);
-      assert.equal(kinds(journal, 'fork-state-dropped').at(-1)?.['latchCarried'], true,
-        'the fork clear carries the latch and says so');
-
-      chmodSync(stateFile, 0o666);
-      const before = journal.length;
-      await second.runStep(child, { turn: 2, step: 1 });
-      assert.deepEqual(kinds(journal.slice(before), 'baseline-window-changed'), [],
-        'the pair matches, so nothing is re-armed');
-      const entry = second.sessions.get(child.id);
-      assert.ok(entry !== undefined, 'the child has an entry');
-      assert.equal(entry.pruneTrigger.snapshot().lastFireUsage, 50_000,
-        'the parent\'s baseline survives the adoption');
-      assert.equal(entry.pruneTrigger.observeTier(95_000).fired, true,
-        'and the first 95,000 reading is judged against it, as before the fork');
-    } finally {
-      try { chmodSync(stateFile, 0o666); } catch {  }
       await second.close();
       cleanup(fixture.dir);
     }

@@ -73,22 +73,27 @@ interface ReceiptLineInput {
 
 const RECEIPT_SEPARATOR = " · ";
 
+/** The machine marker a removal leaves where no tombstone text is written. */
+export const REMOVED_MARKER = '{"cremator":"removed","v":1}';
+
 function neutralizedReceiptPart(value: string): string {
   return oneLine(value).split(RECEIPT_SEPARATOR).join(" - ");
 }
 
+/** A null recall id means necromancy is off: the result is the marker, not a tombstone line. */
 export function receiptLine({
   path,
   ranges,
   label,
   recallId,
 }: ReceiptLineInput): string {
+  if (recallId === null) return REMOVED_MARKER;
   const target = neutralizedReceiptPart(path);
   const span = ranges.length === 0
     ? ""
     : ` lines ${ranges.map(range => `${range.startLine}–${range.endLineInclusive}`).join(", ")}`;
   const topic = label === null ? "" : neutralizedReceiptPart(label).trim();
   const about = topic.length === 0 ? "" : ` — about: ${topic}`;
-  const recall = recallId === null ? "" : `${RECEIPT_SEPARATOR}necromancy ${recallId}`;
+  const recall = `${RECEIPT_SEPARATOR}necromancy ${recallId}`;
   return `[not retained] ${target}${span}${about}${recall}`;
 }

@@ -149,16 +149,16 @@ const CASES: readonly {
     },
   },
   {
-    name: "necromancy off: the receipt names no recall id and the archive stays in memory",
+    name: "necromancy off: the receipt is the machine marker and the archive stays in memory",
     run: async () => {
-      const name = "necromancy off: the receipt names no recall id and the archive stays in memory";
+      const name = "necromancy off: the receipt is the machine marker and the archive stays in memory";
       const scene = settled();
       const validation = await guardOf().validate({ ...scene.input,
         config: { ...config, necromancy: false } });
       if (!validation.ok) assert.fail(JSON.stringify(validation.issues));
       const record = known(validation.application.appendRecords[0], "receipt record");
-      assert.equal(decoder.decode(record.bytes), `[not retained] ${path}`,
-        `row: ${name} — path only: the recall id is left out`);
+      assert.equal(decoder.decode(record.bytes), '{"cremator":"removed","v":1}',
+        `row: ${name} — no tombstone text, only the marker`);
       assert.equal(validation.application.archives.length, 1,
         `row: ${name} — the archive is still built in memory for the kept lines`);
     },
@@ -226,4 +226,3 @@ test("proof burn materialization — one row per rule", async () => {
 });
 
 runSuite("packages/core/test/guard-materialize.test.ts");
-

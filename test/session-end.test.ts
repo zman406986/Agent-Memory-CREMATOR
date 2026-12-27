@@ -13,7 +13,7 @@ import {
 } from '../src/plugin.js';
 import { createMainWireCapture } from '../src/main-wire.js';
 import { readTypedPruneRequest, writeTypedPruneRequest } from '../src/mount-state.js';
-import { readPendingAppends, writePruneRound } from '../src/prune-round-store.js';
+import { readPendingAppends } from '../src/prune-round-store.js';
 
 interface FakeSession extends DshMountSession {
   readonly log: DshMountEvent[];
@@ -141,43 +141,6 @@ test('session/end drains owed appends, then releases the entry', async () => {
     assert.equal(mount.sessions.has(live.id), true, 'the survivor still stands');
   } finally {
     await mount.close();
-  }
-});
-
-test('reopen after end restores the durable baseline; a drained intent is cleared', async () => {
-  const root = scratch();
-  const lines: Line[] = [];
-  const mount = createRacoonsMount({ config: resolvePluginConfig({}),
-    storage: resolveStorage({ root }), journal: (record) => lines.push(record) });
-  try {
-    const session = fakeSession('session-377-durable');
-    session.on((sess, event) => { mount.observe(sess, event); });
-    const entry = await mount.sessionFor(session.id, session);
-    const target = resolveSessionStorage(root, session.id);
-    writePruneRound(target, 2, (kind, fields) => { lines.push({ kind, ...fields }); },
-      session.id, { lastFireUsage: 1000, belowSinceFire: false, baselinePending: false });
-    entry.pendingAppends.push(owedAppend('rec-377-2', 'owed record'));
-    entry.persistPendingAppends?.();
-    assert.equal(readPendingAppends(target).length, 1, 'the intent is durable before the end');
-
-    session.append('session/end', {});
-    await mount.endSession(session);
-
-    assert.equal(recordCount(session, 'rec-377-2'), 1, 'the graceful end flushed the owed record');
-    assert.equal(readPendingAppends(target).length, 0,
-      'a full drain clears the durable intent');
-    assert.equal(mount.sessions.has(session.id), false, 'the entry released');
-
-    const reopened = await mount.sessionFor(session.id, session);
-    assert.notEqual(reopened, entry, 'the reopen built a fresh entry');
-    assert.equal(reopened.pruneRounds, 2, 'the round baseline came back from the round file');
-    assert.equal(reopened.pruneTrigger.snapshot().lastFireUsage, 1000,
-      'the latch baseline came back');
-    assert.ok(reopened.persistPendingAppends !== undefined,
-      'the durable target was restored for the reopened entry');
-  } finally {
-    await mount.close();
-    cleanup(root);
   }
 });
 

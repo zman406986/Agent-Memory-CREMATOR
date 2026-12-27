@@ -222,6 +222,7 @@ async function mounted(params: {
   floorBytes?: number;
   entryAskBatchSize?: number;
   priceMeter?: boolean;
+  necromancy?: boolean;
 }) {
   const session = fakeSession(params.id);
   if (params.seed !== undefined) params.seed(session);
@@ -253,6 +254,7 @@ async function mounted(params: {
       ...(params.bar === undefined ? {} : { pruneThresholdTokens: params.bar }),
       ...(params.enforcement === undefined ? {} : { enforcement: params.enforcement }),
       ...(params.backstop === undefined ? {} : { nativeCompactionBackstop: params.backstop }),
+      ...(params.necromancy === undefined ? {} : { necromancy: params.necromancy }),
       ...(params.askScope === undefined ? {} : { pruneAskScope: params.askScope }) },
     { hostModelInfo: params.windowFromHost !== undefined }),
     storage: params.root === undefined
@@ -354,6 +356,28 @@ test('an unknown cache applies a prune pass once: one revert, one epoch break', 
     await env.mount.close();
   }
 });
+
+test('necromancy off: the forgotten result becomes the marker, and no tombstone text is written',
+  async () => {
+    const env = await mounted({ id: 's-apply-off', window: 1_000_000,
+      answer: '{"2":{"forgetall":true,"summary":"an old read"}}', necromancy: false });
+    try {
+      const outcome = await env.mount.runPrune(env.session);
+      assert.ok(outcome?.application?.removals.length === 1, 'the pass removed one unit');
+      const removedId = outcome?.application?.removals[0]?.unitId;
+      const texts = env.entry.port.transcript().map(item => new TextDecoder().decode(item.bytes));
+      assert.deepEqual(texts.filter(text => text.includes('cremator')),
+        ['{"cremator":"removed","v":1}'], 'the record that replaced the result is the marker');
+      assert.equal(JSON.stringify(env.session.log).includes('[not retained]'), false,
+        'the host log carries no tombstone text');
+      const second = await env.mount.runPrune(env.session);
+      assert.ok(second !== null, 'the second pass settled');
+      assert.equal(second.plan.askRows.some(row => row.unit.id === removedId), false,
+        'the removed unit is not asked for again');
+    } finally {
+      await env.mount.close();
+    }
+  });
 
 test('a resolved host window reaches the apply leg and the removed-byte count', async () => {
   const env = await mounted({ id: 's-apply-host-window', window: null, bar: 1_000_000,

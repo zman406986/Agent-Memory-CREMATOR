@@ -57,6 +57,10 @@ test('the receipt retention rule keeps a receipt row out of a pass', () => {
   const verdict = dshRetentionOf('r1', [item]);
   assert.equal(verdict?.code, 'receipt-text-retained');
   assert.equal(dshRetentionOf('absent', [item]), null);
+  const removed: DshToolResultItem = { ...item, id: 'r0',
+    bytes: source('{"cremator":"removed","v":1}') };
+  assert.equal(dshRetentionOf('r0', [removed])?.code, 'receipt-text-retained',
+    'the marker a removal leaves with necromancy off is not asked for again');
 });
 
 test('a recall answer is an ordinary candidate, judged by the same rules', () => {
@@ -192,4 +196,3 @@ test('no boundary adds a tool, and no notice names a stored copy', async () => {
 });
 
 runSuite("test/recall-gate.test.ts");
-

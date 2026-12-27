@@ -9,7 +9,7 @@ import { readAssistantUsage } from './usage.js';
 import { prefixToolHistory } from './prefix-tool-history.js';
 import type { PrefixToolHistorySession, ToolDefinitionLike, ToolHistoryShape } from './prefix-tool-history.js';
 import { isRawEmptyContent } from './main-wire.js';
-import { withoutRecallReferences } from './receipt-shape.js';
+import { withoutTombstoneLines } from './receipt-shape.js';
 
 const CREMATOR_ASK_MARK = Symbol.for('racoons.ask');
 
@@ -254,7 +254,7 @@ export async function runT3Summary(
     };
   }
 
-  const wrapped = wrapSummary(part, withoutRecallReferences(text));
+  const wrapped = wrapSummary(part, withoutTombstoneLines(text));
   if (wrapped === '') {
     return { ok: false, reason: 'empty-summary', message: 'the T3 summary stream had no text', ...paid };
   }

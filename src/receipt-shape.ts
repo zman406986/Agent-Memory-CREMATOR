@@ -1,14 +1,37 @@
+import { REMOVED_MARKER } from '@cremator/core';
+
 const RECEIPT_LINE = /^\[not retained\] .+(?: · necromancy recall:sha256:[0-9a-f]{64})?$/u;
-const RECALL_REFERENCE = / · necromancy recall:sha256:[0-9a-f]{64}/gu;
+const CHECKPOINT_HEADER = /^\[checkpoint [^\]]*\]$/u;
 
 export const RECEIPT_LINE_PREFIX = '[not retained] ';
 
-/** Drops the recall reference from tombstone lines. */
-export function withoutRecallReferences(text: string): string {
-  if (!text.includes(RECEIPT_LINE_PREFIX)) return text;
-  return text.split('\n')
-    .map(line => line.includes(RECEIPT_LINE_PREFIX) ? line.replace(RECALL_REFERENCE, '') : line)
-    .join('\n');
+function isTombstoneLine(line: string): boolean {
+  return line.includes(RECEIPT_LINE_PREFIX) || line.trim() === REMOVED_MARKER;
+}
+
+/** Drops every tombstone line and a checkpoint header the drop leaves empty. */
+export function withoutTombstoneLines(text: string): string {
+  const lines = text.split('\n');
+  if (!lines.some(isTombstoneLine)) return text;
+  const rest = lines.filter(line => !isTombstoneLine(line));
+  const kept: string[] = [];
+  let emptyBelow = true;
+  let droppedHeader = false;
+  for (let index = rest.length - 1; index >= 0; index -= 1) {
+    const line = rest[index] ?? '';
+    if (CHECKPOINT_HEADER.test(line) && emptyBelow) {
+      droppedHeader = true;
+      continue;
+    }
+    if (droppedHeader && line === '') {
+      droppedHeader = false;
+      continue;
+    }
+    droppedHeader = false;
+    kept.push(line);
+    emptyBelow = line === '';
+  }
+  return kept.reverse().join('\n');
 }
 
 export function isReceiptShapeText(text: string): boolean {
@@ -16,5 +39,5 @@ export function isReceiptShapeText(text: string): boolean {
   while (lines.length > 0 && (lines[lines.length - 1] ?? '') === '') lines.pop();
   if (lines.length !== 1) return false;
   const line = (lines[0] ?? '').endsWith('\r') ? (lines[0] ?? '').slice(0, -1) : lines[0] ?? '';
-  return RECEIPT_LINE.test(line);
+  return line === REMOVED_MARKER || RECEIPT_LINE.test(line);
 }

@@ -3,11 +3,11 @@ import type {
   Clock, Ledger, LedgerEvent, PreparedIntent, PreparableApplication, RecallId, RecallRecord,
   SourceRef,
 } from '@cremator/core';
-import { receiptLine, sha256Sync, toBytes } from '@cremator/core';
+import { sha256Sync, toBytes } from '@cremator/core';
 import type { RebuildLedgerBegin, RebuildLedgerFinish, RebuildLedgerHooks,
   RebuildRepairLedger } from './rebuild-commit.js';
-import { COPY_ROW_OFFSET, receiptSlotFor } from './rebuild-events.js';
-import type { RebuildRemovedUnit, RebuildRow } from './rebuild-events.js';
+import { COPY_ROW_OFFSET, receiptTextOf } from './rebuild-events.js';
+import type { RebuildReceiptEntry, RebuildRemovedUnit, RebuildRow } from './rebuild-events.js';
 import type { MountJournal } from './journal-kinds.js';
 import { writeRebuildBegin, writeRebuildFinish } from './mount-state.js';
 import type { RebuildBeginRecord, RebuildLandedRecord, RebuildRemovalRecord,
@@ -123,16 +123,8 @@ function enginePreparedOf(intent: PreparedIntent, archives: readonly RebuildEngi
   };
 }
 
-interface RebuildReceiptEntry {
-  readonly unit: RebuildRemovedUnit;
-  readonly recallId: string | null;
-}
-
 function receiptBytesOf(entries: readonly RebuildReceiptEntry[], necromancy: boolean): number {
-  return toBytes(entries.map(entry => receiptLine({
-    path: receiptSlotFor(entry.unit), ranges: [], label: null,
-    recallId: necromancy ? entry.recallId : null,
-  })).join('\n')).byteLength;
+  return toBytes(receiptTextOf(entries, necromancy)).byteLength;
 }
 
 function generatedBytesOfBlock(event: RebuildLedgerBegin, necromancy: boolean): number {

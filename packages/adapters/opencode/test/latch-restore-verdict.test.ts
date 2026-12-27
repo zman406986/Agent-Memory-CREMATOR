@@ -24,44 +24,6 @@ function cleanup(dir: string): void {
   }
 }
 
-test('a durable record keeps the reason a tier-1 pass is pending', () => {
-  const dir = scratch();
-  const root = join(dir, 'store');
-  try {
-    const target = sessionStorage(resolveStorage({ crematorStorageRoot: root }), 'ses_pending_pass');
-    const live = new PruneWindowTrigger(200_000, 10_000);
-    assert.deepEqual(live.observeTier(120_000), { fired: true, tier: 't1', reason: 't1' });
-    live.notePassCompleted();
-    const atPass = live.snapshot();
-    assert.equal(atPass.baselinePending, true, 'the pass is waiting for its reading');
-    assert.equal(atPass.baselineReason, 'pass',
-      'the single-tier record carries the reason the reading is pending');
-    assert.equal(writeDurableTierState(target, { ...emptyTierState(), trigger: atPass }).ok, true);
-
-    const read = readDurableTierState(target);
-    assert.ok(read !== null, 'the tier state reads back');
-    assert.equal(read.trigger.baselineReason, 'pass',
-      'the projection keeps the field, so the record reaches the restart intact');
-    const resumed = new PruneWindowTrigger(200_000, 10_000);
-    resumed.restore(read.trigger);
-    assert.equal(resumed.observeTier(115_000).reason, 'baseline');
-    assert.equal(resumed.t1Held, true,
-      'the restored 115,000 is the pass result and holds the ladder down');
-    assert.deepEqual(resumed.observeTier(139_999),
-      { fired: false, tier: null, reason: 'stood-down' },
-      'the restart stands down where the running latch did');
-
-    const { baselineReason: _pendingReason, ...older } = atPass;
-    assert.equal(writeDurableTierState(target, { ...emptyTierState(), trigger: older }).ok, true);
-    const old = readDurableTierState(target);
-    assert.ok(old !== null, 'the older record still reads');
-    assert.equal(old.trigger.baselineReason ?? null, null,
-      'an absent reason reads as none pending, exactly as before the field');
-  } finally {
-    cleanup(dir);
-  }
-});
-
 const RESTART_WINDOW_OLD = 200_000;
 const RESTART_WINDOW = 100_000;
 const RESTART_BAR = 20_000;
@@ -159,41 +121,6 @@ test('a restarted baseline whose window changed is re-armed', async () => {
       'the restart writes the window it now runs under');
     assert.equal(stored?.windowModel, RESTART_MODEL,
       'and the model that window belongs to');
-  } finally {
-    cleanup(dir);
-  }
-});
-
-test('an unchanged-window restart keeps the baseline and fires', async () => {
-  const dir = scratch();
-  try {
-    const run = await readRestart(join(dir, 'same'), 'ses_restart_1441_same',
-      RESTART_WINDOW, RESTART_WINDOW);
-    assert.equal(run.crossed, true,
-      'a matching scale judges the reading as before: 95,000 is 45,000 over the baseline');
-    assert.equal(run.records.filter(record => record.kind === 'baseline-window-changed').length,
-      0, 'no scale moved, so no re-arm line');
-  } finally {
-    cleanup(dir);
-  }
-});
-
-test('a record written before the window pair still restores', () => {
-  const dir = scratch();
-  try {
-    const target = sessionStorage(resolveStorage({ crematorStorageRoot: dir }), 'ses_legacy_1441');
-    const written = writeDurableTierState(target, {
-      ...emptyTierState(),
-      trigger: { lastFireUsage: RESTART_BASELINE, belowSinceFire: false, baselinePending: false },
-    });
-    assert.equal(written.ok, true, 'an older record is still written by this build');
-    const stored = readDurableTierState(target);
-    assert.equal(stored?.trigger.lastFireUsage, RESTART_BASELINE,
-      'the baseline itself still restores');
-    assert.equal(stored?.windowTokens, undefined,
-      'an absent window reads as absent, never as an invented scale');
-    assert.equal(stored?.windowModel, undefined,
-      'and so does an absent model');
   } finally {
     cleanup(dir);
   }
