@@ -15,6 +15,30 @@ A coding agent's context fills with tool output that may no longer matter. Tradi
 
 CREMATOR favors choice-driven forgetting over summarization, letting the agent decide what memory to burn away when no longer needed.
 
+## Performance
+
+Across continuous 105-task coding sessions, CREMATOR v0.2.0 finished all three runs without a host compaction, its fold taking the compaction's place, at a median of 39.8% less billed than control runs. The earlier shape, v0.1.3 (tool results only), delays compaction and saves tokens, against turn-matched unmodified harness runs, proving the efficacy of the tool's components, which deliver even at incomplete shapes.
+
+[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
+
+**CREMATOR v0.2.0 against unmodified runs (these pairs used dsh v0.2.3)**
+
+| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CREMATOR v0.2.0 (Scope expanded) | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
+| Unmodified harness | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
+
+**The earlier shape against earlier unmodified runs (these pairs used dsh v0.2.1)**
+
+| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CREMATOR v0.1.3 (tool-results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
+| Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
+
+Median results across three 105-task continuous sessions per condition on dsh (400,000-token window). Total tokens and cost include main turns, removal queries, and host compactions or folds; savings are measured against each condition's unmodified run. † Fold in the compaction's place.
+
+From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
+
 ## How it works
 
 CREMATOR works primarily by scheduling judgement passes (Tier 1) when new context reaches a preset threshold. It sends the agent a table with one row per memory candidate and asks which rows it can safely forget. Each forgotten row is replaced by a tombstone saying what and why was deleted, preventing re-reading, and carries a recall id, which the agent can use to get the text back.
@@ -31,9 +55,9 @@ tombstone names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-The session settings are in the CREMATOR popover. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
+Shared session settings are in the CREMATOR popover; per-model settings are on the config page of the CREMATOR plugin row. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
 
-- To give a model its own settings, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
+- To give a model its own settings, open that page, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
 - "subagents always inherit parent session's settings" is a second switch. On, a subagent uses the parent session's settings, whatever model it runs. A forked session is not changed by it.
 - With the first switch off, every model uses the one set of settings, as before.
 - On OpenCode the same settings are written in its JSON config.
@@ -42,7 +66,7 @@ The session settings are in the CREMATOR popover. By default every model uses on
 
 Requires Node `>=22.16.0 <23.0.0 || >=24.0.0`.
 
-On dsh, install the bundle:
+On dsh, install the bundle. One command, and the mount (the adapter the harness instantiates) comes with it:
 
 ```sh
 dsh plugin --profile web add cremator-dsh
@@ -98,27 +122,6 @@ must be a folder, not a package file. Options go under the plugin's `options`.
 
 Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
 `@cremator/core` installs as a dependency.
-
-## Performance
-
-Both columns used the same model and the same 105 SWE tasks; each number is the median of three
-runs, the library's runs on 2026-12-09 and the unmodified runs on 2026-12-10, one day apart.
-
-| | Unmodified harness | With CREMATOR | Saving |
-| --- | --- | --- | --- |
-| Tasks solved (of 105) | 71 | 70 | one fewer |
-| Cost per run | $1.317 | $0.793 | 40% |
-| Tokens per run | 201.76M | 128.43M | 36% |
-| Host compactions per run | 4 | 0 (1 fold) | all four |
-| Turns per run | 935 | 817 | 13% |
-
-The cost saving does not depend on this model's cheap cache. Cache hits here cost about two percent
-of the raw input price, and the same runs, priced at any cache price from there to one as dear as
-raw input, keep the cost saving between about 36 and 39 percent, with output at four times input.
-On GLM 5.3, whose cache hits cost about a fifth of its input price, the saving is about 37
-percent. That is because CREMATOR removed more of the input paid at full price than of the input
-re-sent from the cache. The model behind the API changes over time, so runs from different weeks
-are not compared with each other.
 
 ## Limitations
 
