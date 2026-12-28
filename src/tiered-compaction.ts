@@ -23,6 +23,13 @@ import type {
   FoldedChatChars, FoldedChatCountRefusal, FoldedChatSession, FoldedChatVerdict,
 } from './folded-chat-count.js';
 
+const MAX_AUTOMATIC_T3_WAIT_MS = 10_000;
+
+function automaticT3Timeout(timeoutMs: number | undefined): number {
+  return timeoutMs === undefined || timeoutMs === 0 ? MAX_AUTOMATIC_T3_WAIT_MS
+    : Math.min(timeoutMs, MAX_AUTOMATIC_T3_WAIT_MS);
+}
+
 export type TieredApplyResult =
   | {
       readonly applied: true;
@@ -908,6 +915,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
     if (target !== undefined) {
       writePruneRound(target, entry.pruneRounds, journal, sessionId, storedTriggerOf(entry));
     }
+    const summaryTimeout = automatic ? automaticT3Timeout(timeoutMs) : timeoutMs;
     const applied = await applyT3Summary({
       session,
       entry,
@@ -919,7 +927,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(estimateMessage === undefined ? {} : { estimateMessage }),
       ...(flush === undefined ? {} : { flush }),
       ...(signal === undefined ? {} : { signal }),
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(summaryTimeout === undefined ? {} : { timeoutMs: summaryTimeout }),
     });
     if (applied.applied) {
       const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');
@@ -1040,7 +1048,7 @@ export async function runQueuedTierThree(input: RunTierThreeInput): Promise<Hija
     ...(input.estimateMessage === undefined ? {} : { estimateMessage: input.estimateMessage }),
     ...(input.flush === undefined ? {} : { flush: input.flush }),
     ...(signal === undefined ? {} : { signal }),
-    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    timeoutMs: automaticT3Timeout(timeoutMs),
   });
   if (applied.applied) {
     const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');
