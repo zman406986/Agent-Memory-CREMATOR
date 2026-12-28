@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runSuite, test } from './support/cases.mjs';
+import { ESTIMATE_MESSAGE } from './support/fake-session.js';
 import { t1PrefetchTargetsOf } from '@cremator/core';
 import { createMainWireCapture } from '../src/main-wire.js';
 import { askWire } from '../src/llm-ask.js';
@@ -43,6 +44,10 @@ function fakeSession(id: string): FakeSession {
     get surfaceNodes() { return surfaceNodes; },
     requestHeader: () => ({ config: { provider: ROUTE.provider, model: ROUTE.model } }),
     eventAt: (seq: number) => log[seq],
+    deriveEventMessage(event) {
+      const data = (event as DshMountEvent | undefined)?.data as { message?: unknown } | undefined;
+      return data?.message;
+    },
     append(type: string, data: unknown, options: Record<string, unknown> = {}) {
       const seq = log.length;
       const surfaceOp = options['surfaceOp'];
@@ -212,6 +217,7 @@ function harness(params: {
     journal: record => { journal.push(record as unknown as JournalLine); },
     mainWire,
     llm: llm as never,
+    estimateMessage: ESTIMATE_MESSAGE,
     judgeRoute: ROUTE,
     rebuildHandoffs: handoffs,
     hostCompaction,
@@ -851,8 +857,6 @@ test('a ready prefetch is applied when the step fires T1 without asking again', 
     config: prefetchConfig({
       tieredCompaction: false, pruneAskScope: 'results',
     }),
-    answers: ['{"1":{"forgetall":true,"summary":"first"}}',
-      '{"1":{"forgetall":true,"summary":"second"}}'],
     seed: seedLargeResult,
   });
   try {
@@ -864,22 +868,18 @@ test('a ready prefetch is applied when the step fires T1 without asking again', 
     await waitFor(() => h.llm.calls.length === 1);
     h.llm.release(0);
     await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
-    await h.mount.runTurnEnd(h.session, 2);
-
-    h.hostReading = 190_000;
-    await h.mount.runStep(h.session, { turn: 3, step: 1 });
-    h.hostReading = 275_000;
-    await h.mount.runStep(h.session, { turn: 4, step: 1 });
-    await waitFor(() => h.llm.calls.length === 2);
+    h.hostReading = 100_001;
+    const step = h.mount.runStep(h.session, { turn: 2, step: 2 });
+    await Promise.race([step, waitFor(() => h.llm.calls.length === 2)]);
     h.llm.release(1);
-    await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 2);
-
-    h.hostReading = 295_000;
-    await h.mount.runStep(h.session, { turn: 5, step: 1 });
-    assert.equal(h.llm.calls.length, 2, 'reading at the fire point reuses the prefetched answer');
-    assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 2);
+    await step;
+    assert.equal(h.llm.calls.length, 1, 'reading at the fire point reuses the prefetched answer');
+    const applied = kinds(h.journal, 'prune-prefetch-applied');
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0]?.['appliedStatus'], 'applied');
+    assert.equal(applied[0]?.['triggerUpdated'], true);
     assert.equal(kinds(h.journal, 'prune-prefetch-discarded').length, 0);
-    assert.equal(entry.pruneRounds, 2);
+    assert.equal(entry.pruneRounds, 1);
   } finally {
     await h.mount.close();
     rmSync(h.root, { recursive: true, force: true });
@@ -1709,6 +1709,38 @@ test('zero wait keeps the immediate cancel at the fire point', async () => {
   }
 });
 
+test('a timed-out background judge leaves the original T1 threshold armed', async () => {
+  const h = harness({ id: 's-prefetch-judge-timeout', seed: seedArgumentsOnly,
+    answers: ['{"1":{"forgetall":true,"summary":"old arguments"}}', '{"1":{"forgetall":true,"summary":"old arguments"}}'],
+    config: prefetchConfig({ judgeTimeoutMs: 80 }) });
+  try {
+    h.mount.observeWire(mainWireOf(h.session.id));
+    const entry = await h.mount.sessionFor(h.session.id, h.session);
+    h.hostReading = 82_000;
+    entry.latchBaselineScale = 'host';
+    await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
+    h.hostReading = 84_000;
+    await h.mount.runStep(h.session, { turn: 2, step: 2 });
+    assert.equal(kinds(h.journal, 'prune-skip')[0]?.['reason'], 'timeout');
+    const failed = kinds(h.journal, 'prune-prefetch-applied')[0];
+    assert.equal(failed?.['finished'], false);
+    assert.equal(failed?.['triggerUpdated'], false);
+    assert.equal(entry.pruneTrigger.snapshot().t1Count, 0);
+    assert.equal(entry.pruneTrigger.snapshot().lastFireUsage, null);
+
+    h.hostReading = 100_001;
+    const step = h.mount.runStep(h.session, { turn: 2, step: 3 });
+    await waitFor(() => h.llm.calls.length === 2);
+    h.llm.release(1);
+    await step;
+    assert.equal(kinds(h.journal, 'prune-prefetch-start').length, 1);
+  } finally {
+    await h.mount.close();
+    rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
 test('a queued fold holds T1 without waiting for the in-flight prefetch', async () => {
   const h = harness({
     id: 's-prefetch-wait-fold-holds',
@@ -1733,6 +1765,45 @@ test('a queued fold holds T1 without waiting for the in-flight prefetch', async 
     assert.equal(kinds(h.journal, 'prune-prefetch-wait').length, 0);
     const cancels = kinds(h.journal, 'prune-prefetch-cancel');
     assert.ok(cancels.some(line => line['reason'] === 'fold-holds-t1'));
+  } finally {
+    await h.mount.close();
+    rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
+test('a rejected prefetched write at the fire point falls back to a synchronous pass', async () => {
+  const h = harness({ id: 's-prefetch-rejected-write', seed: seedLargeResult,
+    config: prefetchConfig({ pruneAskScope: 'results' }),
+    answers: ['{"1":{"forgetall":true,"summary":"old arguments"}}', '{"1":{"forgetall":true,"summary":"old arguments"}}'] });
+  try {
+    h.mount.observeWire(mainWireOf(h.session.id));
+    const entry = await h.mount.sessionFor(h.session.id, h.session);
+    h.hostReading = 82_000;
+    entry.latchBaselineScale = 'host';
+    await h.mount.runStep(h.session, { turn: 2, step: 1 });
+    await waitFor(() => h.llm.calls.length === 1);
+    h.llm.release(0);
+    await waitFor(() => kinds(h.journal, 'prune-prefetch-ready').length === 1);
+
+    const process = entry.engine.process.bind(entry.engine);
+    let reject = true;
+    entry.engine.process = async input => {
+      if (reject && input.kind === 'prune') {
+        reject = false;
+        return { status: 'rejected', intentId: null, receipt: null, validation: null };
+      }
+      return process(input);
+    };
+    h.hostReading = 100_001;
+    const step = h.mount.runStep(h.session, { turn: 2, step: 2 });
+    await Promise.race([step, waitFor(() => h.llm.calls.length === 2)]);
+    const failed = kinds(h.journal, 'prune-prefetch-applied')[0];
+    assert.equal(failed?.['appliedStatus'], 'rejected');
+    assert.equal(failed?.['triggerUpdated'], false);
+    assert.equal(h.llm.calls.length, 2);
+    h.llm.release(1);
+    await step;
+    assert.equal(kinds(h.journal, 'prune-apply').at(-1)?.['status'], 'applied');
   } finally {
     await h.mount.close();
     rmSync(h.root, { recursive: true, force: true });

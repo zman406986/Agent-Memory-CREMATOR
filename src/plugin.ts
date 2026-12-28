@@ -3235,9 +3235,19 @@ const hijackLockJournaled = new Map<string, number>();
       const boundaryNow = boundaryChanged();
       const cancelledDuringApply = prefetch.cancelled;
       const cancelReason = prefetch.cancelReason;
-      const triggerUpdated = !generationChanged && !boundaryNow && !cancelledDuringApply;
+      const planned = outcome.application.removals.length;
+      const totals = outcome.attempts?.pass;
+      const unsettled = (totals?.finalRefusals ?? 0) + (totals?.deferred ?? 0);
+      const landed = applied?.status === 'applied' && planned > 0;
+      const writeSettled = applied === null ? planned === 0
+        : applied.status === 'applied'
+          || (applied.status === 'unchanged' && applied.reason === undefined);
+      const finished = writeSettled
+        && (outcome.plan.askRows.length === 0 || unsettled === 0 || landed);
+      const valid = !generationChanged && !boundaryNow && !cancelledDuringApply;
+      const triggerUpdated = finished && valid;
       if (entry.prefetch === prefetch) entry.prefetch = null;
-      entry.prefetchRetryAt = null;
+      entry.prefetchRetryAt = !finished && !consumeOptions.firedNow && valid ? prefetch.fireAt : null;
       entry.pruneRounds = round;
       for (const event of prefetch.buffered) journal(event.kind, event.fields);
       for (const event of applyBuffered) journal(event.kind, event.fields);
@@ -3256,8 +3266,10 @@ const hijackLockJournaled = new Map<string, number>();
           releasedUnitIds.push(removal.unitId);
         }
       }
-      entry.billedPromptTokens = null;
-      entry.lastAssistantOutputTokens = null;
+      if (finished) {
+        entry.billedPromptTokens = null;
+        entry.lastAssistantOutputTokens = null;
+      }
       const baselineReading = currentReading !== null
         ? Math.max(prefetch.reading, currentReading) : prefetch.reading;
       const baselineBilled = consumeOptions.billed ?? prefetch.readingBilled;
@@ -3287,15 +3299,6 @@ const hijackLockJournaled = new Map<string, number>();
           [...entry.keptUnits.values()], releasedUnitIds);
       }
       armRebuildHandoffs(entry, outcome);
-      const planned = outcome.application.removals.length;
-      let finished = true;
-      if (planned > 0 && applied === null) finished = false;
-      if (applied !== null && applied.status !== 'applied'
-        && applied.status !== 'unchanged') finished = false;
-      const totals = outcome.attempts?.pass;
-      const unsettled = (totals?.finalRefusals ?? 0) + (totals?.deferred ?? 0);
-      const landed = applied !== null && applied.status === 'applied' && planned > 0;
-      if (outcome.plan.askRows.length > 0 && unsettled > 0 && !landed) finished = false;
       journal('prune-prefetch-applied', { sessionId: entry.sessionId, round,
         safePoint: consumeOptions.safePoint, firedNow: consumeOptions.firedNow,
         reading: prefetch.reading, fireAt: prefetch.fireAt,
@@ -4068,9 +4071,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         prefetchFinished = consumed.finished;
       }
       if (prefetchApplied) {
-        automaticTierOnePass = cremateMessageId === undefined;
-        prunePassRan = true;
-        prunePassFinished = prefetchFinished;
+        if (prefetchFinished) {
+          automaticTierOnePass = cremateMessageId === undefined;
+          prunePassRan = true;
+          prunePassFinished = true;
+        }
         entry.forcedT1Failed = !prefetchFinished;
         const landed = takeAppendRequest(entry);
         if (landed !== null) appendRequest = landed;
@@ -4155,7 +4160,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const afterFold = await entry.port.snapshot();
       estimate = measureRequest(entry, afterFold, prefix);
     } else if (!passRunningHere && !foldHoldsTierOne
-      && !hostHijack && !prefetchApplied
+      && !hostHijack && !prefetchFinished
       && (pruneRequests.has(session.id) || crossed || pendingT1 || commandPrune)) {
       prunePassRan = true;
       try {
