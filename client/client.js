@@ -68,7 +68,7 @@
       'T1 auto cremate every new > XX': 'T1 auto cremate every new > XX',
       'T2 queue a fold at the compaction point if post T1 total > XX': 'T2 queue a fold at the compaction point if post T1 total > XX',
       'T3 compact if post T2 total > XX': 'T3 compact if post T2 total > XX',
-      'background in cremate (saves less but won\'t interrupt)': 'background in cremate (saves less but won\'t interrupt)',
+      'cremate in background (saves less but won\'t interrupt)': 'cremate in background (saves less but won\'t interrupt)',
       'Next T1 fire: XX tokens': 'Next T1 fire: XX tokens',
       'T1 cremate now': 'T1 cremate now',
       'T2 cremate now': 'T2 cremate now',
@@ -91,7 +91,7 @@
       'T1 auto cremate every new > XX': '上下文每新增 > XX  时触发T1焚烧',
       'T2 queue a fold at the compaction point if post T1 total > XX': 'T1留下尾巴 > XX  时用T2焚烧代替下次压缩',
       'T3 compact if post T2 total > XX': 'T2留下尾巴 > XX  时用T3压缩',
-      'background in cremate (saves less but won\'t interrupt)': '后台焚烧（节省变少，但不干扰会话）',
+      'cremate in background (saves less but won\'t interrupt)': '后台焚烧（节省变少，但不干扰会话）',
       'Next T1 fire: XX tokens': '下次T1触发点：XX 词元',
       'T1 cremate now': '立即触发T1',
       'T2 cremate now': '立即触发T2',
@@ -146,7 +146,7 @@
   var WARNING_ABOVE = 40;
   var T2_WARNING = 'Setting T2 bar too high means T1 will do more work near the harness\' native compaction point, good for maximizing context window but bad for cost savings.';
   var T3_WARNING = 'T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
-  var PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
+  var PREFETCH_LABEL = 'cremate in background (saves less but won\'t interrupt)';
   var PREFETCH_NEEDS_AUTO = 'Turn on Auto cremate to use this';
 
   function clampPercent(value, max) {

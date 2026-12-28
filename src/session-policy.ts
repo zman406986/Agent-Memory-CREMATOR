@@ -389,7 +389,7 @@ const SETTINGS_VALUE_WORDS = Object.freeze({
   t2: 'the tier 2 share',
   t3: 'the tier 3 line',
   stop: 'the stop near compaction switch',
-  prefetch: 'the background in cremate switch',
+  prefetch: 'the cremate in background switch',
 });
 
 export interface SettingsLayers {
@@ -487,7 +487,7 @@ export function sessionDefaultsResetWords(field: string): string {
     return 'Reset the near-compaction stop to the default: the stored value is not true or false.';
   }
   if (field === 'prunePrefetch') {
-    return 'Reset the background in cremate switch to the default: the stored value is not true or false.';
+    return 'Reset the cremate in background switch to the default: the stored value is not true or false.';
   }
   const label = field === 't1Percent' ? 'T1' : field === 't2Percent' ? 'T2' : 'T3';
   return `Reset ${label} to the default: the stored value is not a whole percent from 10 to 99.`;
@@ -576,7 +576,7 @@ function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): Sess
     policy.prunePrefetch = parsed['prunePrefetch'];
   } else if ('prunePrefetch' in parsed) {
     resets.push({ field: 'prunePrefetch',
-      message: 'Reset the background in cremate switch to the default: the stored value is not true or false.' });
+      message: 'Reset the cremate in background switch to the default: the stored value is not true or false.' });
   }
   const t1TriggerRatio = salvageRatio(parsed['t1TriggerRatio']);
   if (t1TriggerRatio !== null) policy.t1TriggerRatio = t1TriggerRatio;
