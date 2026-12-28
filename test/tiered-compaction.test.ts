@@ -1209,6 +1209,126 @@ function slowCompaction(inner: DshLlmService, waitMs: number): {
   return { llm, signals };
 }
 
+for (const scenario of ['early', 'ready', 'near-point', 'stale', 'small-prefix', 'small-saving'] as const) {
+  test(`automatic T3 prefetch handles a ${scenario} result at the host boundary`,
+    { timeout: 3_000 }, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'cremator-t3-background-'));
+      const kit = tierLlm('keepall');
+      let answer!: () => void;
+      const answerReady = new Promise<void>(resolve => { answer = resolve; });
+      const records: RacoonsJournalRecord[] = [];
+      let requests = 0;
+      let hostReading = 50_000;
+      const session = makeMockSession('sess-t3-background');
+      const visibleTokens = () => session.surfaceNodes.reduce((sum, seq) => {
+        const event = session.eventAt?.(seq);
+        const row = event === undefined ? null : session.deriveEventMessage?.(event);
+        return sum + (row == null ? 0 : hostEstimateMessage(row));
+      }, 0);
+      let measuredBeforeStep: number | null = null;
+      const config = resolvePluginConfig({
+        crematorStorageRoot: root,
+        contextWindowTokens: 250_000,
+        pruneThresholdTokens: 200_000,
+        tierThreePrefetch: true,
+        tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
+      });
+      const mount = createRacoonsMount({
+        config,
+        storage: resolveStorage(undefined, root),
+        journal: (record) => { records.push(record); },
+        estimateMessage: hostEstimateMessage,
+        hostCompaction: async () => {
+          const visible = visibleTokens();
+          measuredBeforeStep ??= visible;
+          return { found: true, source: 'host', reading: hostReading + visible - measuredBeforeStep,
+            thresholdTokens: 150_000, windowTokens: 250_000 };
+        },
+        llm: {
+          async *stream(options) {
+            if (options['purpose'] === 'compaction') {
+              requests += 1;
+              await answerReady;
+            }
+            yield* kit.llm.stream(options);
+          },
+        },
+      });
+      try {
+        const payloadByScenario = {
+          early: 22_000, ready: 45_000, 'near-point': 22_000, stale: 45_000,
+          'small-prefix': 2_400, 'small-saving': 10_000,
+        };
+        for (let turn = 1; turn <= 8; turn += 1) {
+          session.appendTurn(turn, 1, 'old', payloadByScenario[scenario]);
+        }
+        await mount.runStep(session, { turn: 9, step: 1 });
+        hostReading = 118_000;
+        measuredBeforeStep = null;
+        mount.observe(session, session.emitUsage(hostReading, 9, 1));
+        await mount.runStep(session, { turn: 10, step: 1 });
+        if (scenario === 'small-prefix') {
+          assert.equal(requests, 0, 'even removing the entire prefix would save too little');
+          assert.ok(records.some(record => record['reason'] === 'insufficient-prefix'));
+          await mount.runStep(session, { turn: 10, step: 2 });
+          assert.equal(records.filter(record => record['decision'] === 'prepare-t3').length, 1);
+          return;
+        }
+        assert.equal(requests, 1, 'the summary starts before the native point is due');
+        assert.ok(!records.some(record => record.kind === 't3-summarized'),
+          'the step returns with the summary request still blocked');
+
+        const tail = session.appendTurn(10, 1, 'new').resultEvent.seq;
+        measuredBeforeStep = null;
+        await mount.runStep(session, { turn: 10, step: 2 });
+        assert.equal(requests, 1, 'the next live step reuses the in-flight request');
+        if (scenario === 'stale') {
+          const original = session.surfaceNodes[1]!;
+          session.append!('user/message', {
+            id: 'changed-old-user', role: 'user', source: { kind: 'user' },
+            content: [{ type: 'text', text: 'The original requirement changed.' }],
+          }, { surfaceOp: { op: 'replace', startSeq: original, endSeq: original } });
+        }
+        answer();
+        await new Promise<void>(resolve => { setImmediate(resolve); });
+        hostReading = scenario === 'early' || scenario === 'stale' ? 118_000 : 150_011;
+        measuredBeforeStep = null;
+        await mount.runStep(session, { turn: 11, step: 1 });
+        const summary = records.find(record => record.kind === 't3-summarized');
+        if (scenario === 'small-saving') {
+          assert.equal(summary, undefined, 'the result cannot free enough room at the host point');
+          assert.ok(records.some(record => record['reason'] === 'insufficient-savings'));
+          return;
+        }
+        if (scenario === 'stale') {
+          assert.equal(summary, undefined, 'the result for the previous prefix is discarded');
+          assert.equal(requests, 2, 'a fresh request begins for the changed prefix');
+          return;
+        }
+        assert.ok(summary, JSON.stringify(records.filter(record => record.kind.includes('tier')
+          || record.kind.startsWith('t3-') || record.kind === 'prune-error')));
+        assert.equal(requests, 1, 'the prepared result is reused');
+        assert.ok(session.surfaceNodes.includes(tail), 'the new tail survives the replacement');
+        const probe = records.find(record => record['decision'] === 'post-prefetch-probe');
+        assert.ok(probe, 'the request is remeasured after the replacement');
+        const reading = Number(probe['reading']);
+        assert.ok(reading <= (scenario === 'near-point' ? 135_000 : 112_500));
+        if (scenario === 'near-point') assert.ok(reading > 112_500, `a useful smaller saving still lands, got ${reading}`);
+        if (scenario === 'early') {
+          assert.ok(reading <= 110_500, 'the early replacement frees at least 7,500 tokens');
+          hostReading = reading;
+          measuredBeforeStep = null;
+          await mount.runStep(session, { turn: 11, step: 2 });
+          assert.equal(requests, 1, 'the lower reading does not queue another summary');
+        }
+      } finally {
+        answer();
+        await mount.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+}
+
 /** One real mount to the hijack's paid tier-3 ask through the shipped call sites; the card holds the whole tail, so the summary runs on later turns. */
 async function hijackT3ThroughMount(options: {
   readonly root: string;
