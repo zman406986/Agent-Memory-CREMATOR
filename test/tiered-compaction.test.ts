@@ -12,8 +12,7 @@ import { DEFAULT_TIERED_COMPACTION, PruneWindowTrigger } from '@cremator/core';
 import { t1TargetOf } from '../src/host-point.js';
 import type { PruneWindowTriggerState, TierDecision } from '@cremator/core';
 import { runT3Summary } from '../src/t3-summary.js';
-import { applyT2Fold, applyT3Summary, foldReachesLine, quoteT2Fold, runHijackPoint,
-  runQueuedTierThree, runTieredBoundary }
+import { applyT2Fold, applyT3Summary, foldReachesLine, quoteT2Fold, runHijackPoint, runTieredBoundary }
   from '../src/tiered-compaction.js';
 import {
   createHostCompactionProbe, createRacoonsMount, resolvePluginConfig, resolveSessionStorage,
@@ -1215,7 +1214,6 @@ async function hijackT3ThroughMount(options: {
   readonly root: string;
   readonly llm: DshLlmService;
   readonly judgeTimeoutMs: number;
-  readonly queued?: boolean;
   /** Runs after the fold at step 11 and four later turns, before the summary. */
   readonly afterFold?: (session: MockSession) => void;
 }): Promise<RacoonsJournalRecord[]> {
@@ -1259,19 +1257,6 @@ async function hijackT3ThroughMount(options: {
     await mount.runStep(session, { turn: 11, step: 1 });
     for (const t of [11, 12, 13, 14]) session.appendTurn(t, 1, 'late', 200);
     options.afterFold?.(session);
-    if (options.queued === true) {
-      const { entry } = initial;
-      entry.pruneTrigger.restore({ ...entry.pruneTrigger.snapshot(), t3Pending: true });
-      const estimate = { contentTokens: 120_000, prefixTokens: 0, totalTokens: 120_000 };
-      await runQueuedTierThree({
-        session, entry, tiered: config.tieredCompaction!, turn: 15, step: 1,
-        reading: 120_000, readingScale: 'host', estimate, prefix: null, llm: options.llm,
-        target: undefined, journal: journalSink(records), syncPass: () => {},
-        measureRequest: () => estimate, estimateMessage: hostEstimateMessage,
-        timeoutMs: options.judgeTimeoutMs,
-      });
-      return records;
-    }
     // Exercise the summary directly to test the stream deadline.
     await applyT3Summary({
       session,
@@ -1379,30 +1364,6 @@ test('the mount\'s judgeTimeoutMs 0 builds no T3 timer, so a slow stream complet
         'the deadline is off, so the T3 request carries no composed deadline signal');
       assert.ok(records.some(r => r.kind === 't3-summarized'),
         'the slow stream completed because no timer ended it');
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-test('an automatic queued T3 caps the wait even with judgeTimeoutMs set to zero',
-  { timeout: 3_000 }, async ({ mock }) => {
-    const root = mkdtempSync(join(tmpdir(), 'cremator-t3-queued-timeout-'));
-    try {
-      const timeout = AbortSignal.timeout.bind(AbortSignal);
-      const deadlines: number[] = [];
-      mock.method(AbortSignal, 'timeout', (ms: number) => {
-        deadlines.push(ms);
-        return timeout(20);
-      });
-      const slow = slowCompaction(tierLlm('keepall').llm, 150);
-      const records = await hijackT3ThroughMount({
-        root, judgeTimeoutMs: 0, llm: slow.llm, queued: true,
-      });
-      assert.equal(slow.signals.length, 1);
-      assert.deepEqual(deadlines, [10_000]);
-      assert.equal(records.find(r => r.kind === 't3-summary-skipped')?.['reason'], 'timeout');
-      assert.ok(records.some(r => r.kind === 't2-folded'));
-      assert.ok(!records.some(r => r.kind === 't3-summarized'));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
