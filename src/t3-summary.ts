@@ -25,6 +25,7 @@ export interface T3SummarySession extends PrefixToolHistorySession {
 
 export interface T3ForkRequest extends Record<string, unknown> {
   readonly messages: readonly Record<string, unknown>[];
+  readonly maxTokens?: number;
   readonly tools?: readonly ToolDefinitionLike[];
   readonly toolHistory?: ToolHistoryShape;
   readonly sessionId?: string;
@@ -98,6 +99,7 @@ export function buildT3ForkRequest(
   prefixSeqs: readonly number[],
   part: number,
   signal?: AbortSignal,
+  summaryBudget?: number,
 ): T3ForkRequestBuild {
   const header = session.requestHeader?.();
   if (!header) return { ok: false, reason: 'no-header' };
@@ -126,13 +128,22 @@ export function buildT3ForkRequest(
   const tools = Array.isArray(header.tools) ? header.tools : undefined;
   const toolHistory = prefixToolHistory(session, prefixSeqs);
 
+  const instruction = summaryBudget === undefined ? summaryInstruction(part)
+    : `${summaryInstruction(part)} Keep the checkpoint within ${summaryBudget} tokens. `
+      + 'Prioritize active decisions, progress, open work, and the evidence and recall IDs needed to resume. '
+      + 'User messages and retained evidence are copied separately; avoid duplicating them.';
   const promptMsg: Record<string, unknown> = {
     role: 'user',
-    content: [{ type: 'text', text: summaryInstruction(part) }],
+    content: [{ type: 'text', text: instruction }],
   };
+  const inheritedLimit = header.config?.['maxTokens'];
+  const maxTokens = summaryBudget === undefined ? undefined
+    : typeof inheritedLimit === 'number' && Number.isSafeInteger(inheritedLimit) && inheritedLimit > 0
+      ? Math.min(inheritedLimit, summaryBudget) : summaryBudget;
 
   const options: T3ForkRequest = {
     ...(header.config ?? {}),
+    ...(maxTokens === undefined ? {} : { maxTokens }),
     messages: [...prefixMessages, promptMsg],
     ...(tools !== undefined ? { tools } : {}),
     ...(toolHistory !== undefined ? { toolHistory } : {}),

@@ -5,10 +5,20 @@ import { dirname, join } from 'node:path';
 import { DEFAULT_TIERED_COMPACTION, tierLineFromShare } from '@cremator/core';
 import type { TieredCompactionConfig, TriggerPolicyOverrides } from '@cremator/core';
 import { resolveSessionStorage } from './storage.js';
+import { MAX_ASK_DEADLINE_MS } from './llm-ask.js';
+
+export const EARLY_T3_START_RATIO = 0.78;
+
+export interface EarlyT3Options {
+  readonly mode: 'off' | 'background' | 'serial';
+  readonly targetRatio?: number;
+  readonly serialTimeoutMs?: number;
+}
 
 export const SESSION_POLICY_FILE = 'policy.json';
 
 export interface SessionPolicy {
+  readonly tierThreeEarly?: EarlyT3Options;
   readonly enabled?: boolean;
   readonly t1TriggerRatio?: number;
   readonly pruneThresholdTokens?: number;
@@ -27,12 +37,15 @@ export const SESSION_POLICY_DEFAULTS = Object.freeze({
 });
 
 export interface SessionPolicyConfigView {
+  readonly tierThreeEarly?: EarlyT3Options | undefined;
+  readonly tierThreePrefetch?: boolean;
   readonly pruneThresholdTokens: number | null;
   readonly tieredCompaction: TieredCompactionConfig | null;
   readonly prunePrefetch?: boolean;
 }
 
 export interface SessionDefaults {
+  readonly tierThreeEarly?: EarlyT3Options;
   readonly enabled?: boolean;
   readonly t1TriggerRatio?: number;
   readonly t2PostPassRatio?: number;
@@ -44,6 +57,7 @@ export interface SessionDefaults {
 export const SESSION_DEFAULTS_CONFIG_KEY = 'sessionDefaults';
 
 export interface StoredSessionDefaults {
+  readonly tierThreeEarly?: EarlyT3Options;
   readonly enabled?: boolean;
   readonly t1Percent?: number;
   readonly t2Percent?: number;
@@ -75,6 +89,7 @@ export const EMPTY_MODEL_SETTINGS: ModelSettings = Object.freeze({
 });
 
 export interface EffectiveSessionPolicy {
+  readonly tierThreeEarly?: EarlyT3Options;
   readonly enabled: boolean;
   readonly t1TriggerRatio: number | null;
   readonly t1Tokens: number | null;
@@ -110,7 +125,7 @@ export class SessionPolicyFileUnreadable extends SessionPolicyError {
 
 const EMPTY_POLICY: SessionPolicy = Object.freeze({});
 const POLICY_KEYS = new Set(['enabled', 't1TriggerRatio', 'pruneThresholdTokens',
-  't2PostPassRatio', 'tierLineRatio', 'stopAutoTriggerNearCompaction', 'prunePrefetch']);
+  't2PostPassRatio', 'tierLineRatio', 'stopAutoTriggerNearCompaction', 'prunePrefetch', 'tierThreeEarly']);
 const RETIRED_POLICY_KEYS = new Set(['t2MinT1Count', 't3MinT2Count']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,6 +172,7 @@ export function validateSessionPolicy(value: unknown,
     tierLineRatio?: number;
     stopAutoTriggerNearCompaction?: boolean;
     prunePrefetch?: boolean;
+    tierThreeEarly?: EarlyT3Options;
   } = {};
   if ('enabled' in value) {
     if (typeof value['enabled'] !== 'boolean') {
@@ -205,7 +221,27 @@ export function validateSessionPolicy(value: unknown,
     }
     policy.prunePrefetch = value['prunePrefetch'];
   }
+  if ('tierThreeEarly' in value) policy.tierThreeEarly = parseEarlyT3Options(value.tierThreeEarly);
   return Object.freeze(policy);
+}
+
+export function parseEarlyT3Options(value: unknown): EarlyT3Options {
+  if (!isRecord(value) || (value.mode !== 'off' && value.mode !== 'background' && value.mode !== 'serial')) {
+    throw new SessionPolicyError('tierThreeEarly.mode must be off, background or serial');
+  }
+  const { mode, targetRatio, serialTimeoutMs } = value;
+  if (targetRatio !== undefined && (typeof targetRatio !== 'number' || !Number.isFinite(targetRatio)
+    || targetRatio <= 0 || targetRatio >= EARLY_T3_START_RATIO)) {
+    throw new SessionPolicyError('tierThreeEarly.targetRatio must be between 0 and 0.78');
+  }
+  if (serialTimeoutMs !== undefined && (typeof serialTimeoutMs !== 'number'
+    || !Number.isSafeInteger(serialTimeoutMs) || serialTimeoutMs < 1 || serialTimeoutMs > MAX_ASK_DEADLINE_MS)) {
+    throw new SessionPolicyError('tierThreeEarly.serialTimeoutMs must be a positive supported delay');
+  }
+  return Object.freeze({ mode,
+    ...(targetRatio === undefined ? {} : { targetRatio }),
+    ...(serialTimeoutMs === undefined ? {} : { serialTimeoutMs }),
+  });
 }
 
 function isLiveReference(value: unknown): value is { get(): unknown } {
@@ -238,6 +274,7 @@ export function readSessionDefaults(value: unknown,
     return EMPTY_SESSION_DEFAULTS;
   }
   const defaults: {
+    tierThreeEarly?: EarlyT3Options;
     enabled?: boolean;
     t1TriggerRatio?: number;
     t2PostPassRatio?: number;
@@ -270,6 +307,10 @@ export function readSessionDefaults(value: unknown,
     const percent = wholePercent(candidate);
     if (percent === null) onDropped?.(stored);
     else defaults[ratio] = percent / 100;
+  }
+  if (raw.tierThreeEarly !== undefined) {
+    try { defaults.tierThreeEarly = parseEarlyT3Options(raw.tierThreeEarly); }
+    catch { onDropped?.('tierThreeEarly'); }
   }
   return Object.freeze(defaults);
 }
@@ -437,6 +478,7 @@ export function settingsLayerOf(policy: SessionPolicy,
 export function sessionDefaultsFromEffective(
   effective: EffectiveSessionPolicy): StoredSessionDefaults {
   const defaults: {
+    tierThreeEarly?: EarlyT3Options;
     enabled: boolean;
     t1Percent?: number;
     t2Percent: number;
@@ -449,6 +491,7 @@ export function sessionDefaultsFromEffective(
     t3Percent: sliderPercent(effective.tierLineRatio),
     stopAutoTriggerNearCompaction: effective.stopAutoTriggerNearCompaction,
     prunePrefetch: effective.prunePrefetch,
+    ...(effective.tierThreeEarly === undefined ? {} : { tierThreeEarly: effective.tierThreeEarly }),
   };
   if (effective.t1TriggerRatio !== null) {
     defaults.t1Percent = sliderPercent(effective.t1TriggerRatio);
@@ -458,6 +501,7 @@ export function sessionDefaultsFromEffective(
 
 export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaults {
   const stored: {
+    tierThreeEarly?: EarlyT3Options;
     enabled?: boolean;
     t1Percent?: number;
     t2Percent?: number;
@@ -473,6 +517,7 @@ export function storedDefaultsOf(defaults: SessionDefaults): StoredSessionDefaul
     stored.stopAutoTriggerNearCompaction = defaults.stopAutoTriggerNearCompaction;
   }
   if (defaults.prunePrefetch !== undefined) stored.prunePrefetch = defaults.prunePrefetch;
+  if (defaults.tierThreeEarly !== undefined) stored.tierThreeEarly = defaults.tierThreeEarly;
   return Object.freeze(stored);
 }
 
@@ -489,6 +534,7 @@ export function sessionDefaultsResetWords(field: string): string {
   if (field === 'prunePrefetch') {
     return 'Reset the background in cremate switch to the default: the stored value is not true or false.';
   }
+  if (field === 'tierThreeEarly') return 'Reset early T3: the stored settings are invalid.';
   const label = field === 't1Percent' ? 'T1' : field === 't2Percent' ? 'T2' : 'T3';
   return `Reset ${label} to the default: the stored value is not a whole percent from 10 to 99.`;
 }
@@ -553,6 +599,7 @@ function ratioReset(field: string, value: unknown): PolicyReset {
 function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): SessionPolicy {
   if (!isRecord(parsed)) return EMPTY_POLICY;
   const policy: {
+    tierThreeEarly?: EarlyT3Options;
     enabled?: boolean;
     t1TriggerRatio?: number;
     pruneThresholdTokens?: number;
@@ -577,6 +624,12 @@ function salvageSessionPolicy(parsed: unknown, resets: PolicyReset[] = []): Sess
   } else if ('prunePrefetch' in parsed) {
     resets.push({ field: 'prunePrefetch',
       message: 'Reset the background in cremate switch to the default: the stored value is not true or false.' });
+  }
+  if ('tierThreeEarly' in parsed) {
+    try { policy.tierThreeEarly = parseEarlyT3Options(parsed.tierThreeEarly); }
+    catch (error) {
+      resets.push({ field: 'tierThreeEarly', message: String(error) });
+    }
   }
   const t1TriggerRatio = salvageRatio(parsed['t1TriggerRatio']);
   if (t1TriggerRatio !== null) policy.t1TriggerRatio = t1TriggerRatio;
@@ -764,6 +817,7 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
   config: SessionPolicyConfigView,
   defaults: SessionDefaults = EMPTY_SESSION_DEFAULTS,
   modelEntry: ModelSettingsEntry | null = null): EffectiveSessionPolicy {
+  const tierThreeEarly = policy.tierThreeEarly ?? defaults.tierThreeEarly ?? config.tierThreeEarly;
   const enabled = policy.enabled ?? modelEntry?.enabled
     ?? defaults.enabled ?? SESSION_POLICY_DEFAULTS.enabled;
   const t2PostPassRatio = policy.t2PostPassRatio
@@ -817,6 +871,7 @@ export function effectiveSessionPolicy(policy: SessionPolicy, windowTokens: numb
       ?? defaults.stopAutoTriggerNearCompaction
       ?? SESSION_POLICY_DEFAULTS.stopAutoTriggerNearCompaction,
     prunePrefetch: policy.prunePrefetch ?? defaults.prunePrefetch ?? config.prunePrefetch ?? false,
+    ...(tierThreeEarly === undefined ? {} : { tierThreeEarly }),
   });
 }
 

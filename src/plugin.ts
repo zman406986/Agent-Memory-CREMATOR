@@ -78,10 +78,11 @@ import { applyPrunePass } from './prune-apply.js';
 import { EMPTY_MODEL_SETTINGS, EMPTY_SESSION_DEFAULTS, MODEL_SETTINGS_CONFIG_KEY,
   SESSION_DEFAULTS_CONFIG_KEY, SessionPolicyStore, SessionPolicyUnavailable,
   boundarySettingsOf, isEmptySessionPolicy, modelEntryOf, readModelSettings,
-  readSessionDefaults, repairSessionDefaults, repairSessionPolicyForWindow, settingsLayerOf
+  readSessionDefaults, repairSessionDefaults, repairSessionPolicyForWindow, settingsLayerOf,
+  EARLY_T3_START_RATIO, parseEarlyT3Options,
   } from './session-policy.js';
 import { racoonsConfigSchema } from './config-schema.js';
-import type { ModelSettings, PolicyReset, SessionDefaults, SessionPolicy, StoredSessionDefaults }
+import type { EarlyT3Options, ModelSettings, PolicyReset, SessionDefaults, SessionPolicy, StoredSessionDefaults }
   from './session-policy.js';
 import {
   STORAGE_OPEN_ATTEMPTS, defaultStorageRoot, normalizeMountRoot, openLedger,
@@ -151,6 +152,14 @@ export interface RacoonsProtocolConfig {
   readonly enforcement?: RacoonsEnforcement;
 }
 
+interface EarlyT3Config {
+  readonly mode: 'background' | 'serial';
+  readonly targetRatio: number;
+  readonly serialTimeoutMs: number;
+}
+
+type EarlyT3Setting = EarlyT3Config | 'off' | null;
+
 export interface RacoonsPluginConfig {
   readonly capBytes?: number;
   readonly capHeadBytes?: number | null;
@@ -166,6 +175,7 @@ export interface RacoonsPluginConfig {
   readonly prunePrefetch?: boolean;
   readonly prunePrefetchRatio?: number;
   readonly tierThreePrefetch?: boolean;
+  readonly tierThreeEarly?: EarlyT3Options;
   readonly prunePrefetchWaitMs?: number;
   readonly minCutFreedBytes?: number;
   readonly anchors?: AnchorMode;
@@ -209,6 +219,7 @@ export interface ResolvedRacoonsConfig {
   readonly prunePrefetch: boolean;
   readonly prunePrefetchRatio: number;
   readonly tierThreePrefetch: boolean;
+  readonly tierThreeEarly: EarlyT3Options | undefined;
   readonly prunePrefetchWaitMs: number;
   readonly tieredCompaction: TieredCompactionConfig | null;
 }
@@ -879,6 +890,7 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
   const nativeCompactionBackstop = config.nativeCompactionBackstop ?? true;
   const necromancy = config.necromancy ?? true;
   const tierThreePrefetch = config.tierThreePrefetch ?? false;
+  const tierThreeEarly = readEarlyT3Options(config.tierThreeEarly);
   if (episodeNoNewPathSteps !== null && !isCount(episodeNoNewPathSteps)) {
     throw new Error('cremator: episodeNoNewPathSteps must be null or a non-negative safe integer');
   }
@@ -963,7 +975,7 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
     floorBytes, dedupeSupersededByReread, dedupeCallEcho,
     pruneAskGrammar, pruneAskScope, pruneAskTurns,
     prunePrefetch, prunePrefetchRatio, prunePrefetchWaitMs,
-    tierThreePrefetch,
+    tierThreePrefetch, tierThreeEarly,
     tieredCompaction,
   });
 }
@@ -1003,6 +1015,41 @@ export function createModelSettingsReader(raw: unknown,
       ? `${MODEL_SETTINGS_CONFIG_KEY} is not a set of fields; every per-model setting is ignored`
       : `modelSettings.${field} is not a setting; that field is dropped`);
   });
+}
+
+function readEarlyT3Options(raw: unknown): EarlyT3Options | undefined {
+  const value = isRecord(raw) && typeof raw.get === 'function' ? raw.get() : raw;
+  return value === undefined ? undefined : parseEarlyT3Options(value);
+}
+
+function resolveEarlyT3(value: EarlyT3Options | undefined): EarlyT3Setting {
+  if (value === undefined) return null;
+  const { mode, targetRatio = 17 / 30, serialTimeoutMs = 60_000 } = value;
+  return mode === 'off' ? 'off' : { mode, targetRatio, serialTimeoutMs };
+}
+
+function sameEarlyT3(left: EarlyT3Setting, right: EarlyT3Setting): boolean {
+  return left === right || (left !== null && right !== null && left !== 'off' && right !== 'off'
+    && left.mode === right.mode && left.targetRatio === right.targetRatio
+    && left.serialTimeoutMs === right.serialTimeoutMs);
+}
+
+function createEarlyT3Reader(raw: unknown, initial: EarlyT3Options | undefined,
+  warn: (message: string) => void): () => EarlyT3Options | undefined {
+  let current = initial;
+  let lastWarning: string | undefined;
+  return () => {
+    try {
+      const next = readEarlyT3Options(raw);
+      lastWarning = undefined;
+      current = next;
+    } catch (error) {
+      const warning = messageOf(error);
+      if (warning !== lastWarning) warn(warning);
+      lastWarning = warning;
+    }
+    return current;
+  };
 }
 
 export function warnConfigSpellings(raw: unknown, warn: (message: string) => void): void {
@@ -1496,6 +1543,7 @@ export function createRacoonsMount(options: {
   readonly hostToolResultPrunerOf?: (sessionId: string) => DshToolResultPruner | undefined;
   readonly readDefaults?: () => SessionDefaults;
   readonly readModelSettings?: () => ModelSettings;
+  readonly readEarlyT3?: () => EarlyT3Options | undefined;
   readonly subagentParentOf?: (sessionId: string) => string | null;
 }): RacoonsMount {
   const { storage } = options;
@@ -1503,6 +1551,7 @@ export function createRacoonsMount(options: {
   const clock: Clock = options.clock ?? { nowMs: () => Date.now() };
   const readDefaults = options.readDefaults ?? (() => EMPTY_SESSION_DEFAULTS);
   const readModelSettingsRecord = options.readModelSettings ?? (() => EMPTY_MODEL_SETTINGS);
+  const readEarlyT3 = options.readEarlyT3 ?? (() => config.tierThreeEarly);
   const subagentParentOf = options.subagentParentOf ?? ((): string | null => null);
   const emit = options.journal ?? (() => {});
   const journal = (kind: RacoonsJournalKind, fields: Record<string, unknown>): void => {
@@ -1623,6 +1672,15 @@ export function createRacoonsMount(options: {
     }
     return `${live.windowProvider}/${live.windowModel}`;
   }
+  function earlyT3ForSession(sessionId: string): EarlyT3Setting {
+    let overrides: EarlyT3Options | undefined;
+    if (storage.root !== undefined) {
+      const parentId = readModelSettingsRecord().subagentsInheritParent ? subagentParentOf(sessionId) : null;
+      try { overrides = readSessionPolicy(parentId ?? sessionId).tierThreeEarly; }
+      catch { /* The regular policy reader reports unreadable session settings. */ }
+    }
+    return resolveEarlyT3(overrides ?? readDefaults().tierThreeEarly ?? readEarlyT3());
+  }
   function applyBoundaryPolicy(entry: RacoonsSessionEntry): void {
     revalidateRestoredBaseline(entry);
     const record = readModelSettingsRecord();
@@ -1687,6 +1745,7 @@ export function createRacoonsMount(options: {
     readonly replaceGeneration: number | undefined;
     readonly reading: number;
     readonly threshold: number;
+    readonly early: EarlyT3Config | null;
     prepared?: PreparedT3Summary | null;
   }>();
   function cancelTierThreePrefetch(sessionId: string): void {
@@ -3820,33 +3879,68 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
 
   async function advanceTierThreePrefetch(input: RunTierThreeInput,
     point: Extract<HostCompactionPoint, { found: true }>,
+    early: EarlyT3Config | null,
     probeHostCount: (fallbackReading: number) => Promise<HostCompactionPoint>,
-  ): Promise<{ deferred: boolean; estimate: ContentEstimate | null; hostReading?: number | null }> {
+  ): Promise<{ deferred: boolean; estimate: ContentEstimate | null; hostReading?: number | null;
+    landingReading?: number }> {
     const { session, entry, turn, step, reading } = input;
     const sessionId = entry.sessionId;
     const threshold = point.thresholdTokens;
-    if (closing || input.signal?.aborted || hostCompactionLockOf(session) !== null) {
+    if (closing || input.signal?.aborted || hostCompactionLockOf(session) !== null
+      || !sameEarlyT3(earlyT3ForSession(sessionId), early)) {
       cancelTierThreePrefetch(sessionId);
       return { deferred: false, estimate: null };
     }
     const generation = entry.compactionGeneration;
     const replaceGeneration = session.surface?.replaceGeneration;
-    const startAt = Math.ceil(threshold * 0.78);
+    const startAt = Math.ceil(threshold * EARLY_T3_START_RATIO);
     const due = reading >= threshold;
     let pending = tierThreePrefetches.get(sessionId);
     if (pending !== undefined && (pending.generation !== generation
       || pending.replaceGeneration !== replaceGeneration || pending.threshold !== threshold
-      || reading < startAt)) {
+      || !sameEarlyT3(pending.early, early) || reading < startAt)) {
       cancelTierThreePrefetch(sessionId);
       pending = undefined;
     }
-    if (reading < startAt) return { deferred: false, estimate: null };
+    if (reading < startAt) return { deferred: early !== null, estimate: null };
 
     const minimumSaving = Math.ceil(threshold * 0.05);
-    const targetReading = Math.floor(threshold * 0.75);
+    const targetReading = Math.floor(threshold * (early?.targetRatio ?? 0.75));
     // At the native point, a smaller reduction can still provide useful headroom.
     const landingReading = due ? Math.floor(threshold * 0.90) : targetReading;
     const requiredSaving = Math.max(minimumSaving, reading - landingReading);
+    if (!due && (pending === undefined || (pending.prepared === null
+      && reading >= pending.reading + minimumSaving))) {
+      const controller = new AbortController();
+      const attempt: NonNullable<typeof pending> = {
+        controller, generation, replaceGeneration, reading, threshold, early,
+      };
+      tierThreePrefetches.set(sessionId, attempt);
+      pending = attempt;
+      const serial = early?.mode === 'serial';
+      const deadline = serial ? early.serialTimeoutMs : DEFAULT_ASK_TIMEOUT_MS;
+      const signal = serial && input.signal !== undefined
+        ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
+      journal('tier-hijack', { sessionId, turn, step, tier: 't3', source: 'host',
+        decision: 'prepare-t3', reason: 'prefetch-near-host-point', reading, threshold, targetReading,
+        ...(early === null ? {} : { mode: early.mode }) });
+      const preparing = prepareT3Summary({
+        ...input, signal, timeoutMs: Math.min(config.judgeTimeoutMs || deadline, deadline),
+      }, requiredSaving).then(prepared => {
+        attempt.prepared = prepared;
+      }).catch(error => {
+        attempt.prepared = null;
+        if (!signal.aborted) journal('prune-error', { sessionId, turn, step, message: messageOf(error) });
+      });
+      if (serial) {
+        await preparing;
+        if (signal.aborted || tierThreePrefetches.get(sessionId) !== attempt
+          || hostCompactionLockOf(session) !== null || !sameEarlyT3(earlyT3ForSession(sessionId), early)) {
+          if (tierThreePrefetches.get(sessionId) === attempt) cancelTierThreePrefetch(sessionId);
+          return { deferred: true, estimate: null };
+        }
+      }
+    }
     if (pending?.prepared != null) {
       const pass = reservePass(entry);
       if (pass === null) return { deferred: true, estimate: null };
@@ -3856,7 +3950,8 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         const outcome = await applyPrefetchedTierThree(input, prepared, threshold, requiredSaving, probeHostCount);
         if (outcome !== null) {
           cancelTierThreePrefetch(sessionId);
-          return { deferred: false, estimate: outcome.estimate, hostReading: outcome.hostCount.hostCount };
+          return { deferred: false, estimate: outcome.estimate,
+            hostReading: outcome.hostCount.hostCount, landingReading };
         }
       } finally {
         releasePass(entry, pass);
@@ -3867,25 +3962,6 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     if (due) {
       cancelTierThreePrefetch(sessionId);
       return { deferred: false, estimate: null };
-    }
-    if (pending === undefined || (pending.prepared === null && reading >= pending.reading + minimumSaving)) {
-      const controller = new AbortController();
-      const attempt: NonNullable<typeof pending> = { controller, generation, replaceGeneration, reading, threshold };
-      tierThreePrefetches.set(sessionId, attempt);
-      journal('tier-hijack', { sessionId, turn, step, tier: 't3', source: 'host',
-        decision: 'prepare-t3', reason: 'prefetch-near-host-point', reading, threshold, targetReading });
-      void prepareT3Summary({
-        ...input,
-        signal: controller.signal,
-        timeoutMs: Math.min(config.judgeTimeoutMs || DEFAULT_ASK_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS),
-      }, requiredSaving).then(prepared => {
-        attempt.prepared = prepared;
-      }).catch(error => {
-        attempt.prepared = null;
-        if (!controller.signal.aborted) {
-          journal('prune-error', { sessionId, turn, step, message: messageOf(error) });
-        }
-      });
     }
     return { deferred: true, estimate: null };
   }
@@ -4277,9 +4353,14 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         commandId: pendingCommand.commandId, busy: true });
     }
     let backgroundT3Deferred = false;
-    if (manualRequested || cremateMessageId !== undefined) cancelTierThreePrefetch(entry.sessionId);
+    const earlySetting = earlyT3ForSession(entry.sessionId);
+    const early = earlySetting === 'off' ? null : earlySetting;
+    const prefetchT3 = early !== null || (earlySetting === null && config.tierThreePrefetch);
+    if (!prefetchT3 || manualRequested || cremateMessageId !== undefined) {
+      cancelTierThreePrefetch(entry.sessionId);
+    }
     const backgroundHostCompaction = options.hostCompaction;
-    if (config.tierThreePrefetch && config.tieredCompaction !== null
+    if (prefetchT3 && config.tieredCompaction !== null
       && options.llm !== undefined && backgroundHostCompaction !== undefined
       && hijackGateOff === null && hostCompactionLockOf(session) === null) {
       try {
@@ -4290,14 +4371,15 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         if (probe.found && probe.source === 'host') {
           const background = await advanceTierThreePrefetch({
             session, entry, tiered: config.tieredCompaction,
+            ...(early === null ? {} : { preserveHistory: true, barBytes: config.barBytes }),
             turn: ordinals.turn, step: ordinals.step,
             reading: probe.reading, readingScale: 'host', estimate, prefix,
             llm: options.llm, target: targets.get(entry.sessionId), journal, syncPass, measureRequest,
             ...(options.estimateMessage === undefined ? {} : { estimateMessage: options.estimateMessage }),
             ...(options.flush === undefined ? {} : { flush: options.flush }),
             ...(signal === undefined ? {} : { signal }),
-          }, probe, reading => backgroundHostCompaction(session, { reading, windowTokens: probe.windowTokens }, signal));
-          backgroundT3Deferred = background.deferred;
+          }, probe, early, reading => backgroundHostCompaction(session, { reading, windowTokens: probe.windowTokens }, signal));
+          backgroundT3Deferred = background.deferred || early !== null;
           if (background.estimate !== null) {
             cancelPrefetch(entry, 'compaction-spliced');
             spendFoldedHandoff(entry.sessionId, targets.get(entry.sessionId));
@@ -4306,7 +4388,11 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
             hijackGateOff = 'step-already-spliced';
             const after = background.hostReading ?? null;
             journal('tier-hijack', { sessionId: entry.sessionId, ...ordinals, tier: 't3',
-              decision: 'post-prefetch-probe', reading: after, threshold: probe.thresholdTokens });
+              decision: 'post-prefetch-probe', reading: after, threshold: probe.thresholdTokens,
+              ...(early === null ? {} : { targetReading: background.landingReading,
+                targetMet: after !== null && background.landingReading !== undefined
+                  && after <= background.landingReading }),
+            });
             duePoint = after !== null && after >= probe.thresholdTokens ? { ...probe, reading: after } : null;
           }
         }
@@ -4331,6 +4417,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               session,
               entry,
               tiered: config.tieredCompaction,
+              ...(early === null ? {} : { preserveHistory: true, barBytes: config.barBytes }),
               turn: ordinals.turn,
               step: ordinals.step,
               reading: measured,
@@ -4515,6 +4602,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               session,
               entry,
               tiered: config.tieredCompaction,
+              ...(early === null ? {} : { preserveHistory: true }),
               barBytes: config.barBytes,
               turn: ordinals.turn,
               step: ordinals.step,
@@ -5582,6 +5670,38 @@ function compactionServiceOf(ctx: DshMountContext, agent: unknown,
   return ctx.get?.(name);
 }
 
+function hostCompactionInputs(
+  header: ReturnType<NonNullable<DshMountSession['requestHeader']>>,
+  storedDefaultMaxTokensOf?: (provider: string, model: string) => number | null) {
+  const config = isRecord(header?.config) ? header.config : {};
+  const route = header === undefined ? null : providerModelOfHeader(config, header);
+  const maxTokens = config['maxTokens'];
+  const reserved = typeof maxTokens === 'number' ? maxTokens : route === null
+    ? 0 : storedDefaultMaxTokensOf?.(route.provider, route.model) ?? 0;
+  return { route, reserved };
+}
+
+function scopedCompaction(ctx: DshMountContext, sessionId: string,
+  route: ReturnType<typeof providerModelOfHeader>, seenAgents: ReadonlyMap<string, unknown>) {
+  const compactor = compactionServiceOf(ctx, liveAgentOf(ctx, seenAgents, sessionId), 'compaction');
+  const policy = isRecord(compactor) ? hostCompactionPolicyOf(compactor['config'],
+    route?.provider ?? '', route?.model ?? '') : null;
+  return { compactor, policy };
+}
+
+export function previewHostPoint(ctx: DshMountContext, sessionId: string, windowTokens: number,
+  storedDefaultMaxTokensOf: (provider: string, model: string) => number | null,
+  seenAgents: ReadonlyMap<string, unknown>, live?: DshMountSession | null): number | null {
+  try {
+    const session = live ?? ctx.sessions?.list?.().find(candidate => candidate.id === sessionId);
+    const { route, reserved } = hostCompactionInputs(session?.requestHeader?.(), storedDefaultMaxTokensOf);
+    const { policy } = scopedCompaction(ctx, sessionId, route, seenAgents);
+    return hostPointOf({ windowTokens, reservedCompletionTokens: reserved, ...policy });
+  } catch {
+    return null;
+  }
+}
+
 export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmService | undefined,
   storedWindowOf?: (provider: string, model: string) => number | null,
   storedDefaultMaxTokensOf?: (provider: string, model: string) => number | null,
@@ -5593,14 +5713,11 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
     let reserved = 0;
     try {
       const header = session.requestHeader?.();
-      const config = isRecord(header?.config) ? header.config : {};
-      const route = header === undefined ? null : providerModelOfHeader(config, header);
-      const maxTokens = config['maxTokens'];
-      reserved = typeof maxTokens === 'number' ? maxTokens : route === null
-        ? 0 : storedDefaultMaxTokensOf?.(route.provider, route.model) ?? 0;
+      const inputs = hostCompactionInputs(header, storedDefaultMaxTokensOf);
+      const { route } = inputs;
+      reserved = inputs.reserved;
       const meter = ctx.get?.('tokenMeter');
-      const agent = liveAgentOf(ctx, seenAgents, session.id);
-      const compactor = compactionServiceOf(ctx, agent, 'compaction');
+      const { compactor, policy } = scopedCompaction(ctx, session.id, route, seenAgents);
       if (meter === undefined || !isRecord(meter) || typeof meter['measure'] !== 'function') {
         reason = 'no-host-meter';
       } else if (compactor === undefined || !isRecord(compactor)
@@ -5619,13 +5736,10 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
           if (windowTokens === null) {
             return { found: false, reason: 'host-window-unknown' };
           }
-          const policy = hostCompactionPolicyOf(compactor['config'], provider, model);
           if (policy === null) {
             reason = 'no-host-threshold-config';
           } else {
-            const threshold = hostPointOf({ windowTokens,
-              reservedCompletionTokens: reserved, ratio: policy.ratio,
-              headroomTokens: policy.headroomTokens });
+            const threshold = hostPointOf({ windowTokens, reservedCompletionTokens: reserved, ...policy });
             if (threshold === null) {
               reason = 'host-threshold-unreachable';
             } else {
@@ -6083,6 +6197,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         }));
       };
       const config = resolvePluginConfig(hostConfig);
+      const readEarlyT3 = createEarlyT3Reader(hostConfig.tierThreeEarly, config.tierThreeEarly, warn);
       const storage = resolveStorage(options.storage, config.crematorStorageRoot);
       const journalSink = options.journal
         ?? (storage.root === undefined ? undefined : createSessionJournalSink(storage.root));
@@ -6165,6 +6280,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         mount = createRacoonsMount({ config, storage, clock: { nowMs },
           readDefaults,
           readModelSettings: readModelSettingsRecord,
+          readEarlyT3,
           subagentParentOf: (sessionId: string): string | null =>
             subagentParents.get(sessionId) ?? null,
           ...llm === undefined ? {} : { llm },
@@ -6210,10 +6326,15 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
                   pruneThresholdTokens: wiringConfig.pruneThresholdTokens,
                   tieredCompaction: wiringConfig.tieredCompaction,
                   prunePrefetch: wiringConfig.prunePrefetch,
+                  tierThreePrefetch: wiringConfig.tierThreePrefetch,
+                  get tierThreeEarly() { return readEarlyT3(); },
                 },
                 resolveWindowTokens:
                   createExistingSessionWindowResolver(ctx, llm, mount.modelWindows,
                     (provider, model) => mount.storedWindowOf(provider, model)),
+                resolveHostPoint: (sessionId, windowTokens) => previewHostPoint(ctx, sessionId, windowTokens,
+                  (provider, model) => mount.storedCompletionDefaultOf(provider, model), seenAgents,
+                  mount.sessions.get(sessionId)?.host),
                 readPolicy: sessionId => mount.readSessionPolicy(sessionId),
                 readPolicyForWindow: (sessionId, windowTokens) =>
                   mount.readSessionPolicyForWindow(sessionId, windowTokens),
@@ -6309,6 +6430,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           nativeCompactionBackstop: config.nativeCompactionBackstop,
           necromancy: config.necromancy,
           tierThreePrefetch: config.tierThreePrefetch,
+          ...(config.tierThreeEarly === undefined ? {} : { tierThreeEarly: config.tierThreeEarly }),
           ...(config.tieredCompaction === null ? {} : { tieredCompaction: config.tieredCompaction }),
         });
         mount.emitJournal(mountedLine.kind, { ...mountedLine });

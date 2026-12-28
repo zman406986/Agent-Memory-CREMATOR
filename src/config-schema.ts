@@ -9,4 +9,7 @@ export const racoonsConfigSchema = Schema.object({
     .description('Per-model trigger settings: differentiateModels, subagentsInheritParent,'
       + ' and models keyed provider/model, each with enabled and t1Percent or t1Tokens')
     .volatile(),
+  tierThreeEarly: Schema.any()
+    .description('Early T3: mode (off, background or serial), targetRatio, serialTimeoutMs')
+    .volatile(),
 });

@@ -16,6 +16,7 @@ export interface CutNode {
 export interface CutInput {
   readonly nodes: readonly CutNode[];
   readonly keepReasoningTurns: number;
+  readonly includePriorSummaries?: boolean;
 }
 
 export type CutResult =
@@ -67,7 +68,7 @@ export function planEarlyCompactCut(input: CutInput): CutResult {
   const firstCompactableIdx = nodes[0]?.type === 'system/message' ? 1 : 0;
 
   let startIdx = firstCompactableIdx;
-  while (startIdx < nodes.length && nodes[startIdx]?.isPriorSummary === true) {
+  while (!input.includePriorSummaries && nodes[startIdx]?.isPriorSummary === true) {
     startIdx += 1;
   }
 

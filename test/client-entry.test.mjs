@@ -109,7 +109,7 @@ function panelView(overrides = {}) {
 }
 
 function panelDraft(overrides = {}) {
-  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, prefetch: false, ...overrides };
+  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, prefetch: false, tierThreeEarly: null, ...overrides };
 }
 
 async function loadCounterPlugin(query, React, extra) {
@@ -7947,7 +7947,8 @@ test('the popover shows no per-model controls', { timeout: 10_000 }, async () =>
     for (const control of PER_MODEL_CONTROLS) {
       assert.equal(texts.includes(control), false, 'no ' + control + ' row');
     }
-    assert.equal(findNode(tree, (node) => node.type === 'select'), null,
+    assert.equal(findNode(tree, (node) => node.type === 'select'
+      && node.props['aria-label'] !== '提前 T3 运行方式'), null,
       'no model dropdown anywhere in the popover');
     assert.equal(findNode(tree, (node) =>
       node.type === 'input' && node.props.type === 'number'), null,
@@ -7958,6 +7959,192 @@ test('the popover shows no per-model controls', { timeout: 10_000 }, async () =>
     assert.ok(findRange(tree, 'T1 auto cremate every new >'), 'the session T1 row stays');
   } finally {
     delete globalThis.window;
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('early T3 releases the default write when the session changes during save', async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.window = { __ModuleLoader__: { load() {} } };
+  const pending = deferred();
+  const promoted = [];
+  const response = () => okJson(policyPayload({
+    windowTokens: 250000, trigger: { hostPointTokens: 150000, hostPointSource: 'documented-defaults' },
+    effective: { ...policyPayload().effective, tierThreeEarly: { mode: 'serial', targetRatio: 0.557 } },
+  }));
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'PUT') {
+        if (JSON.parse(init.body).tierThreeEarly) return pending.promise;
+        promoted.push(new URL(url, 'http://localhost').searchParams.get('session'));
+      }
+      return response();
+    };
+    const hooks = hookHarness();
+    const component = await loadCounterPlugin('?early-switch', hooks.React);
+    hooks.seed(1, true);
+    hooks.seed(2, { left: 10, bottom: 10 });
+    const render = session => hooks.render(component, session);
+    const save = tree => findButton(tree, 'Save current settings as all sessions default');
+    render('A');
+    await flush();
+    const a = render('A');
+    assert.ok(treeTexts(a).includes('55.7% (84k)'));
+    assert.ok(treeTitles(a).some(title => title.includes('83,550 tokens')));
+    findNode(a, node => node.props['aria-label'] === '提前 T3 运行方式').props.onChange({ target: { value: 'background' } });
+    await flush();
+    save(render('A')).props.onClick();
+    render('B');
+    await flush();
+    pending.resolve(response());
+    await flush();
+    assert.deepEqual(promoted, []);
+    const b = save(render('B'));
+    assert.ok(!b.props.disabled);
+    b.props.onClick();
+    await flush();
+    assert.deepEqual(promoted, ['B']);
+  } finally {
+    delete globalThis.window;
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('early T3 retries a refused mode before promoting a concurrent slider draft', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedClearTimeout = globalThis.clearTimeout;
+  const timers = [];
+  const puts = [];
+  const pending = deferred();
+  globalThis.window = {
+    __ModuleLoader__: { load() {} },
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout(id) { if (id) timers[id - 1] = null; },
+  };
+  globalThis.clearTimeout = globalThis.window.clearTimeout;
+  try {
+    const refusal = { ok: false, json: async () => ({ error: 'mock refusal' }) };
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'PUT') {
+        puts.push(JSON.parse(init.body));
+        return puts.length === 1 ? pending.promise : refusal;
+      }
+      return okJson(policyPayload({ effective: { ...policyPayload().effective, tierThreeEarly: { mode: 'background' } } }));
+    };
+    const hooks = hookHarness();
+    const component = await loadCounterPlugin('?early-refusal', hooks.React);
+    hooks.seed(1, true);
+    hooks.seed(2, { left: 10, bottom: 10 });
+    const render = () => hooks.render(component, 'refusal');
+    render();
+    await flush();
+    findNode(render(), node => node.props['aria-label'] === '提前 T3 运行方式').props.onChange({ target: { value: 'serial' } });
+    await flush();
+    for (const value of ['35', '25']) {
+      findRange(render(), 'T1 auto cremate every new >').props.onChange({ target: { value } });
+    }
+    pending.resolve(refusal);
+    await flush();
+    runLatestTimer(timers);
+    await flush();
+    findButton(render(), 'Save current settings as all sessions default').props.onClick();
+    await flush();
+    assert.ok(puts.length >= 2 && puts.every(body => body.tierThreeEarly?.mode === 'serial'), JSON.stringify(puts));
+  } finally {
+    delete globalThis.window;
+    globalThis.clearTimeout = savedClearTimeout;
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('the popover saves early T3 before promoting the session settings', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedClearTimeout = globalThis.clearTimeout;
+  const timers = [];
+  globalThis.window = {
+    __ModuleLoader__: { load() {} },
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout(id) { if (id) timers[id - 1] = null; },
+  };
+  globalThis.clearTimeout = globalThis.window.clearTimeout;
+  const puts = [];
+  let settings;
+  const response = () => policyPayload({ policy: settings ? { tierThreeEarly: settings } : {},
+    trigger: { hostPointTokens: 150000 },
+    effective: { ...policyPayload().effective, tierThreeEarly: settings || { mode: 'background' } } });
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(new URL(url, 'http://local.test').searchParams.get('session'), 'early-session');
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(init.body);
+        puts.push(body);
+        if (body.reset) settings = undefined;
+        else if (body.tierThreeEarly) settings = body.tierThreeEarly;
+      }
+      return okJson(response());
+    };
+    const hooks = hookHarness();
+    const component = await loadCounterPlugin('?early-t3-session', hooks.React);
+    hooks.seed(1, true);
+    hooks.seed(2, { left: 10, bottom: 10 });
+    const render = () => hooks.render(component, 'early-session');
+    render();
+    await flush();
+    const mode = tree => findNode(tree, node => node.props['aria-label'] === '提前 T3 运行方式');
+    const tree = render();
+    assert.equal(mode(tree).props.value, 'background');
+    const target = findNode(tree, node => node.props['aria-label'] === '目标水位（宿主压缩线的 %）');
+    assert.equal(target.props.type, 'range');
+    assert.equal(target.props.value, '56.7');
+    assert.ok(findNode(tree, node => node.props.title?.includes('85,000 tokens')));
+    mode(tree).props.onChange({ target: { value: 'serial' } });
+    findButton(tree, 'Save current settings as all sessions default').props.onClick();
+    await flush();
+    assert.deepEqual(puts, [{ tierThreeEarly: { mode: 'serial' } }, { saveAsDefault: true }]);
+    const serial = render();
+    assert.equal(mode(serial).props.value, 'serial');
+    const timeout = findNode(serial, node => node.props['aria-label'] === '最长等待（秒）');
+    timeout.props.onBlur({ currentTarget: { value: '2.5' } });
+    await flush();
+    assert.deepEqual(puts.at(-1), { tierThreeEarly: { mode: 'serial', serialTimeoutMs: 2500 } });
+    const originalSlider = findNode(render(), node => node.props.type === 'range');
+    const slider = findNode(render(), node => node.props['aria-label'] === target.props['aria-label']);
+    assert.deepEqual(slider.props.style, originalSlider.props.style);
+    slider.props.onChange({ target: { value: '60.5' } });
+    const edited = render();
+    assert.ok(findNode(edited, node => node.props.title?.includes('90,750 tokens')));
+    findButton(edited, 'Save current settings as all sessions default').props.onClick();
+    await flush();
+    assert.deepEqual(puts.slice(-2), [
+      { tierThreeEarly: { mode: 'serial', serialTimeoutMs: 2500, targetRatio: 0.605 } },
+      { saveAsDefault: true },
+    ]);
+    render();
+    await flush();
+    const targetSlider = () => findNode(render(), node => node.props['aria-label'] === target.props['aria-label']);
+    targetSlider().props.onChange({ target: { value: '64.5' } });
+    targetSlider().props.onChange({ target: { value: '65.5' } });
+    assert.equal(puts.length, 5);
+    runLatestTimer(timers);
+    await flush();
+    assert.deepEqual(puts.slice(5), [
+      { tierThreeEarly: { mode: 'serial', serialTimeoutMs: 2500, targetRatio: 0.655 } },
+    ]);
+    targetSlider().props.onChange({ target: { value: '66.5' } });
+    mode(render()).props.onChange({ target: { value: 'background' } });
+    await flush();
+    runLatestTimer(timers);
+    await flush();
+    assert.deepEqual(puts.slice(6), [
+      { tierThreeEarly: { mode: 'background', serialTimeoutMs: 2500, targetRatio: 0.665 } },
+    ]);
+    findButton(render(), 'Reset').props.onClick();
+    await flush();
+    assert.deepEqual(puts.at(-1), { reset: true });
+    assert.equal(mode(render()).props.value, 'background');
+  } finally {
+    delete globalThis.window;
+    globalThis.clearTimeout = savedClearTimeout;
     globalThis.fetch = savedFetch;
   }
 });
@@ -8037,8 +8224,8 @@ test('the config page writes the per-model record the popover wrote', { timeout:
       'the switch draws the record the read carried');
     assert.equal(checkboxIn(tree, MODEL_OVERRIDE)?.props.checked, false,
       'the override draws the record the read carried');
-    assert.equal(findNode(tree, (node) => node.type === 'select'), null,
-      'off: no dropdown yet');
+    assert.equal(findNode(tree, (node) => node.props['aria-label'] === 'Model'), null,
+      'off: no model dropdown yet');
     checkboxIn(tree, MODEL_SWITCH).props.onChange({ target: { checked: true } });
     assert.equal(puts.length, 0, 'the write waits in its debounce window');
     runLatestTimer(timers);
@@ -8055,7 +8242,7 @@ test('the config page writes the per-model record the popover wrote', { timeout:
     for (const control of PER_MODEL_CONTROLS) {
       assert.ok(on.includes(control), 'on: ' + control + ' is on the page');
     }
-    const select = findNode(hooks.render(page, pageProps), (node) => node.type === 'select');
+    const select = findNode(hooks.render(page, pageProps), (node) => node.props['aria-label'] === 'Model');
     assert.deepEqual(treeTexts(select), ['p/m', 'p/other'], 'the dropdown holds the models the route answered');
     select.props.onChange({ target: { value: 'p/other' } });
     checkboxIn(hooks.render(page, pageProps), 'Auto cremate for this model')
@@ -8073,6 +8260,61 @@ test('the config page writes the per-model record the popover wrote', { timeout:
     globalThis.fetch = savedFetch;
     globalThis.clearTimeout = savedClearTimeout;
     delete globalThis.window;
+  }
+});
+
+test('the config page edits early T3 fields independently', async () => {
+  const savedFetch = globalThis.fetch;
+  const loaded = [];
+  const hooks = pairHarness();
+  globalThis.window = { __ModuleLoader__: { load(entry) { loaded.push(entry); } } };
+  globalThis.fetch = async () => okJson(policyPayload());
+  try {
+    await import('../dist/client.js?early-t3-page');
+    const components = [];
+    loaded[0].factory(() => hooks.React).apply({ slots: {
+      inject(name, activate) { activate(); },
+      register(options, component) { components.push({ options, component }); return () => {}; },
+    } });
+    const page = components.find(entry => entry.options.name === 'plugins.row.config').component;
+    const writes = [];
+    const form = {
+      state: { status: 'ready', value: { tierThreePrefetch: true }, revision: 8 },
+      async mutate(ops, revision) { writes.push({ ops, revision }); return true; },
+    };
+    const control = label => findNode(hooks.render(page, { view: 'page', form }),
+      node => node.props['aria-label'] === label);
+    const mode = '提前 T3 运行方式';
+    const target = '目标水位（宿主压缩线的 %）';
+    const wait = '最长等待（秒）';
+    assert.equal(control(mode).props.value, 'legacy');
+    assert.equal(control(target), null);
+    control(mode).props.onChange({ target: { value: 'serial' } });
+    assert.deepEqual(writes.shift(), {
+      ops: [{ op: 'set', path: ['tierThreeEarly', 'mode'], value: 'serial' }], revision: 8,
+    });
+    form.state.value.tierThreeEarly = { mode: 'serial', serialTimeoutMs: 60_000 };
+    form.state.revision += 1;
+    assert.equal(control(target).props.defaultValue, '', 'the exact default stays implicit');
+    assert.equal(control(wait).props.defaultValue, 60);
+    control(target).props.onBlur({ currentTarget: { value: '78' } });
+    assert.equal(writes.length, 0);
+    control(target).props.onBlur({ currentTarget: { value: '60' } });
+    assert.deepEqual(writes.shift(), {
+      ops: [{ op: 'set', path: ['tierThreeEarly', 'targetRatio'], value: 0.6 }], revision: 9,
+    });
+    control(wait).props.onBlur({ currentTarget: { value: '2.5' } });
+    assert.deepEqual(writes.shift(), {
+      ops: [{ op: 'set', path: ['tierThreeEarly', 'serialTimeoutMs'], value: 2500 }], revision: 9,
+    });
+    control(mode).props.onChange({ target: { value: 'off' } });
+    assert.deepEqual(writes.shift(), {
+      ops: [{ op: 'set', path: ['tierThreeEarly', 'mode'], value: 'off' }], revision: 9,
+    });
+    await flush();
+  } finally {
+    delete globalThis.window;
+    globalThis.fetch = savedFetch;
   }
 });
 
@@ -8117,7 +8359,7 @@ test('the page keeps the empty-list sentence so the record stays findable', { ti
     const select = findNode(hooks.render(page, { view: 'page', form: {
       state: { status: 'ready', value: { sessionDefaults: {} }, revision: 1 },
       mutate: async () => true,
-    } }), (node) => node.type === 'select');
+    } }), (node) => node.props['aria-label'] === 'Model');
     assert.equal(select.props.disabled, true, 'the dropdown is disabled');
     assert.deepEqual(treeTexts(select), ['the host names no models'], 'its one row says why');
   } finally {
@@ -8602,4 +8844,3 @@ test('a poll of a smaller window moves the slider, names the reset once, and kee
     globalThis.clearTimeout = savedClearTimeout;
   }
 });
-

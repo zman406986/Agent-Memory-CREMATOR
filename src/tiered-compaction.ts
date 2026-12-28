@@ -1,6 +1,7 @@
 import type {
   ContentEstimate, RequestPrefix, SessionSnapshot, TierDecision, TieredCompactionConfig,
 } from '@cremator/core';
+import { wrapSummary } from '@cremator/core';
 import type { MountJournal } from './journal-kinds.js';
 import type {
   DshLlmService, DshMountSession, HostCompactionPoint, RacoonsSessionEntry,
@@ -8,7 +9,7 @@ import type {
 import { addCrematedSums, withTriggerScale, writePruneRound } from './prune-round-store.js';
 import type { T1KeptUnit } from './prune-round-store.js';
 import type { ResolvedRacoonsStorage } from './storage.js';
-import { foldTextOf, putTextOf, withPutTail } from './t2-fold.js';
+import { foldTextOf, protectedSummaryText, putTextOf, withPutTail } from './t2-fold.js';
 import type { FoldCounts } from './t2-fold.js';
 import { buildT3ForkRequest, runT3Summary } from './t3-summary.js';
 import type { T3SummarySession } from './t3-summary.js';
@@ -54,6 +55,8 @@ export interface ApplyT2FoldInput {
 export interface ApplyT3SummaryInput extends ApplyT2FoldInput {
   readonly llm: DshLlmService | undefined;
   readonly timeoutMs?: number;
+  readonly preserveHistory?: boolean;
+  readonly minimumSavedTokens?: number;
 }
 
 export interface RunTieredBoundaryInput {
@@ -113,6 +116,7 @@ export interface RunHijackPointInput {
   readonly timeoutMs?: number;
   readonly hijack: HijackPoint;
   readonly t1PassFinished?: boolean;
+  readonly preserveHistory?: boolean;
   readonly runForcedT1?: () => Promise<ForcedT1Outcome>;
   readonly manual?: { readonly label: string };
   readonly probeHostCount?: (fallbackReading: number) => Promise<HostCompactionPoint>;
@@ -431,6 +435,7 @@ export interface PreparedT3Summary {
   readonly generation: number;
   readonly replaceGeneration: number | undefined;
   readonly text: string;
+  readonly protectedText: string;
 }
 
 export async function prepareT3Summary(input: ApplyT3SummaryInput,
@@ -441,14 +446,45 @@ export async function prepareT3Summary(input: ApplyT3SummaryInput,
   const generation = entry.compactionGeneration;
   const replaceGeneration = session.surface?.replaceGeneration;
 
-  const cut = planTieredCut(session, tiered.keepReasoningTurns, entry.copyOriginBySeq);
-  if (!cut.ok) {
-    journal('t3-summary-skipped', { sessionId, turn, step, tier: 't3', reason: cut.reason });
+  const plan = planTieredCut(session, tiered.keepReasoningTurns, entry.copyOriginBySeq,
+    input.preserveHistory);
+  if (!plan.ok) {
+    journal('t3-summary-skipped', { sessionId, turn, step, tier: 't3', reason: plan.reason });
     return null;
   }
+  const cut = input.preserveHistory ? { ...plan, endSeq: plan.foldedSeqs.at(-1)!,
+    shadowedSeqs: plan.foldedSeqs, putSeqs: [] } : plan;
 
   const part = cut.priorSummaryCount + 1;
-  if (minimumSavedTokens !== undefined) {
+  let protectedText = '';
+  let summaryBudget: number | undefined;
+  if (input.preserveHistory) {
+    const text = protectedSummaryText(session, cut.foldedSeqs, entry.copyOriginBySeq,
+      keptNodeIdsOf(entry.keptUnits), input.barBytes);
+    if (text === null) {
+      journal('t3-summary-skipped', { sessionId, turn, step, tier: 't3', part,
+        reason: 'protected-history-unavailable' });
+      return null;
+    }
+    protectedText = text;
+    const fixedText = withPutTail(wrapSummary(part, '.'), text);
+    const quote = quoteTieredSpan({ session, turn, step, tier: 't3', part,
+      startSeq: cut.startSeq, endSeq: cut.endSeq, shadowedSeqs: cut.shadowedSeqs, capturedSurface,
+      replacementText: fixedText,
+      ...(input.estimateMessage === undefined ? {} : { estimateMessage: input.estimateMessage }),
+      ...(signal === undefined ? {} : { signal }),
+    });
+    summaryBudget = quote.ok ? quote.shadowedTokenCount - quote.replacementTokenCount
+      - (minimumSavedTokens ?? 1) : 0;
+    if (summaryBudget < 256) {
+      journal('t3-summary-skipped', { sessionId, turn, step, tier: 't3', part,
+        reason: 'insufficient-summary-budget', summaryBudget, minimumSavedTokens,
+        ...(quote.ok ? { shadowedTokenCount: quote.shadowedTokenCount,
+          replacementTokenCount: quote.replacementTokenCount } : {}),
+      });
+      return null;
+    }
+  } else if (minimumSavedTokens !== undefined) {
     let shadowedTokenCount = 0;
     for (const seq of cut.shadowedSeqs) {
       const event = session.eventAt?.(seq);
@@ -472,7 +508,7 @@ export async function prepareT3Summary(input: ApplyT3SummaryInput,
     return null;
   }
 
-  const built = buildT3ForkRequest(session as T3SummarySession, cut.prefixSeqs, part, signal);
+  const built = buildT3ForkRequest(session as T3SummarySession, cut.prefixSeqs, part, signal, summaryBudget);
   if (!built.ok) {
     journal('t3-summary-skipped', {
       sessionId,
@@ -511,13 +547,13 @@ export async function prepareT3Summary(input: ApplyT3SummaryInput,
     });
     return null;
   }
-  return { cut, capturedSurface, generation, replaceGeneration, text: result.text };
+  return { cut, capturedSurface, generation, replaceGeneration, text: result.text, protectedText };
 }
 
 async function commitT3Summary(input: ApplyT2FoldInput, prepared: PreparedT3Summary,
   minimumSavedTokens?: number): Promise<TieredApplyResult> {
   const { session, entry, turn, step, journal, estimateMessage, flush, signal } = input;
-  const { cut, capturedSurface, generation, replaceGeneration, text } = prepared;
+  const { cut, capturedSurface, generation, replaceGeneration, text, protectedText } = prepared;
   const sessionId = entry.sessionId;
   const part = cut.priorSummaryCount + 1;
   if (entry.compactionGeneration !== generation
@@ -543,7 +579,7 @@ async function commitT3Summary(input: ApplyT2FoldInput, prepared: PreparedT3Summ
     endSeq: cut.endSeq,
     shadowedSeqs: cut.shadowedSeqs,
     capturedSurface,
-    replacementText: withPutTail(text, putTextOf(session, cut.putSeqs)),
+    replacementText: withPutTail(withPutTail(text, protectedText), putTextOf(session, cut.putSeqs)),
     ...(minimumSavedTokens === undefined ? {} : { minimumSavedTokens }),
     ...(estimateMessage === undefined ? {} : { estimateMessage }),
     ...(flush === undefined ? {} : { flush: async () => { await flush(session); } }),
@@ -607,8 +643,9 @@ async function commitT3Summary(input: ApplyT2FoldInput, prepared: PreparedT3Summ
 }
 
 export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<TieredApplyResult> {
-  const prepared = await prepareT3Summary(input);
-  return prepared === null ? { applied: false } : commitT3Summary(input, prepared);
+  const minimumSavedTokens = input.preserveHistory ? input.minimumSavedTokens ?? 1 : undefined;
+  const prepared = await prepareT3Summary(input, minimumSavedTokens);
+  return prepared === null ? { applied: false } : commitT3Summary(input, prepared, minimumSavedTokens);
 }
 
 export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<TieredBoundaryOutcome> {
@@ -950,6 +987,12 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       session,
       entry,
       tiered,
+      ...(automatic && input.preserveHistory ? {
+        preserveHistory: true, barBytes: input.barBytes,
+        ...(readingScale === 'host' ? { minimumSavedTokens: Math.max(
+          Math.ceil(thresholdTokens * 0.05), reading - Math.floor(thresholdTokens * 0.90)),
+        } : {}),
+      } : {}),
       turn,
       step,
       llm,
@@ -1025,6 +1068,8 @@ export interface RunTierThreeInput {
   readonly session: DshMountSession;
   readonly entry: RacoonsSessionEntry;
   readonly tiered: TieredCompactionConfig;
+  readonly preserveHistory?: boolean;
+  readonly barBytes?: number;
   readonly turn: number;
   readonly step: number;
   readonly reading: number;
@@ -1080,6 +1125,7 @@ export async function runQueuedTierThree(input: RunTierThreeInput): Promise<Hija
     session,
     entry,
     tiered,
+    ...(input.preserveHistory ? { preserveHistory: true, barBytes: input.barBytes } : {}),
     turn,
     step,
     llm,

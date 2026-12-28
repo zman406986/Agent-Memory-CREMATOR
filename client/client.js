@@ -234,6 +234,8 @@
         tiered: tiered,
         enabled: effective.enabled !== false,
         prefetch: effective.prunePrefetch === true,
+        tierThreeEarly: effective.tierThreeEarly || null,
+        legacyTierThreePrefetch: payload.legacyTierThreePrefetch === true,
         t1: storedT1Percent !== null ? clampPercent(storedT1Percent, SLIDER_MAX)
           : t1BarPercent !== null ? t1BarPercent
             : percentOfRatio(effective.t1TriggerRatio, 25, SLIDER_MAX),
@@ -580,7 +582,8 @@
       if (base.differentiateModels === true) {
         if (keys.length === 0) {
           children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
-            h('select', { disabled: true, value: '', style: { font: 'inherit', fontSize: '11px' } },
+            h('select', { disabled: true, value: '', 'aria-label': 'Model',
+              style: { font: 'inherit', fontSize: '11px' } },
               h('option', { value: '' }, 'the host names no models'))));
           children.push(h('div', { key: 'nomodels', style: { margin: '4px 0 0', opacity: 0.8 } },
             'The host names no models; the record is edited in the file.'));
@@ -592,6 +595,7 @@
           children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
             h('select', {
               value: chosen,
+              'aria-label': 'Model',
               onChange: function (event) { onSelect(event.target.value); },
               style: { font: 'inherit', fontSize: '11px', maxWidth: '160px' }
             }, options)));
@@ -774,11 +778,12 @@
 
       function bodyFields(body) {
         if (!body) return [];
-        if (body.reset === true) return ['enabled', 't1', 't2', 't3', 'stopNear'];
+        if (body.reset === true) return ['enabled', 't1', 't2', 't3', 'stopNear', 'tierThreeEarly'];
         var keys = [];
         if (typeof body.enabled === 'boolean') keys.push('enabled');
         if (typeof body.stopAutoTriggerNearCompaction === 'boolean') keys.push('stopNear');
         if (typeof body.prunePrefetch === 'boolean') keys.push('prefetch');
+        if (body.tierThreeEarly) keys.push('tierThreeEarly');
         if (typeof body.t1TriggerRatio === 'number') keys.push('t1');
         if (typeof body.t2PostPassRatio === 'number') keys.push('t2');
         if (typeof body.tierLineRatio === 'number') keys.push('t3');
@@ -948,6 +953,7 @@
             if (typeof body.enabled === 'boolean') return true;
             continue;
           }
+          if (key === 'tierThreeEarly' && body.tierThreeEarly) return true;
           var ratio = key === 't1' ? body.t1TriggerRatio
             : key === 't2' ? body.t2PostPassRatio
               : key === 't3' ? body.tierLineRatio : undefined;
@@ -960,9 +966,10 @@
         var next = {
           enabled: view.enabled, t1: view.t1, t2: view.t2, t3: view.t3,
           stopNear: view.stopNear !== false,
-          prefetch: view.prefetch === true
+          prefetch: view.prefetch === true,
+          tierThreeEarly: view.tierThreeEarly
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (!queuedField(owner, key, barred)) continue;
@@ -978,9 +985,10 @@
         var next = {
           enabled: current.enabled, t1: current.t1, t2: current.t2, t3: current.t3,
           stopNear: current.stopNear,
-          prefetch: current.prefetch
+          prefetch: current.prefetch,
+          tierThreeEarly: current.tierThreeEarly
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
+        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (dragWaiting(entry.session, key)) continue;
@@ -1187,6 +1195,7 @@
             if (typeof body.prunePrefetch === 'boolean') value = body.prunePrefetch;
             continue;
           }
+          if (field === 'tierThreeEarly' && body.tierThreeEarly) value = body.tierThreeEarly;
           var ratio = field === 't1' ? body.t1TriggerRatio
             : field === 't2' ? body.t2PostPassRatio
               : field === 't3' ? body.tierLineRatio : undefined;
@@ -1234,6 +1243,14 @@
             include('t2', 't2PostPassRatio', nextDraft.t2 / 100);
           } else if (key === 't3' && policy && policy.tiered) {
             include('t3', 'tierLineRatio', nextDraft.t3 / 100);
+          } else if (key === 'tierThreeEarly' && nextDraft.tierThreeEarly) {
+            var early = nextDraft.tierThreeEarly;
+            var previous = projected(key);
+            if (!previous || early.mode !== previous.mode || early.targetRatio !== previous.targetRatio
+              || early.serialTimeoutMs !== previous.serialTimeoutMs) {
+              if (body === null) body = {};
+              body.tierThreeEarly = early;
+            }
           }
         }
         return body;
@@ -1251,6 +1268,7 @@
           if (typeof failed.stopAutoTriggerNearCompaction === 'boolean'
             && moved.indexOf('stopNear') < 0) keys.push('stopNear');
           if (typeof failed.prunePrefetch === 'boolean' && moved.indexOf('prefetch') < 0) keys.push('prefetch');
+          if (failed.tierThreeEarly && moved.indexOf('tierThreeEarly') < 0) keys.push('tierThreeEarly');
           if (typeof failed.t1TriggerRatio === 'number' && moved.indexOf('t1') < 0) keys.push('t1');
           if (typeof failed.t2PostPassRatio === 'number' && moved.indexOf('t2') < 0) keys.push('t2');
           if (typeof failed.tierLineRatio === 'number' && moved.indexOf('t3') < 0) keys.push('t3');
@@ -1292,7 +1310,7 @@
             var keys = windowKeys.current;
             windowKeys.current = [];
             windowSession.current = null;
-            var body = policyBody(Array.isArray(keys) ? keys : [], nextDraft);
+            var body = policyBody(Array.isArray(keys) ? keys : [], draftRef.current || nextDraft);
             if (body) {
               heldAdoption.current = null;
               persist(body);
@@ -1325,7 +1343,7 @@
           markFields(['enabled'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: !draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear, prefetch: draft.prefetch
+            stopNear: draft.stopNear, prefetch: draft.prefetch, tierThreeEarly: draft.tierThreeEarly
           };
           setDraft(next);
           var stored = projected('enabled');
@@ -1341,7 +1359,7 @@
           markFields(['stopNear'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: !draft.stopNear, prefetch: draft.prefetch
+            stopNear: !draft.stopNear, prefetch: draft.prefetch, tierThreeEarly: draft.tierThreeEarly
           };
           setDraft(next);
           var stored = projected('stopNear');
@@ -1358,7 +1376,7 @@
           markFields(['prefetch'], nextSeq(intentSeq, sessionId));
           var next = {
             enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear, prefetch: !draft.prefetch
+            stopNear: draft.stopNear, prefetch: !draft.prefetch, tierThreeEarly: draft.tierThreeEarly
           };
           setDraft(next);
           var stored = projected('prefetch');
@@ -1368,19 +1386,36 @@
         } catch (error) {  }
       }
 
+      function saveEarlyT3(ops) {
+        if (!draft || inheritedSettings) return Promise.resolve(false);
+        var current = draftRef.current || draft;
+        var saved = earlyT3AfterEdit(current.tierThreeEarly, ops[0]);
+        var intent = nextSeq(intentSeq, sessionId);
+        markFields(['tierThreeEarly'], intent);
+        var next = Object.assign({}, current, { tierThreeEarly: saved });
+        draftRef.current = next;
+        setDraft(next);
+        return new Promise(function (resolve) {
+          persist({ tierThreeEarly: saved }, intent, false, function (outcome) {
+            resolve(outcome === 'saved');
+          });
+        });
+      }
+
       function onSlider(key, event) {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
           var value = Number(event && event.target ? event.target.value : NaN);
           if (!isFinite(value)) return;
           var intent = nextSeq(intentSeq, sessionId);
-          var next = {
-            enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear, prefetch: draft.prefetch
-          };
-          next[key] = clampPercent(value, SLIDER_MAX);
+          var next = Object.assign({}, draftRef.current || draft);
+          if (key === 'tierThreeEarly') {
+            if (value <= 0 || value >= 78) return;
+            next.tierThreeEarly = Object.assign({}, next.tierThreeEarly, { targetRatio: value / 100 });
+          } else next[key] = clampPercent(value, SLIDER_MAX);
           var keys = [key];
           markFields(keys, intent);
+          draftRef.current = next;
           setDraft(next);
           scheduleSave(next, keys);
         } catch (error) {  }
@@ -1389,7 +1424,7 @@
       function onReset() {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
-          markFields(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'], nextSeq(intentSeq, sessionId));
+          markFields(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'], nextSeq(intentSeq, sessionId));
           cancelScheduledSave();
           persist({ reset: true });
         } catch (error) {  }
@@ -1685,6 +1720,7 @@
           if (!draft || typeof fetch !== 'function' || typeof sessionId !== 'string'
             || sessionId.length === 0) return;
           var waitingReset = cancelQueuedDefaultsReset();
+          var earlyDragged = dragWaiting(sessionId, 'tierThreeEarly');
           cancelScheduledSave();
           if (!waitingReset && defaultsWork && defaultsWork.busy) {
             setDefaultsWork({ busy: true, note: DEFAULTS_BUSY_NOTE });
@@ -1698,15 +1734,33 @@
           defaultsAttempt.current = attempt;
           setDefaultsWork({ busy: true, note: '' });
           armDefaultsWatchdog(attempt);
-          var pending = policyBody(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'],
-            draftRef.current || draft);
+          var fields = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
+          if (earlyDragged || refusedList().some(function (row) { return row.body && row.body.tierThreeEarly; })) {
+            fields.push('tierThreeEarly');
+          }
+          var pending = policyBody(fields, draftRef.current || draft);
+          var target = sessionId;
+          var earlyQueued = queuedField(target, 'tierThreeEarly');
+          function sendAfterEarlyT3() {
+            if (defaultsAttempt.current !== attempt) return;
+            if (sessionRef.current !== target) {
+              noteAttempt(attempt, { busy: false, note:
+                'Not saved as default: the session changed before its settings were saved.' }, false);
+              return;
+            }
+            if (earlyQueued && refusedList().some(function (row) { return row.body && row.body.tierThreeEarly; })) {
+              noteAttempt(attempt, { busy: false, note:
+                'Not saved as default: the early T3 settings were not saved.' }, false);
+            } else sendDefaults(attempt);
+          }
           if (!pending) {
-            sendDefaults(attempt);
+            if (earlyQueued) saveQueue.current.then(sendAfterEarlyT3);
+            else sendAfterEarlyT3();
             return;
           }
           persist(pending, undefined, undefined, function (outcome) {
             if (outcome === 'saved') {
-              sendDefaults(attempt);
+              sendAfterEarlyT3();
               return;
             }
             if (outcome === 'refused') {
@@ -1928,43 +1982,12 @@
             return h('div', {
               key: key,
               style: { margin: '8px 0 0' }
-            }, h('label', {
-              style: { display: 'block', cursor: 'pointer' }
-            }, h('div', {
-              style: {
-                display: 'flex',
-                alignItems: 'baseline',
-                flexWrap: 'wrap',
-                gap: '8px'
-              }
-            }, h('span', {
-              title: title,
-              style: { color: 'var(--dsw-alias-label-secondary, GrayText)' }
-            }, copy.prefix, storedMarker(policy.stored && policy.stored[key],
-              policy.storedPercent && policy.storedPercent[key])), h('span', {
-              title: title,
-              style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 }
-            }, valueText), h('span', {
-              title: title,
-              style: { color: 'var(--dsw-alias-label-secondary, GrayText)' }
-            }, copy.suffix)), h('input', {
-              type: 'range',
-              min: String(SLIDER_MIN),
-              max: String(SLIDER_MAX),
-              step: '1',
-              value: String(value),
-              'aria-label': copy.prefix,
-              disabled: inert,
-              'aria-disabled': inert ? 'true' : undefined,
-              onChange: function (event) { onSlider(key, event); },
-              style: {
-                width: '100%',
-                margin: '4px 0 0',
-                cursor: inert ? 'not-allowed' : 'pointer',
-                opacity: inert ? '0.6' : '1',
-                accentColor: 'var(--dsw-alias-label-primary, currentColor)'
-              }
-            })), h('div', {
+            }, popoverSlider(copy.prefix, valueText, copy.suffix, title, {
+              min: String(SLIDER_MIN), max: String(SLIDER_MAX), step: '1', value: String(value),
+              'aria-label': copy.prefix, disabled: inert,
+              onChange: function (event) { onSlider(key, event); }
+            }, storedMarker(policy.stored && policy.stored[key],
+              policy.storedPercent && policy.storedPercent[key])), h('div', {
               key: 'warning',
               role: 'note',
               hidden: !warning,
@@ -2148,6 +2171,13 @@
               style: { margin: '0 0 4px', color: 'var(--dsw-alias-label-secondary, GrayText)' }
             }, PREFETCH_NEEDS_AUTO) : null,
             h('div', { key: 'sliders' }, sliderRows),
+            policy.tiered ? earlyT3Settings({ tierThreeEarly: draft.tierThreeEarly,
+              tierThreePrefetch: policy.legacyTierThreePrefetch }, !inheritedSettings, saveEarlyT3,
+            function (work) { setSaveError(work.note); }, {
+              hostPointTokens: policy.hostPointTokens,
+              estimatedHostPoint: policy.hostPointSource === 'documented-defaults',
+              onTargetChange: function (event) { onSlider('tierThreeEarly', event); }
+            }) : null,
             (typeof policy.t1BarTokens === 'number' && isFinite(policy.t1BarTokens)
               && typeof policy.windowTokens === 'number' && isFinite(policy.windowTokens)
               && policy.t1BarTokens > policy.windowTokens) ? h('div', {
@@ -2290,6 +2320,8 @@
             zIndex: '2147483000',
             width: POPOVER_WIDTH + 'px',
             maxWidth: 'calc(100vw - 16px)',
+            maxHeight: 'calc(100vh - ' + ((position ? position.bottom : 0) + 8) + 'px)',
+            overflowY: 'auto',
             boxSizing: 'border-box',
             padding: '8px 10px',
             borderRadius: 'var(--dsw-radius-xl, 10px)',
@@ -2354,6 +2386,140 @@
       } catch (error) {
         return null;
       }
+    }
+
+    function earlyT3AfterEdit(settings, op) {
+      var next = Object.assign({}, settings);
+      var key = op.path[1];
+      if (op.op === 'set') next[key] = op.value; else delete next[key];
+      return next;
+    }
+
+    function popoverSlider(prefix, value, suffix, title, input, marker) {
+      var muted = { color: 'var(--dsw-alias-label-secondary, GrayText)' };
+      return h('label', { style: { display: 'block', cursor: 'pointer' } },
+        h('div', { style: { display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px' } },
+          h('span', { title: title, style: muted }, prefix, marker),
+          h('span', { title: title, style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 } }, value),
+          h('span', { title: title, style: muted }, suffix)),
+        h('input', Object.assign({ type: 'range', 'aria-disabled': input.disabled ? 'true' : undefined, style: {
+          width: '100%', margin: '4px 0 0',
+          cursor: input.disabled ? 'not-allowed' : 'pointer', opacity: input.disabled ? '0.6' : '1',
+          accentColor: 'var(--dsw-alias-label-primary, currentColor)'
+        } }, input)));
+    }
+
+    function earlyT3Settings(value, ready, write, setWork, popover) {
+      var saved = (value && value.tierThreeEarly) || {};
+      var legacy = !saved.mode && value && value.tierThreePrefetch === true;
+      var mode = saved.mode || (legacy ? 'legacy' : 'off');
+      var selectStyle = {
+        border: '1px solid var(--dsw-alias-border-l2, GrayText)',
+        borderRadius: '6px',
+        background: 'var(--dsw-alias-bg-secondary, Canvas)',
+        color: 'inherit',
+        font: 'inherit',
+        padding: '3px 6px'
+      };
+      var rowStyle = {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: '12px', margin: '6px 0 0'
+      };
+
+      function save(key, next) {
+        return write([{ op: 'set', path: ['tierThreeEarly', key], value: next }]);
+      }
+
+      function numberRow(key, label, shown, placeholder, readValue, invalidNote) {
+        return h('label', { key: key, style: rowStyle }, label, h('input', {
+          key: String(shown), type: 'number', step: 'any',
+          defaultValue: shown === undefined ? '' : shown, placeholder: placeholder,
+          'aria-label': label, disabled: !ready,
+          style: Object.assign({ width: '95px' }, selectStyle),
+          onKeyDown: function (event) {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+          },
+          onBlur: function (event) {
+            var input = event.currentTarget;
+            var text = input.value.trim();
+            function restore() {
+              input.value = shown === undefined ? '' : shown;
+            }
+            if (input.validity && input.validity.badInput) {
+              restore();
+              setWork({ note: invalidNote });
+              return;
+            }
+            if (text === '') {
+              if (shown !== undefined) {
+                write([{ op: 'unset', path: ['tierThreeEarly', key] }]).then(function (accepted) {
+                  if (!accepted && input.value === text) restore();
+                });
+              }
+              return;
+            }
+            var next = readValue(Number(text));
+            if (next === null) {
+              restore();
+              setWork({ note: invalidNote });
+            } else if (Number(text) !== shown) {
+              save(key, next).then(function (accepted) {
+                if (!accepted && input.value === text) restore();
+              });
+            }
+          }
+        }));
+      }
+
+      var targetPercent = typeof saved.targetRatio === 'number' ? saved.targetRatio * 100 : undefined;
+      var waitSeconds = typeof saved.serialTimeoutMs === 'number' ? saved.serialTimeoutMs / 1000 : undefined;
+      var targetLabel = '目标水位（宿主压缩线的 %）';
+      var targetControl = null;
+      if (mode === 'background' || mode === 'serial') {
+        if (popover) {
+          var ratio = saved.targetRatio === undefined ? 17 / 30 : saved.targetRatio;
+          var percent = Number((ratio * 100).toFixed(1));
+          var hostPoint = popover.hostPointTokens;
+          var tokens = hostPoint > 0 ? Math.floor(hostPoint * ratio) : null;
+          var compact = tokens === null ? '' : tokensLabel(hostPoint, ratio * 100, null, tokens);
+          var shown = percent + '%' + (compact ? ' (' + compact + ')' : '');
+          var basis = tokens === null ? '等待宿主压缩线'
+            : popover.estimatedHostPoint ? '按估算的宿主压缩线' : '按宿主压缩线';
+          var title = '宿主压缩线的 ' + percent + '%'
+            + (tokens === null ? '' : ' (' + groupedTokens(tokens) + ' tokens)');
+          targetControl = h('div', { style: { margin: '8px 0 0' } },
+            popoverSlider('目标水位', shown, basis, title, {
+              min: '0.1', max: '77.9', step: '0.1',
+              value: String(Math.max(0.1, Math.min(77.9, percent))),
+              'aria-label': targetLabel, 'aria-valuetext': shown, disabled: !ready,
+              onChange: popover.onTargetChange
+            }));
+        } else {
+          targetControl = numberRow('targetRatio', targetLabel, targetPercent, '56.7（默认）', function (percent) {
+            return percent > 0 && percent < 78 ? percent / 100 : null;
+          }, '目标水位须大于 0% 且小于 78%。');
+        }
+      }
+      return h(popover ? 'div' : 'fieldset', { key: 'early-t3', style: popover ? { margin: '8px 0 0' } : {
+        margin: '14px 0 0', padding: '4px 10px 10px', borderRadius: '6px',
+        border: '1px solid var(--dsw-alias-border-l2, GrayText)'
+      } }, popover ? null : h('legend', null, '提前 T3 摘要'),
+      h('label', { style: rowStyle }, popover ? '提前 T3 摘要' : '运行方式', h('select', {
+        value: mode, disabled: !ready, style: selectStyle, 'aria-label': '提前 T3 运行方式',
+        onChange: function (event) { save('mode', event.target.value); }
+      }, legacy ? h('option', { value: 'legacy', disabled: true }, '沿用旧预取设置') : null,
+      h('option', { value: 'off' }, '关闭'),
+      h('option', { value: 'background' }, '后台'),
+      h('option', { value: 'serial' }, '串行'))),
+      targetControl,
+      mode === 'serial' ? numberRow('serialTimeoutMs', '最长等待（秒）',
+        waitSeconds, '60（默认）', function (seconds) {
+          var millis = Math.round(seconds * 1000);
+          return millis >= 1 && millis <= 2147483647 && millis / 1000 === seconds ? millis : null;
+        }, '最长等待须在 0.001 至 2147483.647 秒之间，最多三位小数。') : null);
     }
 
     function SessionDefaultsPage(props) {
@@ -2488,12 +2654,12 @@
           try {
             if (!form || typeof form.mutate !== 'function') {
               setWork({ note: 'Not saved: the host offers no write here.' });
-              return;
+              return Promise.resolve(false);
             }
             cancelQueuedDefaultsReset();
             setWork({ note: '' });
             var revision = state && typeof state.revision === 'number' ? state.revision : undefined;
-            form.mutate(ops, revision).then(function (accepted) {
+            return form.mutate(ops, revision).then(function (accepted) {
               if (accepted) {
                 setDefaultsRead(function (current) {
                   return current && current.authoritative === true
@@ -2501,14 +2667,17 @@
                 });
               }
               setWork({ note: accepted ? 'Saved.' : 'Not saved: the host refused this value.' });
+              return accepted;
             }, function (error) {
               setWork({
                 note: 'Not saved: '
                   + (error && error.message ? error.message : 'the host did not answer')
               });
+              return false;
             });
           } catch (error) {
             setWork({ note: 'Not saved.' });
+            return Promise.resolve(false);
           }
         }
 
@@ -2909,6 +3078,11 @@
             style: { margin: '0', cursor: 'pointer' }
           })),
           h('div', { key: 'sliders' }, rows),
+          earlyT3Settings(stored.tierThreeEarly ? stored : value, status === 'ready',
+            stored.tierThreeEarly ? function (ops) {
+              var op = ops[0];
+              return write([Object.assign({}, op, { path: ['sessionDefaults'].concat(op.path) })]);
+            } : write, setWork),
           modelRecordView,
           h('div', { key: 'reset-default', style: { margin: '14px 0 0' } }, h('button', {
             type: 'button',
