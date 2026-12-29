@@ -16,10 +16,10 @@ interface Node {
 }
 
 const T1_LABEL = 'T1 auto cremate every new >';
-const T2_LABEL = 'T2 queue a fold at the compaction point if post T1 total >';
-const T3_LABEL = 'T3 compact if post T2 total >';
+const T2_LABEL = 'Escalation: next tier runs if the total after a tier is >';
+const T3_LABEL = 'Escalation: next tier runs if the total after a tier is >';
 const STOP_LABEL = 'stop auto trigger if nearing compaction';
-const PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
+const PREFETCH_LABEL = 'cremate in background (saves less but won\'t interrupt)';
 const NOTE = /Inherited from the parent session; these settings are read-only here\./u;
 
 const PARENT_VIEW = {

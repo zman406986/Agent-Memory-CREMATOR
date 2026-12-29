@@ -98,7 +98,6 @@ export function planTieredCut(
   session: TieredCutSession,
   keepReasoningTurns: number,
   copyOriginBySeq?: ReadonlyMap<number, number>,
-  includePriorSummaries = false,
 ): TieredCutPlan {
   const rawSurface = session.surface?.nodes ?? [];
   const surfaceSeqs: number[] = [];
@@ -145,7 +144,7 @@ export function planTieredCut(
     });
   }
 
-  const result = planEarlyCompactCut({ nodes, keepReasoningTurns, includePriorSummaries });
+  const result = planEarlyCompactCut({ nodes, keepReasoningTurns });
   if (!result.ok) return result;
 
   const foldedSeqs = surfaceSeqs.slice(result.startIdx, result.cutIdx);

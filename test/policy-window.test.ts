@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { runSuite, test } from './support/cases.mjs';
 import {
-  baselineStampChanged, createExistingSessionWindowResolver, createHostCompactionProbe, previewHostPoint,
+  baselineStampChanged, createExistingSessionWindowResolver, createHostCompactionProbe,
   createRacoonsMount, resolvePluginConfig, resolveStorage,
 } from '../src/plugin.js';
 import type {
@@ -266,18 +266,6 @@ test("the probe reads the session's preset-scoped compaction when the root has n
   assert.equal(point.windowTokens, 200_000);
   assert.equal(point.thresholdTokens, 34_464,
     'the scoped thresholdRatio, headroom and matching model policy set the point');
-  assert.equal(previewHostPoint(ctx, session.id, 200_000, () => null, new Map(), session),
-    point.thresholdTokens);
-});
-
-test('early T3 cold preview uses the host model policy and cached completion reserve', () => {
-  const ctx = contextOf([{ id: 'cold', requestHeader: () => ({ provider: 'p', model: 'm' }) }]);
-  const host = { ...ctx, get: (name: string) => name === 'compaction' ? { config: {
-    thresholdRatio: 0.8, headroomTokens: 65_536,
-    modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.6 }],
-  } } : undefined } as unknown as DshMountContext;
-  assert.equal(previewHostPoint(host, 'cold', 250_000, () => 20_000, new Map()), 150_000);
-  assert.equal(previewHostPoint(host, 'cold', 250_000, () => 50_000, new Map()), 134_464);
 });
 
 test('a missing compactor keeps the output reserve on the local reading', async () => {

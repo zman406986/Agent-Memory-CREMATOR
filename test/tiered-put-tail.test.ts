@@ -4,7 +4,6 @@ import { runSuite, describe, it } from './support/cases.mjs';
 import { DEFAULT_TIERED_COMPACTION, PruneWindowTrigger } from '@cremator/core';
 import type { TieredCompactionConfig } from '@cremator/core';
 import { applyT2Fold, applyT3Summary } from '../src/tiered-compaction.js';
-import { protectedSummaryText } from '../src/t2-fold.js';
 import type {
   DshLlmChunk, DshLlmService, DshLlmStreamOptions, DshMountSession, RacoonsJournalRecord,
   RacoonsSessionEntry,
@@ -19,7 +18,6 @@ interface Event {
   readonly seq: number;
   readonly data: Record<string, unknown>;
   readonly surfaceOp?: unknown;
-  readonly sourceEventSeqs?: readonly number[];
 }
 
 function makeSession(newestResult = 'Edited src/cut.ts.'): { readonly session: DshMountSession; readonly log: Event[] } {
@@ -35,10 +33,7 @@ function makeSession(newestResult = 'Edited src/cut.ts.'): { readonly session: D
       const start = surfaceNodes.indexOf(op.startSeq);
       surfaceNodes.splice(start, surfaceNodes.indexOf(op.endSeq) - start + 1, seq);
     }
-    const sourceEventSeqs = options?.['sourceEventSeqs'];
-    log.push({ type, seq, data: data as Record<string, unknown>, surfaceOp,
-      ...(Array.isArray(sourceEventSeqs) ? { sourceEventSeqs } : {}),
-    });
+    log.push({ type, seq, data: data as Record<string, unknown>, surfaceOp });
     return { seq };
   };
   const onSurface = { surfaceOp: 'append' };
@@ -162,32 +157,6 @@ describe('the tail is put into the fold card and the summary', () => {
     const asked = JSON.stringify(asks[0]?.messages);
     assert.ok(asked.includes('Second task: read b.ts.'), 'the history before the cut is what the model summarizes');
     assert.equal(asked.includes(NEWEST_TASK), false, 'the tail is not sent to be summarized');
-  });
-
-  it('recovers original user text and retained evidence from a legacy fold', async () => {
-    const { session } = makeSession();
-    const applied = await applyT2Fold({
-      session, entry: makeEntry(TIERED), tiered: TIERED, turn: 3, step: 1, journal: () => {},
-    });
-    assert.equal(applied.applied, true);
-    const cardSeq = session.surface!.nodes![1]!;
-    const text = protectedSummaryText(session, [cardSeq, cardSeq], new Map(),
-      new Set(['dsh:sess-put-tail:result:c1']), 512);
-    assert.ok(text);
-    assert.ok(text.includes(NEWEST_TASK));
-    assert.equal(text.split(NEWEST_TASK).length, 2);
-    assert.ok(text.includes('Contents of a.ts.'));
-    assert.ok(!text.includes('Edited src/cut.ts.'));
-    assert.ok(!text.includes('Think about: Reading a.ts.'));
-  });
-
-  it('declines to replace an old attachment with text', () => {
-    const { session } = makeSession();
-    const { seq } = session.append!('user/message', {
-      role: 'user', source: { kind: 'user' },
-      content: [{ type: 'text', text: '看这张图' }, { type: 'image', url: 'mock-image' }],
-    }, { surfaceOp: 'append' })!;
-    assert.equal(protectedSummaryText(session, [seq], new Map(), new Set(), undefined), null);
   });
 
   it('a tombstone in the put tail keeps its recall reference in the fold card and in the summary', async () => {

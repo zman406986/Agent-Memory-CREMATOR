@@ -496,7 +496,7 @@ test('the config page registers under the row key and writes each field by name'
   const props: PageProps = { view: 'page', form };
   const tree = client.render(page.component, props);
   const slider = walk(tree).filter(node => node.props?.['type'] === 'range');
-  assert.equal(slider.length, 3, 'one slider per tier');
+  assert.equal(slider.length, 2, 'two sliders: T1 and escalation');
   for (const node of slider) {
     assert.equal(node.props?.['min'], '10');
     assert.equal(node.props?.['max'], '99');
@@ -507,22 +507,22 @@ test('the config page registers under the row key and writes each field by name'
   const onChange = slider.map(node => node.props?.['onChange'] as (event: unknown) => void);
   onChange[0]?.({ target: { value: '37' } });
   onChange[1]?.({ target: { value: '81' } });
-  onChange[2]?.({ target: { value: '5' } });
   assert.deepEqual(writes[0], {
     ops: [{ op: 'set', path: ['sessionDefaults', 't1Percent'], value: 37 }], revision: 4,
   });
   assert.deepEqual(writes[1], {
-    ops: [{ op: 'set', path: ['sessionDefaults', 't2Percent'], value: 81 }], revision: 4,
-  });
-  assert.deepEqual(writes[2], {
-    ops: [{ op: 'set', path: ['sessionDefaults', 't3Percent'], value: 10 }], revision: 4,
+    ops: [
+      { op: 'set', path: ['sessionDefaults', 't2Percent'], value: 81 },
+      { op: 'set', path: ['sessionDefaults', 't3Percent'], value: 81 },
+    ],
+    revision: 4,
   });
 
   const clear = walk(tree).filter(node => node.props?.['title'] === 'Clear this default');
   assert.ok(clear.length >= 1);
   (clear[0]?.props?.['onClick'] as () => void)();
-  assert.deepEqual(writes[3]?.ops, [{ op: 'unset', path: ['sessionDefaults', 't1Percent'] }]);
-  assert.equal(writes[3]?.revision, 4);
+  assert.deepEqual(writes[2]?.ops, [{ op: 'unset', path: ['sessionDefaults', 't1Percent'] }]);
+  assert.equal(writes[2]?.revision, 4);
 
   const bad = client.render(page.component, {
     view: 'page',
@@ -564,10 +564,10 @@ test('the page shows what the read reset and keeps every valid default', (t) => 
   assert.equal(text.includes(reset), true, 'the status lane names the reset');
   assert.equal(text.includes('150%'), false, 'the reset field is not drawn as a stored value');
   assert.equal(text.includes('25%'), true, 'it draws the resolved default instead');
-  assert.equal(text.includes('55%') && text.includes('70%'), true,
-    'the valid stored defaults stay exactly as saved');
+  assert.equal(text.includes('55%'), true,
+    'the escalation row shows the stored t2Percent, the share the popover reads');
   assert.deepEqual(walk(tree).filter(node => node.props?.['type'] === 'range')
-    .map(node => node.props?.['value']), [25, 55, 70], 'no valid slider moved');
+    .map(node => node.props?.['value']), [25, 55], 'no valid slider moved');
   const status = walk(tree).find(node => node.props?.['role'] === 'status');
   assert.equal(textOf(status), reset);
 });
@@ -596,7 +596,7 @@ test('a stored default that is not a set of fields is named on the page', (t) =>
   assert.equal(shown.includes('The stored all-sessions default is not a set of fields'), true,
     'the page says why every field reads "not set"');
   assert.equal(shown.includes('not set'), true);
-  assert.equal(walk(tree).filter(node => node.props?.['type'] === 'range').length, 3);
+  assert.equal(walk(tree).filter(node => node.props?.['type'] === 'range').length, 2);
   const clear = walk(tree).find(node => Array.isArray(node.children)
     && node.children.includes('Reset to default'));
   assert.ok(clear, 'the page carries the one reset control');
@@ -721,7 +721,7 @@ test('the save item copies only after the session write landed, and names a refu
     assert.ok(fields >= 0, 'the session write went first');
     assert.ok(copy > fields, 'the copy follows the write that landed');
     assert.equal(textOf(noteOf(second.render(dock.component, { sessionId: 's-1' }))),
-      'Saved as all sessions default: auto cremate on, T1 37%, T2 40%, T3 70%.');
+      'Saved as all sessions default: auto cremate on, T1 37%, Escalation 40%.');
   } finally {
     second.restore();
   }
@@ -800,11 +800,11 @@ test('a save item whose request never settles says so and stays busy until it an
     hanging.forEach(release => release());
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(requests.some(body => body.includes('"saveAsDefault":true')), true);
-    assert.equal(note(), 'Saved as all sessions default: auto cremate on, T1 37%, T2 40%, T3 70%.');
+    assert.equal(note(), 'Saved as all sessions default: auto cremate on, T1 37%, Escalation 40%.');
     assert.equal(button()?.props?.['disabled'], false, 'the answer frees the item');
 
     watchdog.fire();
-    assert.equal(note(), 'Saved as all sessions default: auto cremate on, T1 37%, T2 40%, T3 70%.',
+    assert.equal(note(), 'Saved as all sessions default: auto cremate on, T1 37%, Escalation 40%.',
       'the confirmation stands after the answered attempt\'s own timer fires');
     assert.equal(button()?.props?.['disabled'], false,
       'the save item stays free after the timer');
@@ -991,5 +991,34 @@ test('a known ratio and a known window still save the T1 percent', async (t) => 
     effectiveSessionPolicy({ t1TriggerRatio: 0.2 }, null, config))['t1Percent'], 20,
     'a saved ratio needs no window');
 });
+test('the escalation row reads t2Percent first, including a t2-only default', (t) => {
+  const client = loadClient();
+  t.after(client.restore);
+  const page = client.registrations.find(entry => entry.options['name'] === 'plugins.row.config');
+  assert.ok(page);
+  const writes: Array<{ ops: unknown; revision: number | undefined }> = [];
+  const form = (defaults: Record<string, unknown>): PageForm => ({
+    state: { status: 'ready', value: { sessionDefaults: defaults }, revision: 3 },
+    mutate: async (ops, revision) => { writes.push({ ops, revision }); return true; },
+  });
+  const legacy = client.render(page.component, { view: 'page', form: form({ t1Percent: 25, t2Percent: 55, t3Percent: 65 }) });
+  const legacySliders = walk(legacy).filter(node => node.props?.['type'] === 'range');
+  assert.deepEqual(legacySliders.map(node => node.props?.['value']), [25, 55],
+    'the escalation row reads t2Percent first, the same share the popover reads');
+  const only = client.render(page.component, { view: 'page', form: form({ t1Percent: 25, t2Percent: 55 }) });
+  const onlySliders = walk(only).filter(node => node.props?.['type'] === 'range');
+  assert.deepEqual(onlySliders.map(node => node.props?.['value']), [25, 55],
+    'a t2-only default shows the escalation value');
+  assert.equal(textOf(only).includes('Escalation: next tier runs if the total after a tier is > 55%'), true, 'the t2-only default shows its escalation value');
+  const clears = walk(only).filter(node => node.props?.['title'] === 'Clear this default');
+  assert.equal(clears.length, 2, 'the escalation row offers its clear');
+  (clears[1]?.props?.['onClick'] as () => void)();
+  assert.deepEqual(writes[0]?.ops, [
+    { op: 'unset', path: ['sessionDefaults', 't2Percent'] },
+    { op: 'unset', path: ['sessionDefaults', 't3Percent'] },
+  ], 'the escalation clear clears both stored percent fields');
+  assert.equal(writes[0]?.revision, 3);
+});
+
 runSuite('test/all-sessions-defaults.test.ts');
 

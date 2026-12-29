@@ -13,7 +13,7 @@ import {
 } from './session-policy.js';
 import { RacoonsStorageError, openLedger, resolveSessionStorage,
   withSessionLedgerLock } from './storage.js';
-import { hostPointOf, t1TargetOf } from './host-point.js';
+import { t1TargetOf } from './host-point.js';
 
 export const POLICY_ROUTE_PATH = '/cremator/policy';
 
@@ -56,7 +56,6 @@ export interface PolicyRouteHost {
   readonly tiered: boolean;
   readonly config: SessionPolicyConfigView;
   resolveWindowTokens?(sessionId: string): Promise<number | null>;
-  resolveHostPoint?(sessionId: string, windowTokens: number): number | null;
   readPolicy(sessionId: string): SessionPolicy;
   readPolicyForWindow?(sessionId: string, windowTokens: number | null): SessionPolicy;
   settingsResets?(sessionId: string, consume: boolean): readonly string[];
@@ -262,17 +261,8 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     : entryInForce && resolvedTokens !== null
       ? { ...todayEffective, t1Tokens: resolvedTokens }
       : todayEffective;
-  let trigger = entry?.triggerView?.() ?? coldTriggerViewOf(host, barPolicy, windowTokens,
+  const trigger = entry?.triggerView?.() ?? coldTriggerViewOf(host, barPolicy, windowTokens,
     defaultsInForce, sliderBar);
-  const mode = sliderEffective.tierThreeEarly?.mode;
-  const previewWindow = windowTokens ?? trigger?.defaultWindowTokens;
-  if (trigger && trigger.hostPointTokens === null && previewWindow !== undefined
-    && (mode === 'serial' || mode === 'background')) {
-    // Preview only. A cold session has no measurement yet, so leave the live latch untouched.
-    const point = host.resolveHostPoint?.(sessionId, previewWindow)
-      ?? hostPointOf({ windowTokens: previewWindow, reservedCompletionTokens: trigger.reservedCompletionTokens ?? 0 });
-    trigger = { ...trigger, hostPointTokens: point, hostPointSource: 'documented-defaults' };
-  }
   return {
     sessionId,
     windowTokens,
@@ -280,7 +270,6 @@ async function policyView(host: PolicyRouteHost, sessionId: string,
     tiered: host.tiered,
     policy: source === 'parent' ? {} : policy,
     effective: sliderEffective,
-    ...(host.config.tierThreePrefetch === true ? { legacyTierThreePrefetch: true } : {}),
     allSessions: storedDefaultsOf(defaultsInForce),
     defaults: SESSION_POLICY_DEFAULTS,
     trigger,

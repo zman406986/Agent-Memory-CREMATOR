@@ -1548,52 +1548,6 @@ test('a policy save and a save-as-default carry prunePrefetch', async (t) => {
 
 runSuite('test/policy-route.test.ts');
 
-test('early T3 reports the host point before the first step and keeps live readings', async (t) => {
-  const root = makeRoot(t);
-  const sessions = new Map<string, PolicyRouteSession>();
-  const base = makeHost(root, { sessions, configWindowTokens: 250_000 });
-  const host = { ...base, config: { ...base.config, tierThreeEarly: { mode: 'serial', targetRatio: 0.557 } as const },
-    resolveHostPoint: () => 150_000 };
-  const read = async () => (await payload(await handlePolicyRequest(host, request('/cremator/policy?session=cold')))).trigger as PolicyTriggerView;
-  const cold = await read();
-  assert.equal(cold.hostPointTokens, 150_000);
-  assert.equal(cold.hostPointSource, 'documented-defaults');
-  let point: number | null = null;
-  sessions.set('cold', { windowTokens: 250_000, triggerView: () => ({ ...cold, hostPointTokens: point,
-    hostPointSource: point === null ? 'documented-defaults' : 'host' }) });
-  assert.equal((await read()).hostPointTokens, 150_000);
-  point = 140_000;
-  assert.equal((await read()).hostPointTokens, 140_000);
-  assert.equal((await read()).hostPointSource, 'host');
-});
-
-test('early T3 is session-local until saved as default and reset restores inheritance', async (t) => {
-  const root = makeRoot(t);
-  let defaults: StoredSessionDefaults = {};
-  const base = makeHost(root, {
-    readDefaults: () => ({ ...(defaults.tierThreeEarly ? { tierThreeEarly: defaults.tierThreeEarly } : {}) }),
-    saveDefaults: async stored => { defaults = stored; },
-  });
-  const host = { ...base, config: { ...base.config, tierThreeEarly: { mode: 'background' } as const } };
-  const send = (session: string, body?: object) => handlePolicyRequest(host,
-    request(`/cremator/policy?session=${session}`, body ? 'PUT' : 'GET', body));
-  const early = async (response: Promise<Response>) => {
-    const answer = await response;
-    assert.equal(answer.status, 200);
-    return ((await payload(answer)).effective as Record<string, unknown>).tierThreeEarly;
-  };
-  const serial = { mode: 'serial', targetRatio: 0.6, serialTimeoutMs: 2500 };
-  assert.deepEqual(await early(send('s1', { tierThreeEarly: serial })), serial);
-  assert.deepEqual(await early(send('s2')), { mode: 'background' });
-  assert.equal((await send('s1', { tierThreeEarly: { mode: 'serial', targetRatio: 0.78 } })).status, 400);
-  assert.deepEqual(await early(send('s1')), serial);
-  await early(send('s1', { saveAsDefault: true }));
-  assert.deepEqual(defaults.tierThreeEarly, serial);
-  assert.deepEqual(await early(send('s2')), serial);
-  assert.deepEqual(await early(send('s2', { tierThreeEarly: { mode: 'off' } })), { mode: 'off' });
-  assert.deepEqual(await early(send('s2', { reset: true })), serial);
-});
-
 test('the GET reports the armed fold and the point it runs at', async (t) => {
   const root = makeRoot(t);
   const store = new SessionPolicyStore();
@@ -1699,3 +1653,4 @@ test('a load repairs only the value that does not fit and spends its words on th
   assert.deepEqual(poll['resets'], [], 'a later poll spends no words');
   assert.deepEqual(poll['policy'], open['policy'], 'and keeps every surviving value');
 });
+

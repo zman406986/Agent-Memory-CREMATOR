@@ -52,8 +52,7 @@
   var PLACEHOLDER = 'XX';
   var TIER_LINES = {
     t1: 'T1 auto cremate every new > XX',
-    t2: 'T2 queue a fold at the compaction point if post T1 total > XX',
-    t3: 'T3 compact if post T2 total > XX'
+    escalation: 'Escalation: next tier runs if the total after a tier is > XX'
   };
   var HANDOFF_STALL_TEXT = {
     requested: 'DSH waited three minutes after a T1 pass. Cancellation was requested.',
@@ -66,9 +65,9 @@
       'Auto cremate': 'Auto cremate',
       'stop auto trigger if nearing compaction': 'stop auto trigger if nearing compaction',
       'T1 auto cremate every new > XX': 'T1 auto cremate every new > XX',
-      'T2 queue a fold at the compaction point if post T1 total > XX': 'T2 queue a fold at the compaction point if post T1 total > XX',
-      'T3 compact if post T2 total > XX': 'T3 compact if post T2 total > XX',
-      'background in cremate (saves less but won\'t interrupt)': 'background in cremate (saves less but won\'t interrupt)',
+      'Escalation: next tier runs if the total after a tier is > XX': 'Escalation: next tier runs if the total after a tier is > XX',
+      'cremate in background (saves less but won\'t interrupt)': 'cremate in background (saves less but won\'t interrupt)',
+      'Add user and developer messages back to the T3 summary': 'Add user and developer messages back to the T3 summary',
       'Next T1 fire: XX tokens': 'Next T1 fire: XX tokens',
       'T1 cremate now': 'T1 cremate now',
       'T2 cremate now': 'T2 cremate now',
@@ -89,9 +88,10 @@
       'Auto cremate': '自动焚烧',
       'stop auto trigger if nearing compaction': '上下文接近上限时停止自动焚烧',
       'T1 auto cremate every new > XX': '上下文每新增 > XX  时触发T1焚烧',
-      'T2 queue a fold at the compaction point if post T1 total > XX': 'T1留下尾巴 > XX  时用T2焚烧代替下次压缩',
-      'T3 compact if post T2 total > XX': 'T2留下尾巴 > XX  时用T3压缩',
-      'background in cremate (saves less but won\'t interrupt)': '后台焚烧（节省变少，但不干扰会话）',
+      'Escalation: next tier runs if the total after a tier is > XX': '升级：本层结果超过 XX 时进入下一层',
+      'cremate in background (saves less but won\'t interrupt)': '后台焚烧（节省变少，但不干扰会话）',
+      'Add user and developer messages back to the T3 summary': '将 user/developer 消息加回 T3 摘要',
+      'T3 summarizes the old history. On: the user and developer messages inside it stay word for word under the summary.': 'T3 概括旧历史。打开后：其中的 user/developer 消息原样保留在摘要下方。',
       'Next T1 fire: XX tokens': '下次T1触发点：XX 词元',
       'T1 cremate now': '立即触发T1',
       'T2 cremate now': '立即触发T2',
@@ -131,8 +131,7 @@
   function popoverCopy(t) {
     return {
       t1: splitAtPlaceholder(t(TIER_LINES.t1)),
-      t2: splitAtPlaceholder(t(TIER_LINES.t2)),
-      t3: splitAtPlaceholder(t(TIER_LINES.t3)),
+      escalation: splitAtPlaceholder(t(TIER_LINES.escalation)),
       option: t('stop auto trigger if nearing compaction'),
       foldArmed: t('Fold due; runs at the compaction point'),
       foldArmedNextT1: t('Fold due; runs at the next T1 point'),
@@ -144,9 +143,8 @@
     };
   }
   var WARNING_ABOVE = 40;
-  var T2_WARNING = 'Setting T2 bar too high means T1 will do more work near the harness\' native compaction point, good for maximizing context window but bad for cost savings.';
-  var T3_WARNING = 'T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
-  var PREFETCH_LABEL = 'background in cremate (saves less but won\'t interrupt)';
+  var ESCALATION_WARNING = 'Setting the escalation bar too high means tier 1 will do more work near the harness\' native compaction point, good for maximizing the context window but bad for cost savings. Tier 3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
+  var PREFETCH_LABEL = 'cremate in background (saves less but won\'t interrupt)';
   var PREFETCH_NEEDS_AUTO = 'Turn on Auto cremate to use this';
 
   function clampPercent(value, max) {
@@ -167,17 +165,15 @@
     }
     if (typeof windowTokens !== 'number' || !isFinite(windowTokens) || windowTokens <= 0) return '';
     var exact = windowTokens * (percent / 100);
-    var k = key === 't2' ? Math.round((Math.floor(exact) + 1) / 1000)
-      : key === 't3' ? Math.round(Math.ceil(exact) / 1000)
-        : Math.round(exact / 1000);
+    var k = key === 'escalation' ? Math.round((Math.floor(exact) + 1) / 1000)
+      : Math.round(exact / 1000);
     return (k >= 1000 ? String(Math.round(k / 100) / 10) + 'M' : String(k) + 'k');
   }
 
   function exactTokensOf(windowTokens, percent, key) {
     if (typeof windowTokens !== 'number' || !isFinite(windowTokens) || windowTokens <= 0) return null;
     var exact = windowTokens * (percent / 100);
-    return key === 't2' ? Math.floor(exact) + 1
-      : key === 't3' ? Math.ceil(exact) : Math.round(exact);
+    return key === 'escalation' ? Math.floor(exact) + 1 : Math.round(exact);
   }
 
   function groupedTokens(value) {
@@ -195,14 +191,17 @@
       var windowTokens = typeof payload.windowTokens === 'number'
         && isFinite(payload.windowTokens) && payload.windowTokens > 0 ? payload.windowTokens : null;
       var tiered = payload.tiered !== false;
-      var t3 = percentOfRatio(effective.tierLineRatio, 40, SLIDER_MAX);
+      var escalation = percentOfRatio(effective.t2PostPassRatio, 40, SLIDER_MAX);
+      var t3Percent = percentOfRatio(effective.tierLineRatio, 40, SLIDER_MAX);
       var serverPercent = {
         t1: typeof effective.t1TriggerRatio === 'number'
           ? Math.max(10, Math.round(effective.t1TriggerRatio * 100)) : null,
         t2: typeof effective.t2PostPassRatio === 'number'
           ? Math.max(10, Math.min(99, Math.round(effective.t2PostPassRatio * 100))) : null,
         t3: typeof effective.tierLineRatio === 'number'
-          ? Math.max(10, Math.min(99, Math.round(effective.tierLineRatio * 100))) : null
+          ? Math.max(10, Math.min(99, Math.round(effective.tierLineRatio * 100))) : null,
+        escalation: typeof effective.t2PostPassRatio === 'number'
+          ? Math.max(10, Math.min(99, Math.round(effective.t2PostPassRatio * 100))) : null
       };
       var countOf = function (value) {
         return typeof value === 'number' && isFinite(value) && value > 0 ? value : null;
@@ -219,6 +218,8 @@
         : percentOfStored(stored.t2PostPassRatio);
       var storedT3Percent = settingsSource === 'parent' ? null
         : percentOfStored(stored.tierLineRatio);
+      var storedEscalationPercent = settingsSource === 'parent' ? null
+        : storedT2Percent !== null ? storedT2Percent : storedT3Percent;
       var t1BarTokens = countOf(payload.t1BarTokens);
       var t1BarPercent = t1BarTokens !== null && windowTokens !== null
         ? Math.max(SLIDER_MIN, Math.round((t1BarTokens / windowTokens) * 100)) : null;
@@ -234,37 +235,39 @@
         tiered: tiered,
         enabled: effective.enabled !== false,
         prefetch: effective.prunePrefetch === true,
-        tierThreeEarly: effective.tierThreeEarly || null,
-        legacyTierThreePrefetch: payload.legacyTierThreePrefetch === true,
         t1: storedT1Percent !== null ? clampPercent(storedT1Percent, SLIDER_MAX)
           : t1BarPercent !== null ? t1BarPercent
             : percentOfRatio(effective.t1TriggerRatio, 25, SLIDER_MAX),
         t2: storedT2Percent !== null ? clampPercent(storedT2Percent, SLIDER_MAX)
           : percentOfRatio(effective.t2PostPassRatio, 40, SLIDER_MAX),
-        t3: storedT3Percent !== null ? clampPercent(storedT3Percent, SLIDER_MAX) : t3,
+        t3: storedT3Percent !== null ? clampPercent(storedT3Percent, SLIDER_MAX) : t3Percent,
+        escalation: storedEscalationPercent !== null ? clampPercent(storedEscalationPercent, SLIDER_MAX) : escalation,
         t1FromStored: storedT1Percent !== null,
         serverPercent: serverPercent,
         tokens: {
           t1: t1BarTokens !== null ? t1BarTokens : countOf(effective.t1Tokens),
           t2: countOf(effective.t2Tokens),
-          t3: countOf(effective.t3Tokens)
+          t3: countOf(effective.t3Tokens),
+          escalation: countOf(effective.t2Tokens)
         },
         stored: settingsSource === 'parent' ? {
-          auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false
+          auto: false, t1: false, t2: false, t3: false, escalation: false, stopNear: false, prefetch: false
         } : {
           auto: stored.enabled !== undefined,
           t1: stored.t1TriggerRatio !== undefined || stored.pruneThresholdTokens !== undefined,
           t2: stored.t2PostPassRatio !== undefined,
           t3: stored.tierLineRatio !== undefined,
+          escalation: stored.t2PostPassRatio !== undefined || stored.tierLineRatio !== undefined,
           stopNear: stored.stopAutoTriggerNearCompaction !== undefined,
           prefetch: stored.prunePrefetch !== undefined
         },
         storedPercent: settingsSource === 'parent' ? {
-          t1: null, t2: null, t3: null
+          t1: null, t2: null, t3: null, escalation: null
         } : {
           t1: percentOfStored(stored.t1TriggerRatio),
           t2: percentOfStored(stored.t2PostPassRatio),
-          t3: percentOfStored(stored.tierLineRatio)
+          t3: percentOfStored(stored.tierLineRatio),
+          escalation: storedEscalationPercent
         },
         hostPointTokens: countOf(trigger.hostPointTokens),
         hostPointSource: trigger.hostPointSource,
@@ -317,12 +320,14 @@
         t1: percent(effective.t1TriggerRatio),
         t2: percent(effective.t2PostPassRatio),
         t3: percent(effective.tierLineRatio),
+        escalation: percent(effective.t2PostPassRatio),
         stopNear: effective.stopAutoTriggerNearCompaction !== false,
         windowTokens: windowTokens,
         tokens: {
           t1: count(effective.t1Tokens),
           t2: count(effective.t2Tokens),
-          t3: count(effective.t3Tokens)
+          t3: count(effective.t3Tokens),
+          escalation: count(effective.t2Tokens)
         },
         saved: record && typeof record === 'object' && !Array.isArray(record) ? record : null,
         modelSettings: payload.modelSettings && typeof payload.modelSettings === 'object'
@@ -582,8 +587,7 @@
       if (base.differentiateModels === true) {
         if (keys.length === 0) {
           children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
-            h('select', { disabled: true, value: '', 'aria-label': 'Model',
-              style: { font: 'inherit', fontSize: '11px' } },
+            h('select', { disabled: true, value: '', style: { font: 'inherit', fontSize: '11px' } },
               h('option', { value: '' }, 'the host names no models'))));
           children.push(h('div', { key: 'nomodels', style: { margin: '4px 0 0', opacity: 0.8 } },
             'The host names no models; the record is edited in the file.'));
@@ -595,7 +599,6 @@
           children.push(h('label', { key: 'model', style: rowStyle }, h('span', null, 'Model'),
             h('select', {
               value: chosen,
-              'aria-label': 'Model',
               onChange: function (event) { onSelect(event.target.value); },
               style: { font: 'inherit', fontSize: '11px', maxWidth: '160px' }
             }, options)));
@@ -778,15 +781,13 @@
 
       function bodyFields(body) {
         if (!body) return [];
-        if (body.reset === true) return ['enabled', 't1', 't2', 't3', 'stopNear', 'tierThreeEarly'];
+        if (body.reset === true) return ['enabled', 't1', 'escalation', 'stopNear'];
         var keys = [];
         if (typeof body.enabled === 'boolean') keys.push('enabled');
         if (typeof body.stopAutoTriggerNearCompaction === 'boolean') keys.push('stopNear');
         if (typeof body.prunePrefetch === 'boolean') keys.push('prefetch');
-        if (body.tierThreeEarly) keys.push('tierThreeEarly');
         if (typeof body.t1TriggerRatio === 'number') keys.push('t1');
-        if (typeof body.t2PostPassRatio === 'number') keys.push('t2');
-        if (typeof body.tierLineRatio === 'number') keys.push('t3');
+        if (typeof body.t2PostPassRatio === 'number' || typeof body.tierLineRatio === 'number') keys.push('escalation');
         return keys;
       }
 
@@ -953,10 +954,11 @@
             if (typeof body.enabled === 'boolean') return true;
             continue;
           }
-          if (key === 'tierThreeEarly' && body.tierThreeEarly) return true;
-          var ratio = key === 't1' ? body.t1TriggerRatio
-            : key === 't2' ? body.t2PostPassRatio
-              : key === 't3' ? body.tierLineRatio : undefined;
+          if (key === 'escalation') {
+            if (typeof body.t2PostPassRatio === 'number' || typeof body.tierLineRatio === 'number') return true;
+            continue;
+          }
+          var ratio = key === 't1' ? body.t1TriggerRatio : undefined;
           if (typeof ratio === 'number') return true;
         }
         return false;
@@ -964,12 +966,11 @@
 
       function adoptedDraft(view, owner, barred) {
         var next = {
-          enabled: view.enabled, t1: view.t1, t2: view.t2, t3: view.t3,
+          enabled: view.enabled, t1: view.t1, escalation: view.escalation,
           stopNear: view.stopNear !== false,
-          prefetch: view.prefetch === true,
-          tierThreeEarly: view.tierThreeEarly
+          prefetch: view.prefetch === true
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'];
+        var keys = ['enabled', 't1', 'escalation', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (!queuedField(owner, key, barred)) continue;
@@ -983,12 +984,11 @@
       function settledDraft(view, entry, current) {
         if (!current) return current;
         var next = {
-          enabled: current.enabled, t1: current.t1, t2: current.t2, t3: current.t3,
+          enabled: current.enabled, t1: current.t1, escalation: current.escalation,
           stopNear: current.stopNear,
-          prefetch: current.prefetch,
-          tierThreeEarly: current.tierThreeEarly
+          prefetch: current.prefetch
         };
-        var keys = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'];
+        var keys = ['enabled', 't1', 'escalation', 'stopNear', 'prefetch'];
         for (var at = 0; at < keys.length; at += 1) {
           var key = keys[at];
           if (dragWaiting(entry.session, key)) continue;
@@ -1195,10 +1195,12 @@
             if (typeof body.prunePrefetch === 'boolean') value = body.prunePrefetch;
             continue;
           }
-          if (field === 'tierThreeEarly' && body.tierThreeEarly) value = body.tierThreeEarly;
-          var ratio = field === 't1' ? body.t1TriggerRatio
-            : field === 't2' ? body.t2PostPassRatio
-              : field === 't3' ? body.tierLineRatio : undefined;
+          if (field === 'escalation') {
+            var escRatio = typeof body.tierLineRatio === 'number' ? body.tierLineRatio : body.t2PostPassRatio;
+            if (typeof escRatio === 'number') value = Math.round(escRatio * 100);
+            continue;
+          }
+          var ratio = field === 't1' ? body.t1TriggerRatio : undefined;
           if (typeof ratio === 'number') value = Math.round(ratio * 100);
         }
         return value;
@@ -1239,18 +1241,9 @@
             }
           }
           else if (key === 't1') include('t1', 't1TriggerRatio', nextDraft.t1 / 100);
-          else if (key === 't2' && policy && policy.tiered) {
-            include('t2', 't2PostPassRatio', nextDraft.t2 / 100);
-          } else if (key === 't3' && policy && policy.tiered) {
-            include('t3', 'tierLineRatio', nextDraft.t3 / 100);
-          } else if (key === 'tierThreeEarly' && nextDraft.tierThreeEarly) {
-            var early = nextDraft.tierThreeEarly;
-            var previous = projected(key);
-            if (!previous || early.mode !== previous.mode || early.targetRatio !== previous.targetRatio
-              || early.serialTimeoutMs !== previous.serialTimeoutMs) {
-              if (body === null) body = {};
-              body.tierThreeEarly = early;
-            }
+          else if (key === 'escalation' && policy && policy.tiered) {
+            include('escalation', 't2PostPassRatio', nextDraft.escalation / 100);
+            include('escalation', 'tierLineRatio', nextDraft.escalation / 100);
           }
         }
         return body;
@@ -1268,10 +1261,9 @@
           if (typeof failed.stopAutoTriggerNearCompaction === 'boolean'
             && moved.indexOf('stopNear') < 0) keys.push('stopNear');
           if (typeof failed.prunePrefetch === 'boolean' && moved.indexOf('prefetch') < 0) keys.push('prefetch');
-          if (failed.tierThreeEarly && moved.indexOf('tierThreeEarly') < 0) keys.push('tierThreeEarly');
           if (typeof failed.t1TriggerRatio === 'number' && moved.indexOf('t1') < 0) keys.push('t1');
-          if (typeof failed.t2PostPassRatio === 'number' && moved.indexOf('t2') < 0) keys.push('t2');
-          if (typeof failed.tierLineRatio === 'number' && moved.indexOf('t3') < 0) keys.push('t3');
+          if ((typeof failed.t2PostPassRatio === 'number' || typeof failed.tierLineRatio === 'number')
+            && moved.indexOf('escalation') < 0) keys.push('escalation');
           dropWrite(entry);
           var resend = policyBody(keys, draftRef.current);
           if (resend) persist(resend, entry.intent, true);
@@ -1310,7 +1302,7 @@
             var keys = windowKeys.current;
             windowKeys.current = [];
             windowSession.current = null;
-            var body = policyBody(Array.isArray(keys) ? keys : [], draftRef.current || nextDraft);
+            var body = policyBody(Array.isArray(keys) ? keys : [], nextDraft);
             if (body) {
               heldAdoption.current = null;
               persist(body);
@@ -1342,8 +1334,8 @@
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
           markFields(['enabled'], nextSeq(intentSeq, sessionId));
           var next = {
-            enabled: !draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear, prefetch: draft.prefetch, tierThreeEarly: draft.tierThreeEarly
+            enabled: !draft.enabled, t1: draft.t1, escalation: draft.escalation,
+            stopNear: draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('enabled');
@@ -1358,8 +1350,8 @@
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
           markFields(['stopNear'], nextSeq(intentSeq, sessionId));
           var next = {
-            enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: !draft.stopNear, prefetch: draft.prefetch, tierThreeEarly: draft.tierThreeEarly
+            enabled: draft.enabled, t1: draft.t1, escalation: draft.escalation,
+            stopNear: !draft.stopNear, prefetch: draft.prefetch
           };
           setDraft(next);
           var stored = projected('stopNear');
@@ -1375,8 +1367,8 @@
           if (!draft.enabled) return;
           markFields(['prefetch'], nextSeq(intentSeq, sessionId));
           var next = {
-            enabled: draft.enabled, t1: draft.t1, t2: draft.t2, t3: draft.t3,
-            stopNear: draft.stopNear, prefetch: !draft.prefetch, tierThreeEarly: draft.tierThreeEarly
+            enabled: draft.enabled, t1: draft.t1, escalation: draft.escalation,
+            stopNear: draft.stopNear, prefetch: !draft.prefetch
           };
           setDraft(next);
           var stored = projected('prefetch');
@@ -1386,36 +1378,19 @@
         } catch (error) {  }
       }
 
-      function saveEarlyT3(ops) {
-        if (!draft || inheritedSettings) return Promise.resolve(false);
-        var current = draftRef.current || draft;
-        var saved = earlyT3AfterEdit(current.tierThreeEarly, ops[0]);
-        var intent = nextSeq(intentSeq, sessionId);
-        markFields(['tierThreeEarly'], intent);
-        var next = Object.assign({}, current, { tierThreeEarly: saved });
-        draftRef.current = next;
-        setDraft(next);
-        return new Promise(function (resolve) {
-          persist({ tierThreeEarly: saved }, intent, false, function (outcome) {
-            resolve(outcome === 'saved');
-          });
-        });
-      }
-
       function onSlider(key, event) {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
           var value = Number(event && event.target ? event.target.value : NaN);
           if (!isFinite(value)) return;
           var intent = nextSeq(intentSeq, sessionId);
-          var next = Object.assign({}, draftRef.current || draft);
-          if (key === 'tierThreeEarly') {
-            if (value <= 0 || value >= 78) return;
-            next.tierThreeEarly = Object.assign({}, next.tierThreeEarly, { targetRatio: value / 100 });
-          } else next[key] = clampPercent(value, SLIDER_MAX);
+          var next = {
+            enabled: draft.enabled, t1: draft.t1, escalation: draft.escalation,
+            stopNear: draft.stopNear, prefetch: draft.prefetch
+          };
+          next[key] = clampPercent(value, SLIDER_MAX);
           var keys = [key];
           markFields(keys, intent);
-          draftRef.current = next;
           setDraft(next);
           scheduleSave(next, keys);
         } catch (error) {  }
@@ -1424,7 +1399,7 @@
       function onReset() {
         try {
           if (!draft || (policy && policy.settingsSource === 'parent')) return;
-          markFields(['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch', 'tierThreeEarly'], nextSeq(intentSeq, sessionId));
+          markFields(['enabled', 't1', 'escalation', 'stopNear', 'prefetch'], nextSeq(intentSeq, sessionId));
           cancelScheduledSave();
           persist({ reset: true });
         } catch (error) {  }
@@ -1440,9 +1415,10 @@
           if (typeof values.enabled === 'boolean') {
             parts.push(values.enabled ? 'auto cremate on' : 'auto cremate off');
           }
-          var percents = [['t1Percent', 'T1'], ['t2Percent', 'T2'], ['t3Percent', 'T3']];
+          var escalationValue = typeof values.t2Percent === 'number' ? values.t2Percent : values.t3Percent;
+          var percents = [['t1Percent', 'T1', values.t1Percent], ['escalation', 'Escalation', escalationValue]];
           for (var at = 0; at < percents.length; at += 1) {
-            var percent = values[percents[at][0]];
+            var percent = percents[at][2];
             if (typeof percent === 'number' && isFinite(percent)) {
               parts.push(percents[at][1] + ' ' + Math.round(percent) + '%');
             }
@@ -1720,7 +1696,6 @@
           if (!draft || typeof fetch !== 'function' || typeof sessionId !== 'string'
             || sessionId.length === 0) return;
           var waitingReset = cancelQueuedDefaultsReset();
-          var earlyDragged = dragWaiting(sessionId, 'tierThreeEarly');
           cancelScheduledSave();
           if (!waitingReset && defaultsWork && defaultsWork.busy) {
             setDefaultsWork({ busy: true, note: DEFAULTS_BUSY_NOTE });
@@ -1734,33 +1709,15 @@
           defaultsAttempt.current = attempt;
           setDefaultsWork({ busy: true, note: '' });
           armDefaultsWatchdog(attempt);
-          var fields = ['enabled', 't1', 't2', 't3', 'stopNear', 'prefetch'];
-          if (earlyDragged || refusedList().some(function (row) { return row.body && row.body.tierThreeEarly; })) {
-            fields.push('tierThreeEarly');
-          }
-          var pending = policyBody(fields, draftRef.current || draft);
-          var target = sessionId;
-          var earlyQueued = queuedField(target, 'tierThreeEarly');
-          function sendAfterEarlyT3() {
-            if (defaultsAttempt.current !== attempt) return;
-            if (sessionRef.current !== target) {
-              noteAttempt(attempt, { busy: false, note:
-                'Not saved as default: the session changed before its settings were saved.' }, false);
-              return;
-            }
-            if (earlyQueued && refusedList().some(function (row) { return row.body && row.body.tierThreeEarly; })) {
-              noteAttempt(attempt, { busy: false, note:
-                'Not saved as default: the early T3 settings were not saved.' }, false);
-            } else sendDefaults(attempt);
-          }
+          var pending = policyBody(['enabled', 't1', 'escalation', 'stopNear', 'prefetch'],
+            draftRef.current || draft);
           if (!pending) {
-            if (earlyQueued) saveQueue.current.then(sendAfterEarlyT3);
-            else sendAfterEarlyT3();
+            sendDefaults(attempt);
             return;
           }
           persist(pending, undefined, undefined, function (outcome) {
             if (outcome === 'saved') {
-              sendAfterEarlyT3();
+              sendDefaults(attempt);
               return;
             }
             if (outcome === 'refused') {
@@ -1972,22 +1929,53 @@
               ? ' (' + shownTokens + (onDefaultWindow ? ' ' + copies.windowDefault : '') + ')' : '');
             var tierTitle = copy.prefix + ' ' + value + '%'
               + (currentText ? ' (' + currentText + ')' : '') + copy.suffix;
-            var hostTitle = key === 't3' && typeof policy.hostPointTokens === 'number'
+            var hostTitle = key === 'escalation' && typeof policy.hostPointTokens === 'number'
               ? ' · Harness\' native compaction point: ' + groupedTokens(policy.hostPointTokens) + ' tokens'
               : '';
             var title = tierTitle + hostTitle;
             var warning = value > WARNING_ABOVE
-              ? (key === 't2' ? T2_WARNING : key === 't3' ? T3_WARNING : null)
+              ? (key === 'escalation' ? ESCALATION_WARNING : null)
               : null;
             return h('div', {
               key: key,
               style: { margin: '8px 0 0' }
-            }, popoverSlider(copy.prefix, valueText, copy.suffix, title, {
-              min: String(SLIDER_MIN), max: String(SLIDER_MAX), step: '1', value: String(value),
-              'aria-label': copy.prefix, disabled: inert,
-              onChange: function (event) { onSlider(key, event); }
-            }, storedMarker(policy.stored && policy.stored[key],
-              policy.storedPercent && policy.storedPercent[key])), h('div', {
+            }, h('label', {
+              style: { display: 'block', cursor: 'pointer' }
+            }, h('div', {
+              style: {
+                display: 'flex',
+                alignItems: 'baseline',
+                flexWrap: 'wrap',
+                gap: '8px'
+              }
+            }, h('span', {
+              title: title,
+              style: { color: 'var(--dsw-alias-label-secondary, GrayText)' }
+            }, copy.prefix, storedMarker(policy.stored && policy.stored[key],
+              policy.storedPercent && policy.storedPercent[key])), h('span', {
+              title: title,
+              style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 }
+            }, valueText), h('span', {
+              title: title,
+              style: { color: 'var(--dsw-alias-label-secondary, GrayText)' }
+            }, copy.suffix)), h('input', {
+              type: 'range',
+              min: String(SLIDER_MIN),
+              max: String(SLIDER_MAX),
+              step: '1',
+              value: String(value),
+              'aria-label': copy.prefix,
+              disabled: inert,
+              'aria-disabled': inert ? 'true' : undefined,
+              onChange: function (event) { onSlider(key, event); },
+              style: {
+                width: '100%',
+                margin: '4px 0 0',
+                cursor: inert ? 'not-allowed' : 'pointer',
+                opacity: inert ? '0.6' : '1',
+                accentColor: 'var(--dsw-alias-label-primary, currentColor)'
+              }
+            })), h('div', {
               key: 'warning',
               role: 'note',
               hidden: !warning,
@@ -2001,8 +1989,7 @@
           };
           var sliderRows = [sliderRow('t1', draft.t1)];
           if (policy.tiered) {
-            sliderRows.push(sliderRow('t2', draft.t2));
-            sliderRows.push(sliderRow('t3', draft.t3));
+            sliderRows.push(sliderRow('escalation', draft.escalation));
           }
           var stoodDownReason = policy.stoodDown === true;
           var nextFire = null;
@@ -2171,13 +2158,6 @@
               style: { margin: '0 0 4px', color: 'var(--dsw-alias-label-secondary, GrayText)' }
             }, PREFETCH_NEEDS_AUTO) : null,
             h('div', { key: 'sliders' }, sliderRows),
-            policy.tiered ? earlyT3Settings({ tierThreeEarly: draft.tierThreeEarly,
-              tierThreePrefetch: policy.legacyTierThreePrefetch }, !inheritedSettings, saveEarlyT3,
-            function (work) { setSaveError(work.note); }, {
-              hostPointTokens: policy.hostPointTokens,
-              estimatedHostPoint: policy.hostPointSource === 'documented-defaults',
-              onTargetChange: function (event) { onSlider('tierThreeEarly', event); }
-            }) : null,
             (typeof policy.t1BarTokens === 'number' && isFinite(policy.t1BarTokens)
               && typeof policy.windowTokens === 'number' && isFinite(policy.windowTokens)
               && policy.t1BarTokens > policy.windowTokens) ? h('div', {
@@ -2320,8 +2300,6 @@
             zIndex: '2147483000',
             width: POPOVER_WIDTH + 'px',
             maxWidth: 'calc(100vw - 16px)',
-            maxHeight: 'calc(100vh - ' + ((position ? position.bottom : 0) + 8) + 'px)',
-            overflowY: 'auto',
             boxSizing: 'border-box',
             padding: '8px 10px',
             borderRadius: 'var(--dsw-radius-xl, 10px)',
@@ -2386,140 +2364,6 @@
       } catch (error) {
         return null;
       }
-    }
-
-    function earlyT3AfterEdit(settings, op) {
-      var next = Object.assign({}, settings);
-      var key = op.path[1];
-      if (op.op === 'set') next[key] = op.value; else delete next[key];
-      return next;
-    }
-
-    function popoverSlider(prefix, value, suffix, title, input, marker) {
-      var muted = { color: 'var(--dsw-alias-label-secondary, GrayText)' };
-      return h('label', { style: { display: 'block', cursor: 'pointer' } },
-        h('div', { style: { display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px' } },
-          h('span', { title: title, style: muted }, prefix, marker),
-          h('span', { title: title, style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600 } }, value),
-          h('span', { title: title, style: muted }, suffix)),
-        h('input', Object.assign({ type: 'range', 'aria-disabled': input.disabled ? 'true' : undefined, style: {
-          width: '100%', margin: '4px 0 0',
-          cursor: input.disabled ? 'not-allowed' : 'pointer', opacity: input.disabled ? '0.6' : '1',
-          accentColor: 'var(--dsw-alias-label-primary, currentColor)'
-        } }, input)));
-    }
-
-    function earlyT3Settings(value, ready, write, setWork, popover) {
-      var saved = (value && value.tierThreeEarly) || {};
-      var legacy = !saved.mode && value && value.tierThreePrefetch === true;
-      var mode = saved.mode || (legacy ? 'legacy' : 'off');
-      var selectStyle = {
-        border: '1px solid var(--dsw-alias-border-l2, GrayText)',
-        borderRadius: '6px',
-        background: 'var(--dsw-alias-bg-secondary, Canvas)',
-        color: 'inherit',
-        font: 'inherit',
-        padding: '3px 6px'
-      };
-      var rowStyle = {
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        gap: '12px', margin: '6px 0 0'
-      };
-
-      function save(key, next) {
-        return write([{ op: 'set', path: ['tierThreeEarly', key], value: next }]);
-      }
-
-      function numberRow(key, label, shown, placeholder, readValue, invalidNote) {
-        return h('label', { key: key, style: rowStyle }, label, h('input', {
-          key: String(shown), type: 'number', step: 'any',
-          defaultValue: shown === undefined ? '' : shown, placeholder: placeholder,
-          'aria-label': label, disabled: !ready,
-          style: Object.assign({ width: '95px' }, selectStyle),
-          onKeyDown: function (event) {
-            if (event.key === 'Enter') {
-              event.preventDefault();
-              event.currentTarget.blur();
-            }
-          },
-          onBlur: function (event) {
-            var input = event.currentTarget;
-            var text = input.value.trim();
-            function restore() {
-              input.value = shown === undefined ? '' : shown;
-            }
-            if (input.validity && input.validity.badInput) {
-              restore();
-              setWork({ note: invalidNote });
-              return;
-            }
-            if (text === '') {
-              if (shown !== undefined) {
-                write([{ op: 'unset', path: ['tierThreeEarly', key] }]).then(function (accepted) {
-                  if (!accepted && input.value === text) restore();
-                });
-              }
-              return;
-            }
-            var next = readValue(Number(text));
-            if (next === null) {
-              restore();
-              setWork({ note: invalidNote });
-            } else if (Number(text) !== shown) {
-              save(key, next).then(function (accepted) {
-                if (!accepted && input.value === text) restore();
-              });
-            }
-          }
-        }));
-      }
-
-      var targetPercent = typeof saved.targetRatio === 'number' ? saved.targetRatio * 100 : undefined;
-      var waitSeconds = typeof saved.serialTimeoutMs === 'number' ? saved.serialTimeoutMs / 1000 : undefined;
-      var targetLabel = '目标水位（宿主压缩线的 %）';
-      var targetControl = null;
-      if (mode === 'background' || mode === 'serial') {
-        if (popover) {
-          var ratio = saved.targetRatio === undefined ? 17 / 30 : saved.targetRatio;
-          var percent = Number((ratio * 100).toFixed(1));
-          var hostPoint = popover.hostPointTokens;
-          var tokens = hostPoint > 0 ? Math.floor(hostPoint * ratio) : null;
-          var compact = tokens === null ? '' : tokensLabel(hostPoint, ratio * 100, null, tokens);
-          var shown = percent + '%' + (compact ? ' (' + compact + ')' : '');
-          var basis = tokens === null ? '等待宿主压缩线'
-            : popover.estimatedHostPoint ? '按估算的宿主压缩线' : '按宿主压缩线';
-          var title = '宿主压缩线的 ' + percent + '%'
-            + (tokens === null ? '' : ' (' + groupedTokens(tokens) + ' tokens)');
-          targetControl = h('div', { style: { margin: '8px 0 0' } },
-            popoverSlider('目标水位', shown, basis, title, {
-              min: '0.1', max: '77.9', step: '0.1',
-              value: String(Math.max(0.1, Math.min(77.9, percent))),
-              'aria-label': targetLabel, 'aria-valuetext': shown, disabled: !ready,
-              onChange: popover.onTargetChange
-            }));
-        } else {
-          targetControl = numberRow('targetRatio', targetLabel, targetPercent, '56.7（默认）', function (percent) {
-            return percent > 0 && percent < 78 ? percent / 100 : null;
-          }, '目标水位须大于 0% 且小于 78%。');
-        }
-      }
-      return h(popover ? 'div' : 'fieldset', { key: 'early-t3', style: popover ? { margin: '8px 0 0' } : {
-        margin: '14px 0 0', padding: '4px 10px 10px', borderRadius: '6px',
-        border: '1px solid var(--dsw-alias-border-l2, GrayText)'
-      } }, popover ? null : h('legend', null, '提前 T3 摘要'),
-      h('label', { style: rowStyle }, popover ? '提前 T3 摘要' : '运行方式', h('select', {
-        value: mode, disabled: !ready, style: selectStyle, 'aria-label': '提前 T3 运行方式',
-        onChange: function (event) { save('mode', event.target.value); }
-      }, legacy ? h('option', { value: 'legacy', disabled: true }, '沿用旧预取设置') : null,
-      h('option', { value: 'off' }, '关闭'),
-      h('option', { value: 'background' }, '后台'),
-      h('option', { value: 'serial' }, '串行'))),
-      targetControl,
-      mode === 'serial' ? numberRow('serialTimeoutMs', '最长等待（秒）',
-        waitSeconds, '60（默认）', function (seconds) {
-          var millis = Math.round(seconds * 1000);
-          return millis >= 1 && millis <= 2147483647 && millis / 1000 === seconds ? millis : null;
-        }, '最长等待须在 0.001 至 2147483.647 秒之间，最多三位小数。') : null);
     }
 
     function SessionDefaultsPage(props) {
@@ -2650,16 +2494,19 @@
           : stopNearReset ? served.stopNear
             : stopNearHas ? false : served ? served.stopNear : false;
 
+        var keepUserDeveloperLabel = t('Add user and developer messages back to the T3 summary');
+        var keepUserDeveloperChecked = value ? value.t3KeepUserDeveloperText === true : false;
+
         function write(ops) {
           try {
             if (!form || typeof form.mutate !== 'function') {
               setWork({ note: 'Not saved: the host offers no write here.' });
-              return Promise.resolve(false);
+              return;
             }
             cancelQueuedDefaultsReset();
             setWork({ note: '' });
             var revision = state && typeof state.revision === 'number' ? state.revision : undefined;
-            return form.mutate(ops, revision).then(function (accepted) {
+            form.mutate(ops, revision).then(function (accepted) {
               if (accepted) {
                 setDefaultsRead(function (current) {
                   return current && current.authoritative === true
@@ -2667,17 +2514,14 @@
                 });
               }
               setWork({ note: accepted ? 'Saved.' : 'Not saved: the host refused this value.' });
-              return accepted;
             }, function (error) {
               setWork({
                 note: 'Not saved: '
                   + (error && error.message ? error.message : 'the host did not answer')
               });
-              return false;
             });
           } catch (error) {
             setWork({ note: 'Not saved.' });
-            return Promise.resolve(false);
           }
         }
 
@@ -2697,17 +2541,36 @@
           }]);
         }
 
+        function onToggleKeepUserDeveloperText() {
+          write([{ op: 'set', path: ['t3KeepUserDeveloperText'], value: !keepUserDeveloperChecked }]);
+        }
+
         function onPercent(key, event) {
           var next = Number(event && event.target ? event.target.value : NaN);
           if (!isFinite(next)) return;
+          var whole = Math.min(SLIDER_MAX, Math.max(SLIDER_MIN, Math.round(next)));
+          if (key === 't3Percent') {
+            write([
+              { op: 'set', path: ['sessionDefaults', 't2Percent'], value: whole },
+              { op: 'set', path: ['sessionDefaults', 't3Percent'], value: whole }
+            ]);
+            return;
+          }
           write([{
             op: 'set',
             path: ['sessionDefaults', key],
-            value: Math.min(SLIDER_MAX, Math.max(SLIDER_MIN, Math.round(next)))
+            value: whole
           }]);
         }
 
         function onClear(key) {
+          if (key === 't3Percent') {
+            write([
+              { op: 'unset', path: ['sessionDefaults', 't2Percent'] },
+              { op: 'unset', path: ['sessionDefaults', 't3Percent'] }
+            ]);
+            return;
+          }
           write([{ op: 'unset', path: ['sessionDefaults', key] }]);
         }
 
@@ -2861,8 +2724,8 @@
           return typeof value === 'number' && isFinite(value)
             && Math.floor(value) === value && value >= SLIDER_MIN && value <= SLIDER_MAX;
         }
-        function percentRow(key, short, copy, fallback) {
-          var held = stored[key];
+        function percentRow(key, short, copy, fallback, heldOverride) {
+          var held = heldOverride !== undefined ? heldOverride : stored[key];
           var has = held !== undefined && held !== null;
           var valid = wholePercentInBand(held);
           var resolved = served && typeof served[short] === 'number' ? served[short] : null;
@@ -2923,14 +2786,15 @@
               style: { width: '100%', margin: '4px 0 0', cursor: 'pointer' }
             }));
         }
+        var escalationHeld = stored.t2Percent !== undefined && stored.t2Percent !== null
+          ? stored.t2Percent : stored.t3Percent;
         var tiers = [
-          ['t1Percent', 't1', 25],
-          ['t2Percent', 't2', 40],
-          ['t3Percent', 't3', 40]
+          ['t1Percent', 't1', 25, undefined],
+          ['t3Percent', 'escalation', 40, escalationHeld]
         ];
         for (var at = 0; at < tiers.length; at += 1) {
           rows.push(percentRow(tiers[at][0], tiers[at][1],
-            copies[tiers[at][1]], tiers[at][2]));
+            copies[tiers[at][1]], tiers[at][2], tiers[at][3]));
         }
 
         var modelChildren = modelSettingsRows({
@@ -3077,12 +2941,29 @@
             onChange: onToggleStopNear,
             style: { margin: '0', cursor: 'pointer' }
           })),
+          h('label', {
+            key: 'keep-user-developer',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              margin: '8px 0 0',
+              cursor: 'pointer'
+            }
+          }, h('span', null, keepUserDeveloperLabel), h('input', {
+            type: 'checkbox',
+            checked: keepUserDeveloperChecked,
+            'aria-label': keepUserDeveloperLabel,
+            onChange: onToggleKeepUserDeveloperText,
+            style: { margin: '0', cursor: 'pointer' }
+          })),
+          h('div', {
+            key: 'keep-user-developer-hint',
+            style: { margin: '4px 0 0', fontSize: '11px', color: 'var(--dsw-alias-label-secondary, GrayText)' }
+          }, t('T3 summarizes the old history. On: the user and developer messages inside it stay'
+            + ' word for word under the summary.')),
           h('div', { key: 'sliders' }, rows),
-          earlyT3Settings(stored.tierThreeEarly ? stored : value, status === 'ready',
-            stored.tierThreeEarly ? function (ops) {
-              var op = ops[0];
-              return write([Object.assign({}, op, { path: ['sessionDefaults'].concat(op.path) })]);
-            } : write, setWork),
           modelRecordView,
           h('div', { key: 'reset-default', style: { margin: '14px 0 0' } }, h('button', {
             type: 'button',

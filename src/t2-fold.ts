@@ -697,52 +697,28 @@ export function putTextOf(session: TieredFoldSession, putSeqs: readonly number[]
   return renderPutItems(putItemsOf(session, putSeqs));
 }
 
-export function protectedSummaryText(session: TieredFoldSession, foldedSeqs: readonly number[],
-  copyOriginBySeq: ReadonlyMap<number, number>, keptNodeIds: ReadonlySet<string>,
-  barBytes: number | undefined): string | null {
-  const leaves: number[] = [];
-  const protectedText: string[] = [];
-  const seen = new Set<number>();
-  const pending = [...foldedSeqs].reverse();
-  const newline = String.fromCharCode(10);
-  while (pending.length > 0) {
-    const seq = pending.pop()!;
-    if (seen.has(seq)) continue;
-    seen.add(seq);
-    const event = session.eventAt?.(seq);
-    if (!isRecord(event)) return null;
-    const type = event['type'];
-    const instruction = type === 'developer/message' || type === 'system/message';
-    if (type !== 'user/message' && !instruction) {
-      leaves.push(seq);
-      continue;
-    }
-    const message = messageOfEvent(session, event);
-    const source = sourceKindOfUser(event, message);
-    const fold = source === 'cremator-folded' || isCrematorFoldSourceOf(event, message);
-    const summary = source === 'cremator-summary';
-    const origins = event['sourceEventSeqs'];
-    if ((fold || summary) && Array.isArray(origins) && origins.length > 0
-      && origins.every(origin => Number.isSafeInteger(origin) && origin < seq)) {
-      for (let index = origins.length - 1; index >= 0; index -= 1) pending.push(origins[index]);
-      continue;
-    }
-    const user = source === 'user' || (source === null && !isReplacementEvent(event));
-    if (!user && !instruction && !fold && !summary && !isReplacementEvent(event)) continue;
-    const content = message?.['content'];
-    if (typeof content !== 'string' && (!Array.isArray(content) || content.some(block => !isRecord(block)
-      || block['type'] !== 'text' || typeof block['text'] !== 'string'))) return null;
-    const text = typeof content === 'string' ? content : textOfContent(content);
-    if (text !== '') {
-      const label = instruction ? type.split('/')[0] : user ? 'user' : 'checkpoint';
-      protectedText.push(`[${label}]${newline}${text}`);
-    }
+/**
+ * The user and developer messages of a summarized span, verbatim under their
+ * labels. Rows the plugin wrote itself (summaries, folds,
+ * checkpoints) are not the user's words and stay out.
+ */
+export function userDeveloperTextOf(session: TieredFoldSession,
+  foldedSeqs: readonly number[]): string {
+  const items: PutItem[] = [];
+  for (const seq of foldedSeqs) {
+    const ev = session.eventAt?.(seq);
+    if (!isRecord(ev)) continue;
+    const developer = ev['type'] === 'developer/message';
+    if (!developer && ev['type'] !== 'user/message') continue;
+    const message = messageOfEvent(session, ev);
+    const source = sourceKindOfUser(ev, message);
+    const user = source === 'user' || (source === null && !isReplacementEvent(ev));
+    if (!developer && !user) continue;
+    const text = verbatimTextOf(message);
+    if (text === '') continue;
+    items.push(developer ? { kind: 'other', label: 'developer', text } : { kind: 'user', text });
   }
-  const evidence = foldItemsOf(session, leaves, copyOriginBySeq, keptNodeIds, false, barBytes)
-    .filter(item => item.kind === 'kept' || item.kind === 'skill');
-  const kept = renderFoldedContext(evidence);
-  if (kept !== '') protectedText.push(kept);
-  return protectedText.join(newline.repeat(2));
+  return renderPutItems(items);
 }
 
 /** The card: the condensed history, then the tail. */

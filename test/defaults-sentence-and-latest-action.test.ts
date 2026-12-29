@@ -246,9 +246,9 @@ test('the page prints the tier sentence with the percent and the count', async (
     "the sentence is the ticket's own: \"T1 auto cremate every new > X% (Xk)\"",
   );
   const words = leaves(tree);
-  const at = words.indexOf('T2 queue a fold at the compaction point if post T1 total >');
+  const at = words.indexOf('Escalation: next tier runs if the total after a tier is >');
   assert.deepEqual(words.slice(at, at + 3),
-    ['T2 queue a fold at the compaction point if post T1 total >', '40% (160k)', ''],
+    ['Escalation: next tier runs if the total after a tier is >', '40% (160k)', ''],
     'every row names its own bar, with the count that bar sits at');
 
   let active = 'zh';
@@ -409,10 +409,8 @@ test('the override on shows every parent tier and no stored text',
     const tree = client.render(dock.component, { sessionId: 's-1' });
     assert.equal(rangeOf(tree, 'T1 auto cremate every new >')?.props?.['value'], '70',
       'T1 is the parent\'s 70%, not the child\'s stored 30%');
-    assert.equal(rangeOf(tree, 'T2 queue a fold at the compaction point if post T1 total >')
+    assert.equal(rangeOf(tree, 'Escalation: next tier runs if the total after a tier is >')
       ?.props?.['value'], '50', 'T2 is the parent\'s 50%, not the child\'s 45%');
-    assert.equal(rangeOf(tree, 'T3 compact if post T2 total >')?.props?.['value'], '80',
-      'T3 is the parent\'s 80%, not the child\'s 60%');
     assert.doesNotMatch(textOf(tree), /stored/iu,
       'no tier row prints a stored reading from the child\'s file');
   });

@@ -24,7 +24,6 @@ export interface TieredSpliceInput {
   readonly shadowedSeqs: readonly number[];
   readonly capturedSurface: readonly number[];
   readonly replacementText: string;
-  readonly minimumSavedTokens?: number;
   readonly estimateMessage?: (msg: unknown) => number;
   readonly flush?: (session: TieredSpliceSession) => Promise<void>;
   readonly signal?: AbortSignal;
@@ -63,7 +62,6 @@ export type TieredSpliceOutcome =
         | 'aborted'
         | 'surface-changed'
         | 'no-shrink'
-        | 'insufficient-savings'
         | 'append-failed';
       readonly shadowedTokenCount?: number;
       readonly replacementTokenCount?: number;
@@ -93,7 +91,7 @@ export type TieredSpliceQuote =
     }
   | {
       readonly ok: false;
-      readonly reason: 'empty-replacement' | 'aborted' | 'surface-changed' | 'no-shrink' | 'insufficient-savings';
+      readonly reason: 'empty-replacement' | 'aborted' | 'surface-changed' | 'no-shrink';
       readonly shadowedTokenCount?: number;
       readonly replacementTokenCount?: number;
     };
@@ -314,11 +312,10 @@ export function quoteTieredSpan(input: TieredSpliceInput): TieredSpliceQuote {
     racoonsBytes,
   };
 
-  const savedTokens = shadowedTokenCount - replacementTokenCount;
-  if (!(savedTokens > 0) || savedTokens < (input.minimumSavedTokens ?? 0)) {
+  if (!(replacementTokenCount < shadowedTokenCount)) {
     return {
       ok: false,
-      reason: savedTokens > 0 ? 'insufficient-savings' : 'no-shrink',
+      reason: 'no-shrink',
       shadowedTokenCount,
       replacementTokenCount,
     };

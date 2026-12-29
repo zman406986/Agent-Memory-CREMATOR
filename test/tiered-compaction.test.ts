@@ -15,10 +15,11 @@ import { runT3Summary } from '../src/t3-summary.js';
 import { applyT2Fold, applyT3Summary, foldReachesLine, quoteT2Fold, runHijackPoint, runTieredBoundary }
   from '../src/tiered-compaction.js';
 import {
-  createHostCompactionProbe, createRacoonsMount, resolvePluginConfig, resolveSessionStorage,
-  resolveStorage, sameTriggerState,
+  createHostCompactionProbe, createRacoonsMount, createT3KeepUserDeveloperTextReader,
+  resolvePluginConfig, resolveSessionStorage, resolveStorage, sameTriggerState,
 } from '../src/plugin.js';
 import { handlePolicyRequest } from '../src/policy-route.js';
+import { racoonsConfigSchema } from '../src/config-schema.js';
 import type {
   DshLlmChunk, DshLlmService, DshLlmStreamOptions, DshMountContext, DshMountEvent,
   DshMountSession, DshToolResultPruner, RacoonsJournalRecord, RacoonsSessionEntry,
@@ -1207,277 +1208,6 @@ function slowCompaction(inner: DshLlmService, waitMs: number): {
     },
   };
   return { llm, signals };
-}
-
-test('early T3 rolls up old checkpoints and preserves original text across repeated cuts', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'cremator-t3-rollup-'));
-  const session = makeMockSession('sess-t3-rollup');
-  const records: RacoonsJournalRecord[] = [];
-  const original = '  旧用户原话\r\n必须逐字保留。  ';
-  const instruction = 'Keep this original developer instruction.';
-  const rawUser = session.append!('user/message', { id: 'original-user', role: 'user',
-    source: { kind: 'user' }, content: [{ type: 'text', text: original }],
-  }, { surfaceOp: 'append' })!;
-  const rawInstruction = session.append!('developer/message', { message: { role: 'developer',
-    content: [{ type: 'text', text: instruction }],
-  } }, { surfaceOp: 'append' })!;
-  const old = session.append!('user/message', { id: 'old-t3', role: 'user',
-    source: { kind: 'cremator-summary', part: 3 },
-    content: [{ type: 'text', text: `Old checkpoint facts ${'x'.repeat(210_000)}` }],
-  }, { surfaceOp: { op: 'replace', startSeq: rawUser.seq, endSeq: rawInstruction.seq },
-    sourceEventSeqs: [rawUser.seq, rawInstruction.seq],
-  })!;
-  let reading = 124_361;
-  let before = 0;
-  const systemSeq = session.surfaceNodes[0];
-  const visible = () => session.surfaceNodes.reduce((sum, seq) =>
-    sum + hostEstimateMessage(session.deriveEventMessage?.(session.eventAt?.(seq)!)), 0);
-  const asks: string[] = [];
-  const mount = createRacoonsMount({
-    config: resolvePluginConfig({ crematorStorageRoot: root, contextWindowTokens: 250_000,
-      pruneThresholdTokens: 200_000, tierThreeEarly: { mode: 'serial' },
-      tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
-    }),
-    storage: resolveStorage(undefined, root),
-    journal: record => { records.push(record); },
-    estimateMessage: hostEstimateMessage,
-    hostCompaction: async () => ({ found: true, source: 'host',
-      reading: reading + visible() - before, thresholdTokens: 150_000, windowTokens: 250_000,
-    }),
-    llm: { async *stream(options) {
-      if (options['purpose'] === 'compaction') {
-        asks.push(JSON.stringify(options.messages));
-        yield { type: 'text-delta', index: 0, text: 'Merged checkpoint facts' };
-      }
-      yield { type: 'finish', reason: 'stop' };
-    } },
-  });
-  try {
-    for (let turn = 1; turn <= 8; turn += 1) session.appendTurn(turn, 1, 'initial');
-    before = visible();
-    await mount.runStep(session, { turn: 9, step: 1 });
-    assert.ok(!session.surfaceNodes.includes(old.seq), 'the old checkpoint is replaced');
-    assert.ok(asks[0]?.includes('Old checkpoint facts'), 'the merged checkpoint sees the old summary');
-    const first = records.find(row => row.kind === 't3-summarized');
-    assert.ok(first);
-    const firstSeq = Number(first['replacementSeq']);
-    assert.ok(records.some(row => row['decision'] === 'post-prefetch-probe' && row['targetMet'] === true));
-
-    reading = 119_000;
-    for (let turn = 9; turn <= 16; turn += 1) session.appendTurn(turn, 1, 'later', 52_000);
-    const recent = session.surfaceNodes.slice(-3);
-    before = visible();
-    await mount.runStep(session, { turn: 17, step: 1 });
-    assert.equal(asks.length, 2);
-    assert.ok(asks[1]?.includes('Merged checkpoint facts'));
-    assert.ok(!session.surfaceNodes.includes(firstSeq));
-    const summaries = session.surfaceNodes.map(seq => session.eventAt?.(seq)?.data as
-      { source?: { kind?: string }; content?: { text?: string }[] } | undefined)
-      .filter(data => data?.source?.kind === 'cremator-summary');
-    assert.equal(summaries.length, 1);
-    const text = summaries[0]?.content?.[0]?.text ?? '';
-    assert.equal(text.split(original).length, 2);
-    assert.equal(text.split(instruction).length, 2);
-    assert.equal(session.surfaceNodes[0], systemSeq);
-    assert.ok(recent.every(seq => session.surfaceNodes.includes(seq)));
-  } finally {
-    await mount.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-for (const scenario of ['early', 'ready', 'near-point', 'stale', 'small-prefix', 'small-saving',
- 'deep-background', 'deep-serial', 'deep-small-prefix', 'deep-timeout', 'deep-host-miss',
-  'deep-at-point', 'deep-disable', 'deep-session'] as const) {
-  test(`automatic T3 prefetch handles a ${scenario} result at the host boundary`,
-    { timeout: 3_000 }, async () => {
-      const root = mkdtempSync(join(tmpdir(), 'cremator-t3-background-'));
-      const kit = tierLlm('keepall');
-      let answer!: () => void;
-      const answerReady = new Promise<void>(resolve => { answer = resolve; });
-      const records: RacoonsJournalRecord[] = [];
-      let requests = 0;
-      let hostReading = 50_000;
-      const deep = scenario.startsWith('deep-');
-      const serial = scenario === 'deep-serial' || scenario === 'deep-timeout';
-      const original = '  用户原话，空格和换行都要保留。\r\n下一行  ';
-      const session = makeMockSession('sess-t3-background');
-      const visibleTokens = () => session.surfaceNodes.reduce((sum, seq) => {
-        const event = session.eventAt?.(seq);
-        const row = event === undefined ? null : session.deriveEventMessage?.(event);
-        return sum + (row == null ? 0 : hostEstimateMessage(row));
-      }, 0);
-      let measuredBeforeStep: number | null = null;
-      const config = resolvePluginConfig({
-        crematorStorageRoot: root,
-        contextWindowTokens: 250_000,
-        pruneThresholdTokens: 200_000,
-        ...(scenario === 'deep-disable' || scenario === 'deep-session' ? { tierThreePrefetch: true } : {}),
-        ...(deep ? { tierThreeEarly: { mode: scenario === 'deep-session' ? 'off' : serial ? 'serial' : 'background',
-          ...(scenario === 'deep-timeout' ? { serialTimeoutMs: 15 } : {}),
-        } } : { tierThreePrefetch: true }),
-        tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4 },
-      });
-      let earlySetting = config.tierThreeEarly;
-      const mount = createRacoonsMount({
-        config,
-        readEarlyT3: () => earlySetting,
-        storage: resolveStorage(undefined, root),
-        journal: (record) => { records.push(record); },
-        estimateMessage: hostEstimateMessage,
-        hostCompaction: async () => {
-          const visible = visibleTokens();
-          measuredBeforeStep ??= visible;
-          const hostOverhead = scenario === 'deep-host-miss'
-            && records.some(record => record.kind === 't3-summarized') ? 30_000 : 0;
-          return { found: true, source: 'host', reading: hostReading + visible - measuredBeforeStep + hostOverhead,
-            thresholdTokens: 150_000, windowTokens: 250_000 };
-        },
-        llm: {
-          async *stream(options) {
-            if (options['purpose'] === 'compaction') {
-              requests += 1;
-              if (deep) assert.ok(Number.isSafeInteger(options.maxTokens) && options.maxTokens! >= 256);
-              await answerReady;
-            }
-            yield* kit.llm.stream(options);
-          },
-        },
-      });
-      try {
-        if (scenario === 'deep-session') {
-          mount.writeSessionPolicy(session.id, { tierThreeEarly: { mode: 'background' } });
-        }
-        const payloadByScenario = {
-          early: 22_000, ready: 45_000, 'near-point': 22_000, stale: 45_000,
-          'small-prefix': 2_400, 'small-saving': 10_000,
-          'deep-background': 50_000, 'deep-serial': 50_000, 'deep-small-prefix': 22_000,
-          'deep-timeout': 50_000, 'deep-host-miss': 50_000, 'deep-at-point': 50_000,
-          'deep-disable': 50_000, 'deep-session': 50_000,
-        };
-        if (deep) session.append!('user/message', {
-          id: 'old-verbatim-user', role: 'user', source: { kind: 'user' },
-          content: [{ type: 'text', text: original }],
-        }, { surfaceOp: 'append' });
-        for (let turn = 1; turn <= 8; turn += 1) {
-          session.appendTurn(turn, 1, 'old', payloadByScenario[scenario]);
-        }
-        await mount.runStep(session, { turn: 9, step: 1 });
-        hostReading = 118_000;
-        measuredBeforeStep = null;
-        mount.observe(session, session.emitUsage(hostReading, 9, 1));
-        if (serial) {
-          const recentRows = session.surfaceNodes.slice(-3);
-          let stepReturned = false;
-          const run = mount.runStep(session, { turn: 10, step: 1 }).then(() => { stepReturned = true; });
-          if (scenario === 'deep-timeout') {
-            await run;
-            assert.equal(requests, 1);
-            assert.ok(records.some(row => row.kind === 't3-summary-skipped' && row['reason'] === 'timeout'));
-            assert.ok(!records.some(row => row.kind === 't3-summarized'));
-            return;
-          }
-          await new Promise<void>(resolve => { setImmediate(resolve); });
-          assert.equal(requests, 1);
-          assert.equal(stepReturned, false, 'the triggering step waits for serial T3');
-          answer();
-          await run;
-          const summary = records.find(row => row.kind === 't3-summarized');
-          const replacement = session.eventAt?.(Number(summary?.['replacementSeq']));
-          const text = replacement?.data as { content?: { text: string }[] } | undefined;
-          assert.ok(text?.content?.[0]?.text.includes(original));
-          assert.ok(recentRows.every(seq => session.surfaceNodes.includes(seq)));
-          assert.ok(records.some(row => row['decision'] === 'post-prefetch-probe' && row['targetMet'] === true));
-          return;
-        }
-        await mount.runStep(session, { turn: 10, step: 1 });
-        if (scenario === 'small-prefix' || scenario === 'deep-small-prefix') {
-          assert.equal(requests, 0, 'even removing the entire prefix would save too little');
-          assert.ok(records.some(record => record['reason'] === (deep ? 'insufficient-summary-budget' : 'insufficient-prefix')));
-          await mount.runStep(session, { turn: 10, step: 2 });
-          assert.equal(records.filter(record => record['decision'] === 'prepare-t3').length, 1);
-          return;
-        }
-        assert.equal(requests, 1, 'the summary starts before the native point is due');
-        assert.ok(!records.some(record => record.kind === 't3-summarized'),
-          'the step returns with the summary request still blocked');
-
-        if (scenario === 'deep-disable' || scenario === 'deep-session') {
-          if (scenario === 'deep-session') {
-            mount.writeSessionPolicy(session.id, { tierThreeEarly: { mode: 'off' } });
-          } else {
-            earlySetting = resolvePluginConfig({ tierThreeEarly: { mode: 'off' } }).tierThreeEarly;
-          }
-          measuredBeforeStep = null;
-          await mount.runStep(session, { turn: 10, step: 2 });
-          answer();
-          await new Promise<void>(resolve => { setImmediate(resolve); });
-          await mount.runStep(session, { turn: 11, step: 1 });
-          assert.ok(!records.some(record => record.kind === 't3-summarized'));
-          assert.equal(requests, 1, 'the disabled setting overrides the legacy prefetch flag');
-          return;
-        }
-
-        const tail = session.appendTurn(10, 1, 'new').resultEvent.seq;
-        measuredBeforeStep = null;
-        await mount.runStep(session, { turn: 10, step: 2 });
-        assert.equal(requests, 1, 'the next live step reuses the in-flight request');
-        if (scenario === 'stale') {
-          const original = session.surfaceNodes[1]!;
-          session.append!('user/message', {
-            id: 'changed-old-user', role: 'user', source: { kind: 'user' },
-            content: [{ type: 'text', text: 'The original requirement changed.' }],
-          }, { surfaceOp: { op: 'replace', startSeq: original, endSeq: original } });
-        }
-        answer();
-        await new Promise<void>(resolve => { setImmediate(resolve); });
-        hostReading = (deep && scenario !== 'deep-at-point') || scenario === 'early' || scenario === 'stale'
-          ? 118_000 : 150_011;
-        measuredBeforeStep = null;
-        await mount.runStep(session, { turn: 11, step: 1 });
-        const summary = records.find(record => record.kind === 't3-summarized');
-        if (scenario === 'small-saving') {
-          assert.equal(summary, undefined, 'the result cannot free enough room at the host point');
-          assert.ok(records.some(record => record['reason'] === 'insufficient-savings'));
-          return;
-        }
-        if (scenario === 'stale') {
-          assert.equal(summary, undefined, 'the result for the previous prefix is discarded');
-          assert.equal(requests, 2, 'a fresh request begins for the changed prefix');
-          return;
-        }
-        assert.ok(summary, JSON.stringify(records.filter(record => record.kind.includes('tier')
-          || record.kind.startsWith('t3-') || record.kind === 'prune-error')));
-        assert.equal(requests, 1, 'the prepared result is reused');
-        assert.ok(session.surfaceNodes.includes(tail), 'the new tail survives the replacement');
-        const probe = records.find(record => record['decision'] === 'post-prefetch-probe');
-        assert.ok(probe, 'the request is remeasured after the replacement');
-        const reading = Number(probe['reading']);
-        if (deep) {
-          const replacement = session.eventAt?.(Number(summary['replacementSeq']));
-          const text = replacement?.data as { content?: { text: string }[] } | undefined;
-          assert.ok(text?.content?.[0]?.text.includes(original));
-          const target = scenario === 'deep-at-point' ? 135_000 : 85_000;
-          assert.equal(probe['targetReading'], target);
-          assert.equal(probe['targetMet'], scenario !== 'deep-host-miss');
-          assert.equal(reading <= target, scenario !== 'deep-host-miss');
-          return;
-        }
-        assert.ok(reading <= (scenario === 'near-point' ? 135_000 : 112_500));
-        if (scenario === 'near-point') assert.ok(reading > 112_500, `a useful smaller saving still lands, got ${reading}`);
-        if (scenario === 'early') {
-          assert.ok(reading <= 110_500, 'the early replacement frees at least 7,500 tokens');
-          hostReading = reading;
-          measuredBeforeStep = null;
-          await mount.runStep(session, { turn: 11, step: 2 });
-          assert.equal(requests, 1, 'the lower reading does not queue another summary');
-        }
-      } finally {
-        answer();
-        await mount.close();
-        rmSync(root, { recursive: true, force: true });
-      }
-    });
 }
 
 /** One real mount to the hijack's paid tier-3 ask through the shipped call sites; the card holds the whole tail, so the summary runs on later turns. */
@@ -4606,6 +4336,133 @@ test('a changed host answer for one pair reaches every running session', async (
     await mount.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the background switch gates the early T3; off prepares nothing', async () => {
+  const cases = [
+    { name: 'on, tiered compaction on', prunePrefetch: true, tiered: true, early: true },
+    { name: 'off', prunePrefetch: false, tiered: true, early: false },
+    { name: 'on, tiered compaction off', prunePrefetch: true, tiered: false, early: false },
+  ];
+  for (const scenario of cases) {
+    const root = mkdtempSync(join(tmpdir(), 'cremator-t3-prefetch-'));
+    const records: RacoonsJournalRecord[] = [];
+    const kit = tierLlm('keepall');
+    const config = resolvePluginConfig({
+      crematorStorageRoot: root,
+      contextWindowTokens: 200_000,
+      pruneAskGrammar: '3option',
+      prunePrefetch: scenario.prunePrefetch,
+      tieredCompaction: scenario.tiered
+        ? { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.7 } : false,
+    });
+    const mount = createRacoonsMount({
+      config,
+      storage: resolveStorage(undefined, config.crematorStorageRoot),
+      llm: kit.llm,
+      journal: (record) => { records.push(record); },
+      estimateMessage: hostEstimateMessage,
+      // Near the host point but under it: the early T3 starts at 78% of the threshold.
+      hostCompaction: async () => ({ found: true, source: 'host', reading: 170_000,
+        thresholdTokens: 200_000, windowTokens: 200_000 }),
+    });
+    try {
+      const session = makeMockSession(`sess-t3-prefetch-${scenario.name}`);
+      for (let t = 1; t <= 12; t += 1) session.appendTurn(t, 1, 'seed', 20_000);
+      await mount.runStep(session, { turn: 13, step: 1 });
+      await new Promise<void>((done) => { setTimeout(done, 20); });
+      await mount.runStep(session, { turn: 14, step: 1 });
+      const prepares = records.filter(r => r.kind === 'tier-hijack' && r['decision'] === 'prepare-t3');
+      const summaries = records.filter(r => r.kind === 't3-summarized');
+      assert.equal(kit.compactionAsks(), scenario.early ? 1 : 0,
+        `${scenario.name}: the early T3 follows the background switch`);
+      assert.equal(prepares.length, scenario.early ? 1 : 0, `${scenario.name}: the prepare line`);
+      assert.equal(summaries.length, scenario.early ? 1 : 0,
+        `${scenario.name}: the prepared summary lands on the next step`);
+    } finally {
+      await mount.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('on, the T3 summary carries the user and developer messages word for word; off keeps the text as today', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cremator-t3-keep-'));
+  const kit = tierLlm('keepall');
+  const config = resolvePluginConfig({
+    crematorStorageRoot: root,
+    contextWindowTokens: 200_000,
+    pruneAskGrammar: '3option',
+    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.7 },
+  });
+  const mount = createRacoonsMount({
+    config,
+    storage: resolveStorage(undefined, config.crematorStorageRoot),
+    llm: kit.llm,
+    estimateMessage: hostEstimateMessage,
+  });
+  const summarize = async (id: string, keep: boolean): Promise<string> => {
+    const session = makeMockSession(id);
+    for (let t = 1; t <= 3; t += 1) session.appendTurn(t, 1, 'old', 20_000);
+    session.append('user/message', { id: 'u-keep', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '  KEEP USER LINE\r\nverbatim  ' }] }, { surfaceOp: 'append' });
+    session.append('developer/message', { message: { id: 'd-keep', role: 'developer',
+      content: [{ type: 'text', text: 'KEEP DEVELOPER LINE' }] } }, { surfaceOp: 'append' });
+    session.append('user/message', { id: 'u-old-summary', role: 'user', source: { kind: 'cremator-summary' },
+      content: [{ type: 'text', text: 'OLD SUMMARY ROW' }] }, { surfaceOp: 'append' });
+    for (let t = 4; t <= 9; t += 1) session.appendTurn(t, 1, 'late', 20_000);
+    const initial = await mount.runStep(session, { turn: 10, step: 1 });
+    const records: RacoonsJournalRecord[] = [];
+    const applied = await applyT3Summary({
+      session, entry: initial.entry, tiered: config.tieredCompaction!, turn: 10, step: 1,
+      llm: kit.llm, estimateMessage: hostEstimateMessage,
+      journal: (kind, fields) => { records.push({ kind, atMs: 1, ...fields } as RacoonsJournalRecord); },
+      ...(keep ? { t3KeepUserDeveloperText: true } : {}),
+    });
+    assert.equal(applied.applied, true, 'the summary is written');
+    const row = records.find(r => r.kind === 't3-summarized');
+    const replacement = session.eventAt?.(row!['replacementSeq'] as number);
+    return (replacement?.data as { content: readonly { text: string }[] }).content[0]!.text;
+  };
+  try {
+    const off = await summarize('sess-t3-keep-off', false);
+    assert.ok(off.includes('checkpoint body'), 'off: the card holds the summary');
+    assert.equal(off.includes('KEEP USER LINE') || off.includes('KEEP DEVELOPER LINE'), false,
+      'off: the user and developer text is not carried');
+    const on = await summarize('sess-t3-keep-on', true);
+    assert.ok(on.indexOf('checkpoint body') < on.indexOf('[user]\n  KEEP USER LINE'),
+      'on: the summary text leads the card');
+    assert.ok(on.includes('[user]\n  KEEP USER LINE\r\nverbatim  '), 'the user text stays word for word');
+    assert.ok(on.includes('[developer]\nKEEP DEVELOPER LINE'), 'the developer text stays word for word');
+    assert.equal(on.includes('OLD SUMMARY ROW'), false, 'a prior summary is not carried again');
+    assert.ok(on.indexOf('KEEP DEVELOPER LINE') < on.lastIndexOf('[tool result]'),
+      'the carried text sits under the summary and above the tail');
+  } finally {
+    await mount.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the T3 option is a volatile field the plugin reads at every use', () => {
+  const warns: string[] = [];
+  const live = { value: false };
+  const read = createT3KeepUserDeveloperTextReader({ get: () => live.value },
+    (message) => { warns.push(message); });
+  assert.equal(read(), false);
+  live.value = true;
+  assert.equal(read(), true, 'a change on the config page is seen with no restart');
+  const validated = racoonsConfigSchema['~standard'].validate({ t3KeepUserDeveloperText: true }) as {
+    issues?: unknown; value?: { t3KeepUserDeveloperText?: { get(): unknown } };
+  };
+  assert.equal(validated.issues, undefined);
+  assert.equal(validated.value?.t3KeepUserDeveloperText?.get(), true, 'the schema hands the plugin a live value');
+  assert.equal(createT3KeepUserDeveloperTextReader(true, () => {})(), true, 'a plain true reads as on');
+  assert.equal(createT3KeepUserDeveloperTextReader(undefined, () => {})(), false, 'nothing stored reads as off');
+  const bad = createT3KeepUserDeveloperTextReader('yes', (message) => { warns.push(message); });
+  assert.equal(bad(), false);
+  assert.equal(bad(), false);
+  assert.deepEqual(warns, ['t3KeepUserDeveloperText is not a true/false value; it is read as off'],
+    'a bad value is named once');
 });
 
 runSuite("test/tiered-compaction.test.ts");
