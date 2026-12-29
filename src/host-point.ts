@@ -4,11 +4,14 @@ export const HOST_COMPACTION_THRESHOLD_RATIO = 0.8;
 
 export const HOST_COMPACTION_HEADROOM_TOKENS = 65_536;
 
+export type HostCompactionThresholdContract = 'reserved' | 'flat';
+
 export interface HostPointInput {
   readonly windowTokens: number | null;
   readonly reservedCompletionTokens: number | null;
   readonly ratio?: number;
   readonly headroomTokens?: number;
+  readonly contract?: HostCompactionThresholdContract;
 }
 
 export function hostPointOf(input: HostPointInput): number | null {
@@ -18,13 +21,19 @@ export function hostPointOf(input: HostPointInput): number | null {
   if (windowTokens === null || !Number.isSafeInteger(windowTokens) || windowTokens <= 0) {
     return null;
   }
+  if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) return null;
+  if (!Number.isSafeInteger(headroomTokens) || headroomTokens < 0) return null;
+  if (input.contract === 'flat') {
+    const pressureBudget = windowTokens - headroomTokens;
+    if (pressureBudget <= 0) return null;
+    const point = Math.floor(Math.min(windowTokens * ratio, pressureBudget));
+    return point > 0 ? point : null;
+  }
   if (reservedCompletionTokens === null
     || !Number.isSafeInteger(reservedCompletionTokens)
     || reservedCompletionTokens < 0) {
     return null;
   }
-  if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) return null;
-  if (!Number.isSafeInteger(headroomTokens) || headroomTokens < 0) return null;
   const messageBudget = windowTokens - reservedCompletionTokens;
   const pressureBudget = messageBudget - headroomTokens;
   if (messageBudget <= 0 || pressureBudget <= 0) return null;

@@ -12,7 +12,7 @@ import { createDshSessionServices } from './support/dsh-session-fixture.js';
 
 
 const WINDOW = 500_000;
-const POINT = 400_000;
+let POINT = 400_000;
 const PROVIDER = 'sim-provider';
 const MODEL = 'sim-model';
 const OVERSIZED = 'x'.repeat(12_000);
@@ -144,7 +144,7 @@ function seed(live: RealSession): void {
     content: [{ type: 'text', text: 'Read the file.' }] }, { surfaceOp: 'append' });
   live.append('user/message', { role: 'user', id: randomUUID(), source: { kind: 'user' },
     content: [{ type: 'text', text: 'Earlier notes. '.repeat(2_000) }] }, { surfaceOp: 'append' });
-  step(live, 1, 1, { inputTokens: 397_400, outputTokens: 200, totalTokens: 397_600, cacheReadTokens: 0 },
+  step(live, 1, 1, { inputTokens: POINT - 2_600, outputTokens: 200, totalTokens: POINT - 2_400, cacheReadTokens: 0 },
     OVERSIZED);
 }
 
@@ -214,6 +214,8 @@ async function withHost(t: CaseContext, body: (host: Host, journal: Row[], home:
   prepare?: (host: Host, home: string) => void): Promise<void> {
   const host = await hostOf(t);
   if (host === null) return;
+  const hostCompaction = host.ctx.get('compaction') as Row;
+  POINT = Math.floor(Math.min(WINDOW * Number(hostCompaction.config.thresholdRatio), WINDOW - Number(hostCompaction.config.headroomTokens)));
   const home = String(process.env.DSH_HOME);
   let journal: Row[] = [];
   try {
@@ -248,7 +250,7 @@ function nativeCompaction(host: Host, turn: number): void {
 
 test('a manual tier-1 press over the line, then a host compaction, then a tier 1 due: it fires and the chain starts', async (t) => {
   await withHost(t, async (host, journal) => {
-    await boundary(host, 1, 2, billed(397_600));
+    await boundary(host, 1, 2, billed(POINT - 2_400));
     host.live.append('step/start', { turn: 1, step: 3 });
     const card = await press(host, 'cremate', 1, 3);
     assert.ok(card['kind'] !== 'error' || !/busy/i.test(String(card['text'])),
@@ -263,14 +265,14 @@ test('a manual tier-1 press over the line, then a host compaction, then a tier 1
     nativeCompaction(host, 2);
     await boundary(host, 2, 2, billed(120_000));
     await boundary(host, 2, 3, billed(220_100));
-    await boundary(host, 2, 4, billed(400_100));
+    await boundary(host, 2, 4, billed(POINT + 100));
     const fired = kinds(journal.slice(beforeCompaction), 'prune-threshold')
       .filter((row) => row['crossed'] === true);
     assert.ok(fired.length >= 1, `the later tier 1 fired by itself: ${trail(journal).slice(-600)}`);
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
     const beforeHostPoint = journal.length;
-    await boundary(host, 2, 5, billed(400_100));
+    await boundary(host, 2, 5, billed(POINT + 100));
     const chains = kinds(journal.slice(beforeHostPoint), 'tier-hijack');
     assert.equal(chains.length, 1, `the chain started at the point: ${trail(journal).slice(-600)}`);
     assert.equal(chains[0]?.['turn'], 2);
@@ -280,10 +282,10 @@ test('a manual tier-1 press over the line, then a host compaction, then a tier 1
 
 test('a manual tier-1 press over the line, then the host point at the next boundary: the chain starts', async (t) => {
   await withHost(t, async (host, journal) => {
-    await boundary(host, 1, 2, billed(397_600));
+    await boundary(host, 1, 2, billed(POINT - 2_400));
     host.live.append('step/start', { turn: 1, step: 3 });
     await press(host, 'cremate', 1, 3);
-    step(host.live, 1, 3, billed(400_100), 'small');
+    step(host.live, 1, 3, billed(POINT + 100), 'small');
     host.live.append('step/start', { turn: 2, step: 1 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
@@ -292,7 +294,7 @@ test('a manual tier-1 press over the line, then the host point at the next bound
     const rows = journal.slice(beforeHostPoint);
     const held = kinds(rows, 'prune-threshold').filter((row) => row['t2Queued'] === true);
     assert.ok(held.length >= 1, `the press's pass armed the hold: ${trail(journal).slice(-400)}`);
-    step(host.live, 2, 1, billed(400_100), 'small');
+    step(host.live, 2, 1, billed(POINT + 100), 'small');
     const chains = kinds(rows, 'tier-hijack');
     assert.equal(chains.length, 1,
       `the chain started at the point with the press's hold standing: ${trail(journal).slice(-500)}`);
@@ -312,7 +314,7 @@ test('host trim stands down below the point and the next step runs the chain abo
     assert.equal(prune.length, 1, `one prune row: ${trail(journal).slice(-300)}`);
     assert.equal(prune[0]?.['decision'], 'stand-down');
     assert.equal(kinds(journal, 'tier-hijack').length, 0);
-    step(host.live, 1, 2, { inputTokens: 399_373, outputTokens: 1_103, totalTokens: 400_476, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 627, outputTokens: 1_103, totalTokens: POINT + 476, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `step 2 reads ${reading}, at or over the point`);
@@ -332,7 +334,7 @@ function modelSelection(host: Host, reasoningEffort: string): void {
 
 test('a model/selection on the same route, then the point due before the next request: the chain starts', async (t) => {
   await withHost(t, async (host, journal) => {
-    await boundary(host, 1, 2, billed(400_204));
+    await boundary(host, 1, 2, billed(POINT + 204));
     assert.equal(kinds(journal, 'tier-hijack-prune').length, 1, `one prune row: ${trail(journal).slice(-300)}`);
     modelSelection(host, 'high');
     host.live.append('step/start', { turn: 1, step: 3 });
@@ -348,9 +350,9 @@ test('a model/selection on the same route, then the point due before the next re
 
 test('a model/selection on the same route, then one request, then the point: the chain starts', async (t) => {
   await withHost(t, async (host, journal) => {
-    await boundary(host, 1, 2, billed(400_204));
+    await boundary(host, 1, 2, billed(POINT + 204));
     modelSelection(host, 'high');
-    await boundary(host, 1, 3, billed(400_476));
+    await boundary(host, 1, 3, billed(POINT + 476));
     host.live.append('step/start', { turn: 1, step: 4 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);

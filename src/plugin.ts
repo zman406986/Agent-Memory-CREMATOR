@@ -48,6 +48,8 @@ import { registerCremateRoute } from './cremate-route.js';
 import { registerPolicyRoute, windowSourceOf } from './policy-route.js';
 import type { PolicyTriggerView } from './policy-route.js';
 import { hostPointOf, t1TargetOf } from './host-point.js';
+import type { HostCompactionThresholdContract } from './host-point.js';
+import { hostThresholdContractOf } from './host-threshold-contract.js';
 import { runRecordOnlyPrune, PRUNE_COMMAND } from './prune.js';
 import type { RecordOnlyPruneOutcome } from './prune.js';
 import { CREMATE_COMMAND_NAME, createCremateCommand, cremateMarkerOf,
@@ -388,6 +390,9 @@ export type HostCompactionPoint =
       readonly windowTokens: number;
       readonly source: 'host' | 'fallback';
       readonly reason?: string;
+      readonly thresholdContract?: HostCompactionThresholdContract;
+      readonly thresholdRatio?: number;
+      readonly thresholdHeadroomTokens?: number;
     }
   | { readonly found: false; readonly reason: string };
 
@@ -520,6 +525,9 @@ export interface RacoonsSessionEntry {
   windowAskTurn: number | null;
   hostPointTokens: number | null;
   hostPointSource: 'host' | 'documented-defaults';
+  hostCompactionThresholdContract: HostCompactionThresholdContract | null;
+  hostCompactionThresholdRatio: number | null;
+  hostCompactionThresholdHeadroomTokens: number | null;
   requestEstimate: { readonly revision: string; readonly inputTokens: number } | null;
   billedPromptTokens: number | null;
   lastAssistantOutputTokens: number | null;
@@ -2290,6 +2298,9 @@ const hijackLockJournaled = new Map<string, number>();
       windowAskTurn: null,
       hostPointTokens: null,
       hostPointSource: 'documented-defaults',
+      hostCompactionThresholdContract: null,
+      hostCompactionThresholdRatio: null,
+      hostCompactionThresholdHeadroomTokens: null,
       requestEstimate: null, usageSeen: new Set<string>(), pendingForgets, floorBytes,
       floorProvider: (config.floorBytes === undefined || config.floorBytes === null)
         ? (openingRoute?.provider ?? null) : null,
@@ -5616,6 +5627,9 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
   seenAgents: ReadonlyMap<string, unknown> = new Map()):
   (session: DshMountSession, fallback: HostCompactionFallback,
     signal?: AbortSignal) => Promise<HostCompactionPoint> {
+  let detectedThresholdContract: HostCompactionThresholdContract | null = null;
+  let detectedThresholdRatio: number | null = null;
+  let detectedThresholdHeadroomTokens: number | null = null;
   return async (session, fallback, signal) => {
     let reason: string | null = null;
     let reserved = 0;
@@ -5651,21 +5665,33 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
           if (policy === null) {
             reason = 'no-host-threshold-config';
           } else {
-            const threshold = hostPointOf({ windowTokens,
-              reservedCompletionTokens: reserved, ratio: policy.ratio,
-              headroomTokens: policy.headroomTokens });
-            if (threshold === null) {
-              reason = 'host-threshold-unreachable';
+            const measurement = (meter['measure'] as (live: unknown, requestHeader?: unknown) => unknown)
+              (session, header);
+            const reading = isRecord(measurement) && typeof measurement['totalTokens'] === 'number'
+              ? measurement['totalTokens'] : null;
+            if (reading === null || !Number.isFinite(reading)) {
+              reason = 'no-host-reading';
             } else {
-              const measurement = (meter['measure'] as (live: unknown, requestHeader?: unknown) => unknown)
-                (session, header);
-              const reading = isRecord(measurement) && typeof measurement['totalTokens'] === 'number'
-                ? measurement['totalTokens'] : null;
-              if (reading === null || !Number.isFinite(reading)) {
-                reason = 'no-host-reading';
+              if (detectedThresholdContract === null && typeof agent !== 'undefined') {
+                detectedThresholdContract = await hostThresholdContractOf({ compactor, agent,
+                  provider, model, windowTokens, reservedCompletionTokens: reserved,
+                  ratio: policy.ratio, headroomTokens: policy.headroomTokens, measurement });
+                if (detectedThresholdContract !== null) {
+                  detectedThresholdRatio = policy.ratio;
+                  detectedThresholdHeadroomTokens = policy.headroomTokens;
+                }
+              }
+              const threshold = hostPointOf({ windowTokens,
+                reservedCompletionTokens: reserved, ratio: policy.ratio,
+                headroomTokens: policy.headroomTokens,
+                ...(detectedThresholdContract === null ? {} : { contract: detectedThresholdContract }) });
+              if (threshold === null) {
+                reason = 'host-threshold-unreachable';
               } else {
                 return { found: true, reading, thresholdTokens: threshold,
-                  windowTokens, source: 'host' };
+                  windowTokens, source: 'host',
+                  ...(detectedThresholdContract === null ? {} : { thresholdContract: detectedThresholdContract,
+                    thresholdRatio: policy.ratio, thresholdHeadroomTokens: policy.headroomTokens }) };
               }
             }
           }
@@ -5682,12 +5708,19 @@ export function createHostCompactionProbe(ctx: DshMountContext, llm: DshLlmServi
     if (windowTokens === null) {
       return { found: false, reason: `${reason ?? 'host-unreachable'}+no-window` };
     }
-    const threshold = hostPointOf({ windowTokens, reservedCompletionTokens: reserved });
+    const threshold = hostPointOf({ windowTokens, reservedCompletionTokens: reserved,
+      ...(detectedThresholdContract === null ? {} : { contract: detectedThresholdContract,
+        ...(detectedThresholdRatio === null ? {} : { ratio: detectedThresholdRatio }),
+        ...(detectedThresholdHeadroomTokens === null ? {} : {
+          headroomTokens: detectedThresholdHeadroomTokens }) }) });
     if (threshold === null) {
       return { found: false, reason: `${reason ?? 'host-unreachable'}+host-threshold-unreachable` };
     }
     return { found: true, reading, thresholdTokens: threshold, windowTokens,
-      source: 'fallback', reason: reason ?? 'host-unreachable' };
+      source: 'fallback', reason: reason ?? 'host-unreachable',
+      ...(detectedThresholdContract === null ? {} : { thresholdContract: detectedThresholdContract,
+        ...(detectedThresholdRatio === null ? {} : { thresholdRatio: detectedThresholdRatio }),
+        ...(detectedThresholdHeadroomTokens === null ? {} : { thresholdHeadroomTokens: detectedThresholdHeadroomTokens }) }) };
   };
 }
 
@@ -6160,10 +6193,24 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
           pruneStalls.delete(session.id);
         }
       };
-      const hostCompaction = createHostCompactionProbe(ctx, llm,
+      const hostCompactionProbe = createHostCompactionProbe(ctx, llm,
         (provider, model) => mount.storedWindowOf(provider, model),
         (provider, model) => mount.storedCompletionDefaultOf(provider, model),
         seenAgents);
+      const hostCompaction: typeof hostCompactionProbe = async (session, fallback, signal) => {
+        const point = await hostCompactionProbe(session, fallback, signal);
+        const entry = mount.sessions.get(session.id);
+        if (entry !== undefined && point.found && point.thresholdContract !== undefined) {
+          entry.hostCompactionThresholdContract = point.thresholdContract;
+          if (point.thresholdRatio !== undefined) {
+            entry.hostCompactionThresholdRatio = point.thresholdRatio;
+          }
+          if (point.thresholdHeadroomTokens !== undefined) {
+            entry.hostCompactionThresholdHeadroomTokens = point.thresholdHeadroomTokens;
+          }
+        }
+        return point;
+      };
       const hostToolResultPrunerOf = (sessionId: string): DshToolResultPruner | undefined => {
         const agent = liveAgentOf(ctx, seenAgents, sessionId);
         const hostPruner = compactionServiceOf(ctx, agent, 'toolResultPruner');

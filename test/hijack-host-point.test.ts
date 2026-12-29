@@ -4,12 +4,15 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runSuite, test } from './support/cases.mjs';
 import { createRacoonsPlugin, resolveSessionStorage } from '../src/plugin.js';
+import { hostPointOf } from '../src/host-point.js';
 import type { RacoonsJournalRecord } from '../src/plugin.js';
 import { createDshHost } from './support/dsh-hijack-host.js';
 import type { CaseContext, Host, RealSession, Row } from './support/dsh-hijack-host.js';
 
 const WINDOW = 500_000;
-const POINT = 400_000;
+let POINT = 400_000;
+let PRESET_POINT = 78_464;
+let REPLY_POINT = 246_464;
 const PROVIDER = 'sim-provider';
 const MODEL = 'sim-model';
 const OVERSIZED = 'x'.repeat(12_000);
@@ -29,7 +32,7 @@ async function press(host: Host, name: 'cremate' | 'cremate-t2', turn: number, s
     agent, commandId: `command-${name}`, rawInput: '', signal: new AbortController().signal });
 }
 function overThePoint(host: Host, stepNumber: number): void {
-  step(host.live, 1, stepNumber, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+  step(host.live, 1, stepNumber, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
   host.live.append('step/start', { turn: 1, step: stepNumber + 1 });
 }
 
@@ -54,6 +57,23 @@ async function hostOf(t: CaseContext, pruner = true, preset = false): Promise<Ho
       return routeHasWindow ? (preset ? 400_000 : WINDOW) : undefined;
     },
   });
+}
+
+function setHostPoints(host: Host): void {
+  POINT = hostPointForTest(host, WINDOW, 0) ?? POINT;
+  PRESET_POINT = hostPointForTest(host, 400_000, 256_000) ?? PRESET_POINT;
+  REPLY_POINT = hostPointForTest(host, 400_000, 88_000) ?? REPLY_POINT;
+}
+function hostPointForTest(host: Host, windowTokens: number,
+  reservedCompletionTokens: number): number | null {
+  const presets = host.ctx.get('agentPresets') as Row | undefined;
+  const compactor = (typeof presets?.['serviceFor'] === 'function'
+    ? presets['serviceFor'](host.agent, 'compaction') : undefined) ?? host.ctx.get('compaction') as Row;
+  const config = compactor['config'] as Row;
+  const contract = Number(config['thresholdRatio']) === 0.9 ? 'flat' : 'reserved';
+  return hostPointOf({ windowTokens, reservedCompletionTokens,
+    ratio: Number(config['thresholdRatio']), headroomTokens: Number(config['headroomTokens']),
+    contract });
 }
 
 function step(live: RealSession, turn: number, stepNumber: number, usage: Row, resultText: string, maxTokens?: number): void {
@@ -87,7 +107,7 @@ function seed(live: RealSession, preset = false, options: SeedOptions = {}): voi
   live.append('user/message', { role: 'user', id: randomUUID(), source: { kind: 'user' },
     content: [{ type: 'text', text: options.notes ?? 'Earlier notes. '.repeat(2_000) }] },
   { surfaceOp: 'append' });
-  const inputTokens = options.inputTokens ?? (preset ? 70_000 : 397_400);
+  const inputTokens = options.inputTokens ?? (preset ? PRESET_POINT - 8_464 : POINT - 2_600);
   step(live, 1, 1, { inputTokens, outputTokens: 200, totalTokens: inputTokens + 200, cacheReadTokens: 0 },
     preset ? 'small' : OVERSIZED, preset ? 256_000 : undefined);
   if (!preset) live.append('step/start', { turn: 1, step: 2 });
@@ -141,6 +161,7 @@ async function withHost(t: CaseContext, body: (host: Host, journal: Row[], home:
   answerAfterMs = 0;
   const host = await hostOf(t, pruner === 'present', preset);
   if (host === null) return;
+  setHostPoints(host);
   const { home } = host;
   seed(host.live, preset, seedOptions);
   prepare?.(host, home);
@@ -154,28 +175,28 @@ test('the preset host point takes the jump before native compaction', async (t) 
   await withHost(t, async (host, journal) => {
     assert.equal(host.ctx.get('compaction'), undefined);
     assert.equal(host.ctx.get('toolResultPruner'), undefined);
-    assert.ok(host.meter() < 78_464);
+    assert.ok(host.meter() < PRESET_POINT);
     await preStep(host, 1, 2);
     host.live.append('step/start', { turn: 1, step: 2 });
     step(host.live, 1, 2,
-      { inputTokens: 75_000, outputTokens: 1_000, totalTokens: 76_000, cacheReadTokens: 0 },
+      { inputTokens: PRESET_POINT - 3_464, outputTokens: 1_000, totalTokens: PRESET_POINT - 2_464, cacheReadTokens: 0 },
       OVERSIZED, 256_000);
     const before = host.meter();
-    assert.ok(before >= 78_464 && before < 100_000);
+    assert.ok(before >= PRESET_POINT && before < PRESET_POINT + 21_536);
     const from = host.live.seq;
     await preStep(host, 1, 3);
     const prune = kinds(journal, 'tier-hijack-prune').at(-1);
     assert.equal(prune?.['source'], 'host');
-    assert.equal(prune?.['thresholdTokens'], 78_464);
-    assert.ok(host.meter() < 78_464);
+    assert.equal(prune?.['thresholdTokens'], PRESET_POINT);
+    assert.ok(host.meter() < PRESET_POINT);
     assert.deepEqual(typesBetween(host.live, from), [
       'compaction/prune', 'tool/result',
     ]);
     host.live.append('step/start', { turn: 1, step: 3 });
     step(host.live, 1, 3,
-      { inputTokens: 79_000, outputTokens: 1_000, totalTokens: 80_000, cacheReadTokens: 0 },
+      { inputTokens: PRESET_POINT + 536, outputTokens: 1_000, totalTokens: PRESET_POINT + 1_536, cacheReadTokens: 0 },
       'small', 256_000);
-    assert.ok(host.meter() >= 78_464 && host.meter() < 100_000);
+    assert.ok(host.meter() >= PRESET_POINT && host.meter() < PRESET_POINT + 21_536);
     await preStep(host, 1, 4);
     assert.equal(kinds(journal, 'tier-hijack').length, 1,
       'the second reading stays over the point and starts the chain');
@@ -198,7 +219,7 @@ test('a lower reply limit takes effect at the next header in a resumed session',
         'small', 88_000);
       assert.ok(host.meter() >= 78_464 && host.meter() < 100_000);
       await preStep(host, 1, n + 1);
-      assert.equal(kinds(journal, 'prune-threshold').at(-1)?.['hostPoint'], 246_464);
+      assert.equal(kinds(journal, 'prune-threshold').at(-1)?.['hostPoint'], REPLY_POINT);
     }
     assert.equal(kinds(journal, 'tier-hijack-t1').length, 0);
     assert.equal(kinds(journal, 'native-compaction').length, 0);
@@ -240,7 +261,7 @@ test('the host meter crosses its point when fixed context exceeds low provider u
     }
     assert.ok(billedPromptTokens !== null, 'the seed records provider usage');
     assert.equal(billedPromptTokens, 20_000, 'the provider usage row stays below the host point');
-    assert.ok(reading >= 78_464 && reading > billedPromptTokens,
+    assert.ok(reading >= PRESET_POINT && reading > billedPromptTokens,
       `the DSH meter reading ${reading} crosses the host point above billed prompt ${billedPromptTokens}`);
     const tokenMeter = host.ctx.get('tokenMeter') as Row;
     const measurement = (tokenMeter['measure'] as (session: unknown, header?: unknown) => Row)(
@@ -255,7 +276,7 @@ test('the host meter crosses its point when fixed context exceeds low provider u
       'the host point attempts tier 1 using the DSH reading');
   }, true, undefined, HOST_WINDOW, 'absent', true, {
     inputTokens: 20_000,
-    notes: 'Earlier notes. '.repeat(24_000),
+    notes: 'Earlier notes. '.repeat(Math.ceil(24_000 * PRESET_POINT / 78_464)),
   });
 });
 
@@ -279,7 +300,7 @@ test('a counted tier-1 crossing runs once when host trim drops below the point',
     step(host.live, 1, 2, { inputTokens: 120_000, outputTokens: 200, totalTokens: 120_200, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     await preStep(host, 1, 3);
-    step(host.live, 1, 3, { inputTokens: 397_400, outputTokens: 200, totalTokens: 397_600, cacheReadTokens: 0 }, OVERSIZED);
+    step(host.live, 1, 3, { inputTokens: POINT - 2_600, outputTokens: 200, totalTokens: POINT - 2_400, cacheReadTokens: 0 }, OVERSIZED);
     host.live.append('step/start', { turn: 1, step: 4 });
     assert.ok(host.meter() >= POINT);
     const before = journal.length;
@@ -323,7 +344,7 @@ test('a host with no pruner proceeds at the depth reading', async (t) => {
 test('the next boundary: prompt plus output over the point starts the chain before the host compacts', async (t) => {
   await withHost(t, async (host, journal) => {
     await preStep(host, 1, 2);
-    step(host.live, 1, 2, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point ${POINT}`);
@@ -341,7 +362,7 @@ test('the next boundary: prompt plus output over the point starts the chain befo
 test('control: with no product mounted the host compacts on the same boundary', async (t) => {
   await withHost(t, async (host) => {
     await preStep(host, 1, 2);
-    step(host.live, 1, 2, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     const seq = host.live.seq;
     await preStep(host, 1, 3);
@@ -353,7 +374,7 @@ test('control: with no product mounted the host compacts on the same boundary', 
 test('a due host point the gate refuses is named: a typed manual request writes tier-hijack-off', async (t) => {
   await withHost(t, async (host, journal) => {
     await preStep(host, 1, 2);
-    step(host.live, 1, 2, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     const typed = host.live.append('user/message', { role: 'user', id: randomUUID(), source: { kind: 'user' },
       content: [{ type: 'text', text: '/cremate' }] }, { surfaceOp: 'append' });
@@ -376,14 +397,14 @@ test('a due host point the gate refuses is named: a typed manual request writes 
 test('an automatic tier-1 pass that ends over the line does not silence the chain at the host point', async (t) => {
   await withHost(t, async (host, journal) => {
     await preStep(host, 1, 2);
-    step(host.live, 1, 2, { inputTokens: 249_000, outputTokens: 1_100, totalTokens: 250_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 151_000, outputTokens: 1_100, totalTokens: POINT - 149_900, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 3 });
     await preStep(host, 1, 3);
-    step(host.live, 1, 3, { inputTokens: 353_900, outputTokens: 1_100, totalTokens: 355_000, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 3, { inputTokens: POINT - 46_100, outputTokens: 1_100, totalTokens: POINT - 45_000, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 4 });
     await preStep(host, 1, 4);
     const afterPass = host.meter();
-    step(host.live, 1, 4, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 4, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 1, step: 5 });
     const reading = host.meter();
     assert.ok(reading >= POINT, `the reading ${reading} is at or over the point`);
@@ -444,7 +465,7 @@ test('the host has not answered yet: the boundary stands aside and prices nothin
     await preStep(host, 1, 3);
     assert.equal(kinds(journal, 'tier-hijack-prune').length, 0,
       `no host point is priced: rows ${typesBetween(host.live, seq).join(',')}`);
-  }, true, () => { answerAfterMs = 200; }, HOST_WINDOW);
+  }, true, () => { answerAfterMs = 200; }, HOST_WINDOW, 'present', false, { inputTokens: 397_400 });
 });
 
 test('a route whose model info names no window is named once, and nothing automatic runs', async (t) => {
@@ -466,15 +487,15 @@ test('a route whose model info names no window is named once, and nothing automa
 test('a manual tier-2 press in a turn without a step leaves the later automatic tier 1 and the chain free', async (t) => {
   await withHost(t, async (host, journal) => {
     await preStep(host, 1, 2);
-    step(host.live, 1, 2, { inputTokens: 249_000, outputTokens: 1_100, totalTokens: 250_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 1, 2, { inputTokens: POINT - 151_000, outputTokens: 1_100, totalTokens: POINT - 149_900, cacheReadTokens: 0 }, 'small');
     const card = await press(host, 'cremate-t2', 2, 1);
     assert.ok(card['kind'] !== 'error' || !/busy/i.test(String(card['text'])),
       `the press was taken: ${JSON.stringify(card).slice(0, 200)}`);
     host.live.append('step/start', { turn: 3, step: 1 });
-    step(host.live, 3, 1, { inputTokens: 249_000, outputTokens: 1_100, totalTokens: 250_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 3, 1, { inputTokens: POINT - 151_000, outputTokens: 1_100, totalTokens: POINT - 149_900, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 3, step: 2 });
     await preStep(host, 3, 2);
-    step(host.live, 3, 2, { inputTokens: 399_000, outputTokens: 1_100, totalTokens: 400_100, cacheReadTokens: 0 }, 'small');
+    step(host.live, 3, 2, { inputTokens: POINT - 1_000, outputTokens: 1_100, totalTokens: POINT + 100, cacheReadTokens: 0 }, 'small');
     host.live.append('step/start', { turn: 3, step: 3 });
     const windowStore = new Map<string, number>([[`${PROVIDER}\u0000${MODEL}`, WINDOW]]);
     const pressProbe = await (await import('../src/plugin.js')).createHostCompactionProbe(
@@ -498,6 +519,7 @@ test('a manual tier-2 press in a turn without a step leaves the later automatic 
 test('the default plugin writes its journal into the session folder', async (t) => {
   const host = await hostOf(t);
   if (host === null) return;
+  setHostPoints(host);
   const { home } = host;
   const root = join(home, 'storage-root');
   mkdirSync(root, { recursive: true });

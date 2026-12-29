@@ -59,6 +59,12 @@ export function hostPointFor(entry: RacoonsSessionEntry): number | null {
     windowTokens: entry.windowTokens,
     reservedCompletionTokens:
       entry.hostReservedKnown ? entry.hostReservedCompletionTokens : null,
+    ...(entry.hostCompactionThresholdContract === null ? {}
+      : { contract: entry.hostCompactionThresholdContract }),
+    ...(entry.hostCompactionThresholdRatio === null ? {}
+      : { ratio: entry.hostCompactionThresholdRatio }),
+    ...(entry.hostCompactionThresholdHeadroomTokens === null ? {}
+      : { headroomTokens: entry.hostCompactionThresholdHeadroomTokens }),
   });
 }
 
@@ -112,5 +118,3 @@ export function triggerViewOf(entry: RacoonsSessionEntry): PolicyTriggerView {
     }),
   };
 }
-
-
