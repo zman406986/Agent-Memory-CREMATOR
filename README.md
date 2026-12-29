@@ -1,52 +1,60 @@
 # CREMATOR · 记忆焚化工
 
-Compaction Reinvented, Erase Meaningless Agent Token Overhead Reversibly.
-
-CREMATOR is a TypeScript library for coding agents. It removes tool output that is provably dead, or
-that the agent marks as forgotten, soon after it lands. It works by subtraction: it removes what is
-dead or marked forgotten and leaves a short record — a negative fact for a failed search — rather
-than rewriting history into summaries.
+CREMATOR keeps long coding sessions from filling up with details the agent no longer needs. The
+agent decides what to drop and can retrieve the original text if it needs it again. CREMATOR is a
+TypeScript library with plugins for dsh and OpenCode.
 
 [English](README.md) · [中文](README.zh-CN.md)
 
-## Why
-
-A coding agent's context fills with tool output that may no longer matter. Traditional compaction, which is basically asking the agent to summarize, is lossy and often causes needless re-reads of the same files, filling up agent context with junk again. Some existing tools attempt deterministic tool-result removal or truncation, but that cannot tell useful results from true garbage, and can incur the same lossy result.
-
-CREMATOR favors choice-driven forgetting over summarization, letting the agent decide what memory to burn away when no longer needed.
+A long coding session can fill up with old logs, file reads, and searches that went nowhere. Built-in
+compaction asks the agent to summarize the session when its context window is nearly full. If that
+summary loses an instruction or an important finding, the agent may spend the next few turns
+reopening files and retracing its steps. CREMATOR asks the agent to make smaller decisions earlier,
+while it can still tell which details matter to the task.
 
 ## Performance
 
-Across continuous 105-task coding sessions, CREMATOR v0.2.0 finished all three runs without a host compaction, its fold taking the compaction's place, at a median of 39.8% less billed than control runs. The earlier shape, v0.1.3 (tool results only), delays compaction and saves tokens, against turn-matched unmodified harness runs, proving the efficacy of the tool's components, which deliver even at incomplete shapes.
+In a 105-task benchmark drawn from SWE-rebench and SWE-bench-Live, CREMATOR v0.2.0 cut median token
+use by **36.3%** and the median DeepSeek bill by **39.8%** compared with stock dsh. Each run took 752
+to 855 assistant turns. CREMATOR folded older history when dsh was due to compact, and all three
+runs finished without a native dsh compaction.
 
-[![Peak prompt tokens per assistant turn in three runs: with the library (black) against the unmodified harness (grey)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
+[![Peak prompt tokens per assistant turn for CREMATOR (black) and stock dsh (gray)](runs-vs-unmodified.png)](runs-vs-unmodified.png)
 
-**CREMATOR v0.2.0 against unmodified runs (these pairs used dsh v0.2.3)**
+**CREMATOR v0.2.0 on dsh v0.2.3**
 
-| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| Setup | Tasks solved | First fold or compaction (turn) | Folds or compactions | Total tokens (M) | DeepSeek cost | Token savings | Cost savings |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| CREMATOR v0.2.0 (Scope expanded) | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
-| Unmodified harness | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
+| CREMATOR v0.2.0 | 70 | 466† | 1† | 128.4 | $0.79 | 36.3% | 39.8% |
+| Stock dsh | 71 | 238 | 4 | 201.8 | $1.32 | — | — |
 
-**The earlier shape against earlier unmodified runs (these pairs used dsh v0.2.1)**
+**CREMATOR v0.1.3 on dsh v0.2.1**
 
-| Condition (n = 3) | Solved (median) | First compaction (median turn) | Compactions (median) | Total tokens (M, median) | DeepSeek cost (USD, median) | Token savings | Cost savings |
+| Setup | Tasks solved | First compaction (turn) | Compactions | Total tokens (M) | DeepSeek cost | Token savings | Cost savings |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| CREMATOR v0.1.3 (tool-results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
-| Unmodified harness | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
+| CREMATOR v0.1.3 (tool results only) | 73 | 448 | 2 | 156.3 | $1.29 | 34.5% | 15.3% |
+| Stock dsh | 70 | 288 | 4 | 238.6 | $1.52 | — | — |
 
-Median results across three 105-task continuous sessions per condition on dsh (400,000-token window). Total tokens and cost include main turns, removal queries, and host compactions or folds; savings are measured against each condition's unmodified run. † Fold in the compaction's place.
+Results are medians from three 105-task sessions per setup with a 400,000-token context window.
+Totals include regular turns, cleanup requests, folds, and compactions. † Counts CREMATOR folds.
 
-From the paper ([paper.pdf](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf)).
+[Read the benchmark paper](https://github.com/zman406986/Agent-Memory-CREMATOR/blob/main/paper.pdf).
 
 ## How it works
 
-CREMATOR works primarily by scheduling judgement passes (Tier 1) when new context reaches a preset threshold. It sends the agent a table with one row per memory candidate and asks which rows it can safely forget. Each forgotten row is replaced by a tombstone saying what and why was deleted, preventing re-reading, and carries a recall id, which the agent can use to get the text back.
+1. **Tier 1 removes what the agent chooses to forget.** Once enough new tokens accumulate, CREMATOR
+   gives the agent a table of items it can drop in whole or in part. It applies the agent's choices
+   and leaves the decision turn out of the working context. Removed content leaves a record called
+   a tombstone. The agent can use its recall ID to retrieve the original bytes until a later fold or
+   summary covers that part of the session.
+2. **Tier 2 folds older history.** When the host is about to compact, CREMATOR can turn older tool
+   activity into a brief record of what happened, in order. The fold keeps user messages, loaded
+   skills, selected reasoning, and key material kept by Tier 1.
+3. **Tier 3 summarizes older history.** CREMATOR uses a summary if folding alone can't free enough
+   space.
 
-If the context is still too large after the pass (usually several hundred turns into the session), a more aggressive step (Tier 2) takes compaction's place: folds older history but preserving user messages, key reasoning and tool-results, and skills evoked, so the agent still remembers the complete journey of how it got here, but with details about the first few hundred steps simplified. Tier 3 is a summary-based fallback, expected to be useful only when turn numbers rise into the thousands.
-
-Two illustrative ask-table rows; below them, one tombstone. That forget drops a whole result, so the
-tombstone names no line ranges:
+Here are two rows the agent might see in a Tier 1 pass. It drops the entire first result, so the
+tombstone needs only the file path, a description, and a recall ID.
 
 ```text
 1. [Read] src/needle.ts (call #1) — line 1 of 3 ends with "first line" · line 3 of 3 ends with "third line" [3 lines]
@@ -55,39 +63,35 @@ tombstone names no line ranges:
 [not retained] src/needle.ts — about: auth retry path · necromancy recall:sha256:…
 ```
 
-Shared session settings are in the CREMATOR popover; per-model settings are on the config page of the CREMATOR plugin row. By default every model uses one set of settings: whether CREMATOR runs on its own, and the size at which the Tier 1 pass starts.
+## Settings
 
-- To give a model its own settings, open that page, turn on "differentiate settings for different models", pick the model, then set "Auto cremate for this model" and "T1 trigger size for this model" (a percent of the model's context window, or a token count).
-- "subagents always inherit parent session's settings" is a second switch. On, a subagent uses the parent session's settings, whatever model it runs. A forked session is not changed by it.
-- With the first switch off, every model uses the one set of settings, as before.
-- On OpenCode the same settings are written in its JSON config.
+In dsh, use the CREMATOR plugin settings or the popover below the conversation to adjust the shared
+settings. By default, all models share the same automatic cleanup setting and Tier 1 trigger size.
+
+- To configure a model separately, turn on **differentiate settings for different models** on the
+  plugin settings page. Select the model and set **Auto cremate for this model** and **T1 trigger
+  size for this model**. You can enter a token count or a percentage of the model's context window.
+- Turn on **subagents always inherit parent session's settings** to make subagents use the parent
+  session's settings regardless of their model. The switch applies only to subagents.
+- In OpenCode, set these options under `crematorModelSettings` in `opencode.json`.
 
 ## Install
 
 Requires Node `>=22.16.0 <23.0.0 || >=24.0.0`.
 
-On dsh, install the bundle. One command, and the mount (the adapter the harness instantiates) comes with it:
+### dsh
 
 ```sh
 dsh plugin --profile web add cremator-dsh
 ```
 
-The Plugins page then lists CREMATOR and the slash menu shows `/cremate`; a typed `/cremate` message
-triggers the same pass.
+CREMATOR appears on the Plugins page after installation. Choose `/cremate` from the slash menu or
+type it into the conversation to run Tier 1 on demand.
 
-For OpenCode, or to use either adapter as a library without the dsh mount:
+### OpenCode
 
-```sh
-npm install cremator-dsh
-npm install cremator-opencode
-```
-
-`@cremator/core` installs automatically.
-
-### OpenCode settings
-
-For OpenCode 2.6 and later, list both packages in the `plugins` list of `opencode.json`; a local path
-must be a folder, not a package file. Options go under the plugin's `options`.
+On OpenCode 2.6 or later, add both packages to `plugins` in `opencode.json`. If you use a local path,
+point it at the package directory. Set adapter options under `options`.
 
 ```json
 {
@@ -100,33 +104,33 @@ must be a folder, not a package file. Options go under the plugin's `options`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `crematorStorageRoot` | `<home>/.cremator/opencode` | Folder for each session's ledger, saved bytes and settings files; an absolute path. |
-| `excludeTools` | none | Tool names whose definitions CREMATOR drops from the model's request. |
-| `crematorAskGrammar` | none | `"prune-two-option"`, the only value, turns on the Tier 1 ask: the table that asks the agent what to forget. |
-| `crematorAskScope` | `results` | `results` asks about tool results only; `expanded` also about tool-call arguments and the agent's reasoning blocks. `expanded` when `crematorTieredCompaction` is on. |
-| `crematorContextWindowTokens` | none | The context window in tokens. Unset, the window OpenCode reports for the model is used; with no window, automatic passes stay off. |
-| `crematorPruneThresholdTokens` | none | New tokens that start a Tier 1 pass; `100000` when `crematorTieredCompaction` is on. |
-| `crematorDedupeClasses` | both off | `supersededByReread` and `callEcho`: removals CREMATOR proves without asking the agent; set a class to `true` to turn it on. |
-| `crematorAskTimeoutMs` | `300000` | Milliseconds CREMATOR waits for the agent's answer to the ask; `0` is the default. |
-| `crematorTieredCompaction` | off | `true` turns on the Tier 2 fold and the Tier 3 summary with their defaults; an object sets `pruneThresholdTokens`, `t2PostPassRatio`, `tierLineRatio` and `keepReasoningTurns`. |
+| `crematorStorageRoot` | `<home>/.cremator/opencode` | Absolute path to the directory for session ledgers, saved content, and settings. |
+| `excludeTools` | none | List of tools to hide from the model. |
+| `crematorAskGrammar` | none | Set to `"prune-two-option"` to enable Tier 1 decisions. |
+| `crematorAskScope` | `results` | `results` covers tool results. `expanded` also covers tool-call arguments and reasoning and is the default when `crematorTieredCompaction` is on. |
+| `crematorContextWindowTokens` | none | Overrides the model's context window in tokens. Automatic passes need a window from either this option or OpenCode. |
+| `crematorPruneThresholdTokens` | none | Number of new tokens that trigger a Tier 1 pass. Defaults to `100000` when `crematorTieredCompaction` is on. |
+| `crematorDedupeClasses` | both off | Set `supersededByReread` or `callEcho` to `true` to remove those duplicates automatically. |
+| `crematorAskTimeoutMs` | `300000` | Time in milliseconds to wait for the agent's decision. `0` disables the deadline. |
+| `crematorTieredCompaction` | off | Set to `true` to enable Tier 2 and Tier 3. Use an object to configure `pruneThresholdTokens`, `t2PostPassRatio`, `tierLineRatio`, and `keepReasoningTurns`. |
 | `crematorModelSettings` | none | `differentiateModels`, `subagentsInheritParent`, and per-model `enabled`, `t1Percent` and `t1Tokens` under `models`. |
 
 ## Packages
 
 | Package | What it carries |
 | --- | --- |
-| `@cremator/core` | Meter, episodes, rules, cremation families, guard, ledger, revert planner, engine; the core never imports harness code. |
-| `cremator-dsh` | dsh adapter: seam mapping, the mount entry, the `forget` and `necromancy` tools (`necromancy` restores forgotten bytes by recall id). |
-| `cremator-opencode` | OpenCode adapter: a thin seam mapping over OpenCode 2.4.0's context hooks and menu parts. |
-| `cremator-opencode-gui` | OpenCode 2.6.0 and later panel: the CREMATOR pill and the session settings popover; it drives `cremator-opencode`. |
+| `@cremator/core` | The shared engine. It tracks context, applies removals, and backs up forgotten content. |
+| `cremator-dsh` | The dsh plugin and the `forget` and `necromancy` tools. `necromancy` restores forgotten bytes by recall ID. |
+| `cremator-opencode` | The adapter for OpenCode's context and tool hooks. |
+| `cremator-opencode-gui` | The CREMATOR status indicator and session settings popover for OpenCode 2.6 and later. |
 
-Install with `npm install cremator-dsh` or `npm install cremator-opencode`;
-`@cremator/core` installs as a dependency.
+To use an adapter as a library, run `npm install cremator-dsh` or `npm install cremator-opencode`.
+Both install `@cremator/core` as a dependency.
 
-## Limitations
+## Other harnesses
 
-CREMATOR needs four seams: result interception, history rewrite or programmatic revert, additive
-tool registration, and an at-rest hook (a hook that runs between model calls). A harness missing any
-of them is unsupported. Making it work on a harness it does not support today, such as Claude Code,
-Codex or WorkBuddy, is possible in principle, by intercepting and routing the model's requests
-before and after they reach the harness, but that is future work.
+A native adapter needs four capabilities. It must be able to intercept tool results, rewrite or
+revert history, register additional tools, and run between model calls. dsh and OpenCode are the
+supported harnesses. If you want to try a fork for Claude Code, Codex, or WorkBuddy, one approach is a
+proxy between the harness and the model API. Headroom and Billion-Context are examples of how that
+can work.
