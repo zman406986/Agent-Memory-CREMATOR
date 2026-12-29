@@ -15,10 +15,11 @@ import { runT3Summary } from '../src/t3-summary.js';
 import { applyT2Fold, applyT3Summary, foldReachesLine, quoteT2Fold, runHijackPoint, runTieredBoundary }
   from '../src/tiered-compaction.js';
 import {
-  createHostCompactionProbe, createRacoonsMount, resolvePluginConfig, resolveSessionStorage,
-  resolveStorage, sameTriggerState,
+  createHostCompactionProbe, createRacoonsMount, createT3KeepUserDeveloperTextReader,
+  resolvePluginConfig, resolveSessionStorage, resolveStorage, sameTriggerState,
 } from '../src/plugin.js';
 import { handlePolicyRequest } from '../src/policy-route.js';
+import { racoonsConfigSchema } from '../src/config-schema.js';
 import type {
   DshLlmChunk, DshLlmService, DshLlmStreamOptions, DshMountContext, DshMountEvent,
   DshMountSession, DshToolResultPruner, RacoonsJournalRecord, RacoonsSessionEntry,
@@ -4335,6 +4336,133 @@ test('a changed host answer for one pair reaches every running session', async (
     await mount.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the background switch gates the early T3; off prepares nothing', async () => {
+  const cases = [
+    { name: 'on, tiered compaction on', prunePrefetch: true, tiered: true, early: true },
+    { name: 'off', prunePrefetch: false, tiered: true, early: false },
+    { name: 'on, tiered compaction off', prunePrefetch: true, tiered: false, early: false },
+  ];
+  for (const scenario of cases) {
+    const root = mkdtempSync(join(tmpdir(), 'cremator-t3-prefetch-'));
+    const records: RacoonsJournalRecord[] = [];
+    const kit = tierLlm('keepall');
+    const config = resolvePluginConfig({
+      crematorStorageRoot: root,
+      contextWindowTokens: 200_000,
+      pruneAskGrammar: '3option',
+      prunePrefetch: scenario.prunePrefetch,
+      tieredCompaction: scenario.tiered
+        ? { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.7 } : false,
+    });
+    const mount = createRacoonsMount({
+      config,
+      storage: resolveStorage(undefined, config.crematorStorageRoot),
+      llm: kit.llm,
+      journal: (record) => { records.push(record); },
+      estimateMessage: hostEstimateMessage,
+      // Near the host point but under it: the early T3 starts at 78% of the threshold.
+      hostCompaction: async () => ({ found: true, source: 'host', reading: 170_000,
+        thresholdTokens: 200_000, windowTokens: 200_000 }),
+    });
+    try {
+      const session = makeMockSession(`sess-t3-prefetch-${scenario.name}`);
+      for (let t = 1; t <= 12; t += 1) session.appendTurn(t, 1, 'seed', 20_000);
+      await mount.runStep(session, { turn: 13, step: 1 });
+      await new Promise<void>((done) => { setTimeout(done, 20); });
+      await mount.runStep(session, { turn: 14, step: 1 });
+      const prepares = records.filter(r => r.kind === 'tier-hijack' && r['decision'] === 'prepare-t3');
+      const summaries = records.filter(r => r.kind === 't3-summarized');
+      assert.equal(kit.compactionAsks(), scenario.early ? 1 : 0,
+        `${scenario.name}: the early T3 follows the background switch`);
+      assert.equal(prepares.length, scenario.early ? 1 : 0, `${scenario.name}: the prepare line`);
+      assert.equal(summaries.length, scenario.early ? 1 : 0,
+        `${scenario.name}: the prepared summary lands on the next step`);
+    } finally {
+      await mount.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('on, the T3 summary carries the user and developer messages word for word; off keeps the text as today', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cremator-t3-keep-'));
+  const kit = tierLlm('keepall');
+  const config = resolvePluginConfig({
+    crematorStorageRoot: root,
+    contextWindowTokens: 200_000,
+    pruneAskGrammar: '3option',
+    tieredCompaction: { ...HISTORIC_TIERED, keepReasoningTurns: 4, tierLineRatio: 0.7 },
+  });
+  const mount = createRacoonsMount({
+    config,
+    storage: resolveStorage(undefined, config.crematorStorageRoot),
+    llm: kit.llm,
+    estimateMessage: hostEstimateMessage,
+  });
+  const summarize = async (id: string, keep: boolean): Promise<string> => {
+    const session = makeMockSession(id);
+    for (let t = 1; t <= 3; t += 1) session.appendTurn(t, 1, 'old', 20_000);
+    session.append('user/message', { id: 'u-keep', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '  KEEP USER LINE\r\nverbatim  ' }] }, { surfaceOp: 'append' });
+    session.append('developer/message', { message: { id: 'd-keep', role: 'developer',
+      content: [{ type: 'text', text: 'KEEP DEVELOPER LINE' }] } }, { surfaceOp: 'append' });
+    session.append('user/message', { id: 'u-old-summary', role: 'user', source: { kind: 'cremator-summary' },
+      content: [{ type: 'text', text: 'OLD SUMMARY ROW' }] }, { surfaceOp: 'append' });
+    for (let t = 4; t <= 9; t += 1) session.appendTurn(t, 1, 'late', 20_000);
+    const initial = await mount.runStep(session, { turn: 10, step: 1 });
+    const records: RacoonsJournalRecord[] = [];
+    const applied = await applyT3Summary({
+      session, entry: initial.entry, tiered: config.tieredCompaction!, turn: 10, step: 1,
+      llm: kit.llm, estimateMessage: hostEstimateMessage,
+      journal: (kind, fields) => { records.push({ kind, atMs: 1, ...fields } as RacoonsJournalRecord); },
+      ...(keep ? { t3KeepUserDeveloperText: true } : {}),
+    });
+    assert.equal(applied.applied, true, 'the summary is written');
+    const row = records.find(r => r.kind === 't3-summarized');
+    const replacement = session.eventAt?.(row!['replacementSeq'] as number);
+    return (replacement?.data as { content: readonly { text: string }[] }).content[0]!.text;
+  };
+  try {
+    const off = await summarize('sess-t3-keep-off', false);
+    assert.ok(off.includes('checkpoint body'), 'off: the card holds the summary');
+    assert.equal(off.includes('KEEP USER LINE') || off.includes('KEEP DEVELOPER LINE'), false,
+      'off: the user and developer text is not carried');
+    const on = await summarize('sess-t3-keep-on', true);
+    assert.ok(on.indexOf('checkpoint body') < on.indexOf('[user]\n  KEEP USER LINE'),
+      'on: the summary text leads the card');
+    assert.ok(on.includes('[user]\n  KEEP USER LINE\r\nverbatim  '), 'the user text stays word for word');
+    assert.ok(on.includes('[developer]\nKEEP DEVELOPER LINE'), 'the developer text stays word for word');
+    assert.equal(on.includes('OLD SUMMARY ROW'), false, 'a prior summary is not carried again');
+    assert.ok(on.indexOf('KEEP DEVELOPER LINE') < on.lastIndexOf('[tool result]'),
+      'the carried text sits under the summary and above the tail');
+  } finally {
+    await mount.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the T3 option is a volatile field the plugin reads at every use', () => {
+  const warns: string[] = [];
+  const live = { value: false };
+  const read = createT3KeepUserDeveloperTextReader({ get: () => live.value },
+    (message) => { warns.push(message); });
+  assert.equal(read(), false);
+  live.value = true;
+  assert.equal(read(), true, 'a change on the config page is seen with no restart');
+  const validated = racoonsConfigSchema['~standard'].validate({ t3KeepUserDeveloperText: true }) as {
+    issues?: unknown; value?: { t3KeepUserDeveloperText?: { get(): unknown } };
+  };
+  assert.equal(validated.issues, undefined);
+  assert.equal(validated.value?.t3KeepUserDeveloperText?.get(), true, 'the schema hands the plugin a live value');
+  assert.equal(createT3KeepUserDeveloperTextReader(true, () => {})(), true, 'a plain true reads as on');
+  assert.equal(createT3KeepUserDeveloperTextReader(undefined, () => {})(), false, 'nothing stored reads as off');
+  const bad = createT3KeepUserDeveloperTextReader('yes', (message) => { warns.push(message); });
+  assert.equal(bad(), false);
+  assert.equal(bad(), false);
+  assert.deepEqual(warns, ['t3KeepUserDeveloperText is not a true/false value; it is read as off'],
+    'a bad value is named once');
 });
 
 runSuite("test/tiered-compaction.test.ts");

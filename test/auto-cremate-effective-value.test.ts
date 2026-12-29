@@ -178,7 +178,7 @@ test('nothing saved shows on, and one click writes off', async (t) => {
   assert.equal(box.checked, true,
     'a session with no saved settings starts on, so the page shows on');
   assert.match(box.label, /not set/, 'the row says the value is not one the operator stored');
-  assert.deepEqual(sliderValues(tree), [50, 55, 65],
+  assert.deepEqual(sliderValues(tree), [50, 55],
     'the rows take the route numbers, not their own literals');
 
   box.click();
@@ -219,7 +219,7 @@ test('a percent the route cannot name keeps its own row and says so', async (t) 
   });
   t.after(client.restore);
   const { tree } = await answeredPage(client, {});
-  assert.deepEqual(sliderValues(tree), [25, 55, 65]);
+  assert.deepEqual(sliderValues(tree), [25, 55]);
   assert.match(textOf(tree), /effective value unknown here/,
     'the row the route could not resolve says so instead of inventing a number');
 });

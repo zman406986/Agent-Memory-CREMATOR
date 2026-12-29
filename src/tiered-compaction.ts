@@ -8,7 +8,7 @@ import type {
 import { addCrematedSums, withTriggerScale, writePruneRound } from './prune-round-store.js';
 import type { T1KeptUnit } from './prune-round-store.js';
 import type { ResolvedRacoonsStorage } from './storage.js';
-import { foldTextOf, putTextOf, withPutTail } from './t2-fold.js';
+import { foldTextOf, putTextOf, userDeveloperTextOf, withPutTail } from './t2-fold.js';
 import type { FoldCounts } from './t2-fold.js';
 import { buildT3ForkRequest, runT3Summary } from './t3-summary.js';
 import type { T3SummarySession } from './t3-summary.js';
@@ -53,7 +53,9 @@ export interface ApplyT2FoldInput {
 
 export interface ApplyT3SummaryInput extends ApplyT2FoldInput {
   readonly llm: DshLlmService | undefined;
-  readonly timeoutMs?: number;
+ readonly timeoutMs?: number;
+  /** Carry the user and developer messages of the summarized span word for word. */
+ readonly t3KeepUserDeveloperText?: boolean;
 }
 
 export interface RunTieredBoundaryInput {
@@ -116,6 +118,7 @@ export interface RunHijackPointInput {
   readonly runForcedT1?: () => Promise<ForcedT1Outcome>;
   readonly manual?: { readonly label: string };
   readonly probeHostCount?: (fallbackReading: number) => Promise<HostCompactionPoint>;
+  readonly t3KeepUserDeveloperText?: boolean;
 }
 
 export interface ManualT2Report {
@@ -425,16 +428,27 @@ async function applyFold(input: ApplyT2FoldInput, finishInput?: SpliceFinishInpu
   };
 }
 
-export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<TieredApplyResult> {
-  const { session, entry, tiered, turn, step, llm, journal, estimateMessage, flush, signal } = input;
+export interface PreparedT3Summary {
+  readonly cut: Extract<ReturnType<typeof planTieredCut>, { readonly ok: true }>;
+  readonly capturedSurface: readonly number[];
+  readonly generation: number;
+  readonly replaceGeneration: number | undefined;
+  readonly text: string;
+  /** The user and developer text under the summary; '' when the option is off. */
+  readonly userDeveloperText: string;
+}
+
+export async function prepareT3Summary(input: ApplyT3SummaryInput): Promise<PreparedT3Summary | null> {
+  const { session, entry, tiered, turn, step, llm, journal, signal } = input;
   const sessionId = entry.sessionId;
   const capturedSurface = [...(session.surface?.nodes ?? [])];
-  const capturedCompactionGen = entry.compactionGeneration;
+  const generation = entry.compactionGeneration;
+  const replaceGeneration = session.surface?.replaceGeneration;
 
   const cut = planTieredCut(session, tiered.keepReasoningTurns, entry.copyOriginBySeq);
   if (!cut.ok) {
     journal('t3-summary-skipped', { sessionId, turn, step, tier: 't3', reason: cut.reason });
-    return { applied: false };
+    return null;
   }
 
   const part = cut.priorSummaryCount + 1;
@@ -447,7 +461,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
       part,
       reason: 'no-llm-service',
     });
-    return { applied: false };
+    return null;
   }
 
   const built = buildT3ForkRequest(session as T3SummarySession, cut.prefixSeqs, part, signal);
@@ -463,7 +477,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
         ? { missingSeqs: built.missingSeqs }
         : {}),
     });
-    return { applied: false };
+    return null;
   }
 
   const result = await runT3Summary(llm, built.request, part, input.timeoutMs);
@@ -487,10 +501,19 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
       message: result.message,
       ...(result.code === undefined ? {} : { code: result.code }),
     });
-    return { applied: false };
+    return null;
   }
+  const userDeveloperText = input.t3KeepUserDeveloperText === true
+    ? userDeveloperTextOf(session, cut.foldedSeqs) : '';
+  return { cut, capturedSurface, generation, replaceGeneration, text: result.text, userDeveloperText };
+}
 
-  if (entry.compactionGeneration !== capturedCompactionGen) {
+async function commitT3Summary(input: ApplyT2FoldInput, prepared: PreparedT3Summary): Promise<TieredApplyResult> {
+  const { session, entry, turn, step, journal, estimateMessage, flush, signal } = input;
+  const { cut, capturedSurface, generation, replaceGeneration, text, userDeveloperText } = prepared;
+  const sessionId = entry.sessionId;
+  const part = cut.priorSummaryCount + 1;
+  if (entry.compactionGeneration !== generation) {
     journal('t3-summary-skipped', {
       sessionId,
       turn,
@@ -512,7 +535,7 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     endSeq: cut.endSeq,
     shadowedSeqs: cut.shadowedSeqs,
     capturedSurface,
-    replacementText: withPutTail(result.text, putTextOf(session, cut.putSeqs)),
+    replacementText: withPutTail(withPutTail(text, userDeveloperText), putTextOf(session, cut.putSeqs)),
     ...(estimateMessage === undefined ? {} : { estimateMessage }),
     ...(flush === undefined ? {} : { flush: async () => { await flush(session); } }),
     ...(signal === undefined ? {} : { signal }),
@@ -571,6 +594,11 @@ export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<Tiered
     foldCount: null,
     chatCount,
   };
+}
+
+export async function applyT3Summary(input: ApplyT3SummaryInput): Promise<TieredApplyResult> {
+  const prepared = await prepareT3Summary(input);
+  return prepared === null ? { applied: false } : commitT3Summary(input, prepared);
 }
 
 export async function runTieredBoundary(input: RunTieredBoundaryInput): Promise<TieredBoundaryOutcome> {
@@ -679,7 +707,7 @@ interface SpliceFinishOutcome {
 
 async function finishHijackSplice(input: SpliceFinishInput,
   racoonsBytes: TieredSpliceByteFacts, tier: 't2' | 't3',
-  automaticFold = false): Promise<SpliceFinishOutcome> {
+  automaticFold = false, retainedLine?: number): Promise<SpliceFinishOutcome> {
   const { session, entry, prefix, target, journal, syncPass, measureRequest } = input;
   entry.billedPromptTokens = null;
 
@@ -717,7 +745,7 @@ async function finishHijackSplice(input: SpliceFinishInput,
     const postTokens = postReading ?? input.estimate.totalTokens;
     const stored = entry.pruneTrigger.noteTierSpliceCompleted(postTokens, postScale === 'host');
     if (stored) entry.latchBaselineScale = postScale;
-    const t3SoftLine = entry.pruneTrigger.t3SoftLine;
+    const t3SoftLine = retainedLine ?? entry.pruneTrigger.t3SoftLine;
     if (t3SoftLine !== null && postTokens >= t3SoftLine) {
       entry.t3RetainedPrefixAboveHostPoint = true;
       entry.t3ArmWindowTokens = entry.windowTokens;
@@ -920,6 +948,7 @@ export async function runHijackPoint(input: RunHijackPointInput): Promise<Hijack
       ...(flush === undefined ? {} : { flush }),
       ...(signal === undefined ? {} : { signal }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(input.t3KeepUserDeveloperText === undefined ? {} : { t3KeepUserDeveloperText: input.t3KeepUserDeveloperText }),
     });
     if (applied.applied) {
       const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');
@@ -1006,6 +1035,16 @@ export interface RunTierThreeInput {
   readonly flush?: (session: DshMountSession) => Promise<void>;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly t3KeepUserDeveloperText?: boolean;
+}
+
+export async function applyPrefetchedTierThree(input: RunTierThreeInput,
+  prepared: PreparedT3Summary, thresholdTokens: number,
+  probeHostCount: NonNullable<SpliceFinishInput['probeHostCount']>): Promise<SpliceFinishOutcome | null> {
+  const applied = await commitT3Summary(input, prepared);
+  if (!applied.applied) return null;
+  input.entry.pruneTrigger.noteT3HijackAttempted();
+  return finishHijackSplice({ ...input, probeHostCount }, applied.racoonsBytes, 't3', false, thresholdTokens);
 }
 
 export async function runQueuedTierThree(input: RunTierThreeInput): Promise<HijackOutcome> {
@@ -1041,6 +1080,7 @@ export async function runQueuedTierThree(input: RunTierThreeInput): Promise<Hija
     ...(input.flush === undefined ? {} : { flush: input.flush }),
     ...(signal === undefined ? {} : { signal }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(input.t3KeepUserDeveloperText === undefined ? {} : { t3KeepUserDeveloperText: input.t3KeepUserDeveloperText }),
   });
   if (applied.applied) {
     const finished = await finishHijackSplice(input, applied.racoonsBytes, 't3');

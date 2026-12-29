@@ -130,6 +130,13 @@ function scriptedLlm(answers: readonly string[]): {
   return {
     calls,
     stream(options) {
+      // Near the host point the background switch also starts an early
+      // T3. These are tier-1 cases, so that ask gets a refusal at once.
+      if (options.purpose === 'compaction') {
+        return (async function* refuse() {
+          yield { type: 'finish', reason: 'error' };
+        })();
+      }
       const index = calls.length;
       calls.push(options);
       return (async function* emit() {
@@ -1435,6 +1442,7 @@ test('a consumed prefetch re-probes the host point below the line and skips the 
       assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 1);
       assert.equal(h.llm.calls.length, 1);
       assert.equal(h.journal.filter(line => line.kind === 'tier-hijack'
+        && line['decision'] !== 'prepare-t3'
         || line.kind === 'tier-hijack-t1' || line.kind === 'tier-hijack-fold').length, 0,
       'the post-apply probe below the threshold does not hijack or fold');
     } finally {
@@ -1609,6 +1617,7 @@ test('a failed host re-probe after consuming a prefetch clears the stale host po
       assert.equal(kinds(h.journal, 'prune-prefetch-applied').length, 1);
       assert.equal(h.llm.calls.length, 1);
       assert.equal(h.journal.filter(line => line.kind === 'tier-hijack'
+        && line['decision'] !== 'prepare-t3'
         || line.kind === 'tier-hijack-t1' || line.kind === 'tier-hijack-fold').length, 0,
       'a failed re-probe does not reuse the stale host point');
     } finally {

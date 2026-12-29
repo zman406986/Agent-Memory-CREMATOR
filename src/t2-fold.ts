@@ -697,6 +697,30 @@ export function putTextOf(session: TieredFoldSession, putSeqs: readonly number[]
   return renderPutItems(putItemsOf(session, putSeqs));
 }
 
+/**
+ * The user and developer messages of a summarized span, verbatim under their
+ * labels. Rows the plugin wrote itself (summaries, folds,
+ * checkpoints) are not the user's words and stay out.
+ */
+export function userDeveloperTextOf(session: TieredFoldSession,
+  foldedSeqs: readonly number[]): string {
+  const items: PutItem[] = [];
+  for (const seq of foldedSeqs) {
+    const ev = session.eventAt?.(seq);
+    if (!isRecord(ev)) continue;
+    const developer = ev['type'] === 'developer/message';
+    if (!developer && ev['type'] !== 'user/message') continue;
+    const message = messageOfEvent(session, ev);
+    const source = sourceKindOfUser(ev, message);
+    const user = source === 'user' || (source === null && !isReplacementEvent(ev));
+    if (!developer && !user) continue;
+    const text = verbatimTextOf(message);
+    if (text === '') continue;
+    items.push(developer ? { kind: 'other', label: 'developer', text } : { kind: 'user', text });
+  }
+  return renderPutItems(items);
+}
+
 /** The card: the condensed history, then the tail. */
 export function withPutTail(text: string, putText: string): string {
   if (putText === '') return text;

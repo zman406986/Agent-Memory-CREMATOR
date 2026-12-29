@@ -94,22 +94,27 @@ function panelView(overrides = {}) {
     tiered: true,
     enabled: true,
     t1: 25,
-    t2: 45,
-    t3: 70,
+    escalation: 45,
     t3Max: 70,
     prefetch: false,
-    stored: { auto: false, t1: false, t2: false, t3: false, stopNear: false, prefetch: false },
-    storedPercent: { t1: null, t2: null, t3: null },
+    stored: { auto: false, t1: false, escalation: false, stopNear: false, prefetch: false },
+    storedPercent: { t1: null, escalation: null },
     stopNear: true,
     foldArmed: false,
     foldAt: null,
     foldAtCompaction: false,
     ...overrides,
+    escalation: overrides.escalation !== undefined ? overrides.escalation
+      : overrides.t3 !== undefined ? overrides.t3
+        : overrides.t2 !== undefined ? overrides.t2 : 45,
   };
 }
 
 function panelDraft(overrides = {}) {
-  return { enabled: true, t1: 25, t2: 45, t3: 70, stopNear: true, prefetch: false, ...overrides };
+  return { enabled: true, t1: 25, escalation: 45, stopNear: true, prefetch: false, ...overrides,
+    escalation: overrides.escalation !== undefined ? overrides.escalation
+      : overrides.t3 !== undefined ? overrides.t3
+        : overrides.t2 !== undefined ? overrides.t2 : 45 };
 }
 
 async function loadCounterPlugin(query, React, extra) {
@@ -586,8 +591,8 @@ test('the open popover renders the settings controls from the policy view', asyn
       'Session settings',
       'Auto cremate',
       'T1 auto cremate every new >',
-      "T2 queue a fold at the compaction point if post T1 total >",
-      "T3 compact if post T2 total >",
+      "Escalation: next tier runs if the total after a tier is >",
+      "Escalation: next tier runs if the total after a tier is >",
       'Reset',
     ]) {
       assert.ok(texts.includes(label), label);
@@ -595,8 +600,8 @@ test('the open popover renders the settings controls from the policy view', asyn
     assert.ok(texts.includes('25% (100k)'));
     const ranges = inputs.filter(input => input.props.type === 'range');
     assert.deepEqual(ranges.map(range => [range.props.min, range.props.max]),
-      [['10', '99'], ['10', '99'], ['10', '99']],
-      'T1, T2 and T3 keep the independent 10..99 scale');
+      [['10', '99'], ['10', '99']],
+      'T1 and escalation keep the 10..99 scale');
     assert.ok(inputs.some(input => input.props.type === 'checkbox'
       && input.props.checked === true));
   } finally {
@@ -660,8 +665,7 @@ test('the settings popover is 396 pixels wide, 1.5 times the old 264', async () 
 });
 
 test('the dock shows the red T2/T3 warnings above 40 and clears them at 40', async () => {
-  const T2_WARNING = 'Setting T2 bar too high means T1 will do more work near the harness\' native compaction point, good for maximizing context window but bad for cost savings.';
-  const T3_WARNING = 'T3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
+  const ESCALATION_WARNING = 'Setting the escalation bar too high means tier 1 will do more work near the harness\' native compaction point, good for maximizing the context window but bad for cost savings. Tier 3 will still try to hijack compaction, which happens earlier than the set point. Manual compaction will not be hijacked.';
   const savedFetch = globalThis.fetch;
   globalThis.window = { __ModuleLoader__: { load() {} } };
   globalThis.fetch = () => Promise.resolve(okJson(policyPayload()));
@@ -672,17 +676,17 @@ test('the dock shows the red T2/T3 warnings above 40 and clears them at 40', asy
     hooks.seed(2, { left: 10, bottom: 10 });
     const hot = panelView({ t2: 41, t3: 41 });
     hooks.seed(5, hot);
-    hooks.seed(6, { enabled: true, t1: 25, t2: 41, t3: 41, stopNear: true });
+    hooks.seed(6, { enabled: true, t1: 25, t2: 41, t3: 41, escalation: 41, stopNear: true });
     const tree = hooks.render(component, 'session-1');
     const texts = treeTexts(tree);
-    assert.ok(texts.includes(T2_WARNING), 'the T2 warning renders above 40');
-    assert.ok(texts.includes(T3_WARNING), 'the T3 warning renders above 40');
+    assert.ok(texts.includes(ESCALATION_WARNING), 'the T2 warning renders above 40');
+    assert.ok(texts.includes(ESCALATION_WARNING), 'the T3 warning renders above 40');
     let warningColor = null;
     (function walk(node) {
       if (node === null || node === undefined || typeof node === 'string') return;
       if (Array.isArray(node)) { node.forEach(walk); return; }
       if (node.props && node.props.style && node.props.style.color
-        && (node.children.includes(T2_WARNING) || node.children.includes(T3_WARNING))) {
+        && (node.children.includes(ESCALATION_WARNING) || node.children.includes(ESCALATION_WARNING))) {
         warningColor = node.props.style.color;
         assert.equal(node.props.role, 'note', 'the warning carries the note role');
       }
@@ -693,32 +697,32 @@ test('the dock shows the red T2/T3 warnings above 40 and clears them at 40', asy
 
     const calm = panelView({ t2: 40, t3: 40 });
     hooks.seed(5, calm);
-    hooks.seed(6, { enabled: true, t1: 25, t2: 40, t3: 40, stopNear: true });
+    hooks.seed(6, { enabled: true, t1: 25, t2: 40, t3: 40, escalation: 40, stopNear: true });
     const calmTree = hooks.render(component, 'session-1');
-    assert.equal(treeTexts(calmTree).includes(T2_WARNING), false,
+    assert.equal(treeTexts(calmTree).includes(ESCALATION_WARNING), false,
       'the T2 warning is gone at 40');
-    assert.equal(treeTexts(calmTree).includes(T3_WARNING), false,
+    assert.equal(treeTexts(calmTree).includes(ESCALATION_WARNING), false,
       'the T3 warning is gone at 40');
 
-    const t2Input = findRange(calmTree, 'T2 queue a fold at the compaction point if post T1 total >');
+    const t2Input = findRange(calmTree, 'Escalation: next tier runs if the total after a tier is >');
     t2Input.props.onChange({ target: { value: '41' } });
     const movedTree = hooks.render(component, 'session-1');
-    assert.ok(treeTexts(movedTree).includes(T2_WARNING),
+    assert.ok(treeTexts(movedTree).includes(ESCALATION_WARNING),
       'moving T2 above 40 turns the warning on');
-    assert.equal(rangeProps(movedTree, 'T2 queue a fold at the compaction point if post T1 total >').value, '41');
+    assert.equal(rangeProps(movedTree, 'Escalation: next tier runs if the total after a tier is >').value, '41');
     assert.ok(treeTitles(movedTree).some((title) =>
-      title.includes('T2 queue a fold at the compaction point if post T1 total > 41% (164,001 tokens)')),
+      title.includes('Escalation: next tier runs if the total after a tier is > 41% (164,001 tokens)')),
     'the T2 tooltip keeps the exact count after a drag, not the short 164k label');
-    findRange(movedTree, 'T2 queue a fold at the compaction point if post T1 total >').props.onChange({ target: { value: '40' } });
+    findRange(movedTree, 'Escalation: next tier runs if the total after a tier is >').props.onChange({ target: { value: '40' } });
     const backTree = hooks.render(component, 'session-1');
-    assert.equal(treeTexts(backTree).includes(T2_WARNING), false,
+    assert.equal(treeTexts(backTree).includes(ESCALATION_WARNING), false,
       'moving T2 back to 40 turns the warning off');
-    findRange(backTree, 'T2 queue a fold at the compaction point if post T1 total >').props.onChange({ target: { value: '5' } });
+    findRange(backTree, 'Escalation: next tier runs if the total after a tier is >').props.onChange({ target: { value: '5' } });
     const floorTree = hooks.render(component, 'session-1');
-    assert.equal(rangeProps(floorTree, 'T2 queue a fold at the compaction point if post T1 total >').value, '10',
+    assert.equal(rangeProps(floorTree, 'Escalation: next tier runs if the total after a tier is >').value, '10',
       'a drag below 10 is shown and held at 10');
     assert.ok(treeTitles(floorTree).some((title) =>
-      title.includes('T2 queue a fold at the compaction point if post T1 total > 10% (40,001 tokens)')),
+      title.includes('Escalation: next tier runs if the total after a tier is > 10% (40,001 tokens)')),
     'the floored T2 tooltip names its exact 10% soft line');
   } finally {
     delete globalThis.window;
@@ -999,9 +1003,9 @@ test('the menu marks the ratios stored for this session', async () => {
     const tree = hooks.render(component, 'session-1');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).some(text => text.includes('stored')),
       'a stored T1 is marked');
-    assert.equal(treeTexts(findLabel(tree, "T2 queue a fold at the compaction point if post T1 total >")).some(text => text.includes('stored')), false,
+    assert.equal(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).some(text => text.includes('stored')), false,
       'a config T2 is not marked stored');
-    assert.equal(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).some(text => text.includes('stored')), false,
+    assert.equal(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).some(text => text.includes('stored')), false,
       'a default T3 is not marked stored');
   } finally {
     delete globalThis.window;
@@ -1131,8 +1135,8 @@ test('a drag keeps the stable 10..99 track scale', async () => {
   const payload200k = policyPayload({
     windowTokens: 200000,
     effective: {
-      enabled: true, t1TriggerRatio: 0.25, t2PostPassRatio: 0.45,
-      tierLineRatio: 0.67232, t3MaxPercent: 67, t3Tokens: 134464,
+      enabled: true, t1TriggerRatio: 0.25, t2PostPassRatio: 0.67232,
+      tierLineRatio: 0.67232, t3MaxPercent: 67, t3Tokens: 134464, t2Tokens: 134464,
     },
   });
   globalThis.fetch = (url, init) => {
@@ -1153,15 +1157,15 @@ test('a drag keeps the stable 10..99 track scale', async () => {
     tree = hooks.render(component, 'session-1');
 
     assert.deepEqual(
-      ['T1 auto cremate every new >', "T2 queue a fold at the compaction point if post T1 total >", "T3 compact if post T2 total >"].map((name) => {
+      ['T1 auto cremate every new >', "Escalation: next tier runs if the total after a tier is >", "Escalation: next tier runs if the total after a tier is >"].map((name) => {
         const range = findRange(tree, name);
         return [range.props.min, range.props.max];
       }),
       [['10', '99'], ['10', '99'], ['10', '99']],
       'all three tiers keep the independent 10..99 scale');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '67',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '67',
       'the T3 thumb sits at its stored 67%');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('67% (134k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('67% (134k)'),
       'the T3 label names the effective line and its token count');
 
     hooks.calls.length = 0;
@@ -1237,21 +1241,21 @@ test('T1 and T2 drags each move and save only their own control', async () => {
     hooks.calls.length = 0;
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     let draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
-      'the T1 drag leaves T2 and T3 where they were');
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, escalation: 45, stopNear: true, prefetch: false },
+      'the T1 drag leaves the escalation value where it was');
     runLatestTimer(timers);
     await flush();
     assert.deepEqual(puts, [{ t1TriggerRatio: 0.6 }], 'only the moved ratio is saved');
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '20' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '20' } });
     draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 20, t3: 70, stopNear: true, prefetch: false },
-      'the T2 drag leaves T1 and T3 where they were');
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, escalation: 20, stopNear: true, prefetch: false },
+      'the escalation drag leaves T1 where it was');
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ t1TriggerRatio: 0.6 }, { t2PostPassRatio: 0.2 }],
-      'each drag saved only its own ratio');
+    assert.deepEqual(puts, [{ t1TriggerRatio: 0.6 }, { t2PostPassRatio: 0.2, tierLineRatio: 0.2 }],
+      'each drag saved only its own setting');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -1399,24 +1403,24 @@ test('a tier line dragged below T1 leaves T1 untouched in display and save', asy
     tree = hooks.render(component, 'session-1');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '60' },
       'the loaded T1 is the stored 60 on the stable 10..99 scale');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '60' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '60' },
       'the loaded tier line is 60');
     hooks.calls.length = 0;
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '30' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 30, stopNear: true, prefetch: false },
-      'the tier line drag changes only the T3 draft field');
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, escalation: 30, stopNear: true, prefetch: false },
+      'the escalation drag changes only the escalation draft field');
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ tierLineRatio: 0.3 }],
-      'the tier line drag stores only the tier line, never T1');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.3, tierLineRatio: 0.3 }],
+      'the escalation drag stores both share fields to one value, never T1');
     tree = hooks.render(component, 'session-1');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '60' },
       'the answered lower line leaves the stored T1 on screen');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('60% (120k)'),
       'the T1 label names the stored 60% bar');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '30' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '30' },
       'the T3 control holds the dragged line');
   } finally {
     delete globalThis.window;
@@ -1473,7 +1477,7 @@ test('a stored T1 survives a lower tier line in the save answer', async () => {
       'the answer keeps the stored 60% T1, not the effective 30%');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('60% (120k)'),
       'the stored T1 label re-derives 120k from the shown percent, not the effective 60k');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '30' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '30' },
       'the answered tier line is 30');
   } finally {
     delete globalThis.window;
@@ -1499,7 +1503,7 @@ test('a config-only T1 keeps its bar when the tier line drops', async () => {
     trigger: { hostPointTokens: 134464, rearmAt: null },
     effective: {
       enabled: true, t1TriggerRatio: 0.5, t1Tokens: 100000,
-      t2PostPassRatio: 0.45, tierLineRatio: 0.67232, t3MaxPercent: 67, t3Tokens: 134464,
+      t2PostPassRatio: 0.67232, tierLineRatio: 0.67232, t3MaxPercent: 67, t3Tokens: 134464,
     },
   });
   globalThis.fetch = (url, init) => {
@@ -1512,7 +1516,7 @@ test('a config-only T1 keeps its bar when the tier line drops', async () => {
         trigger: { hostPointTokens: 134464, rearmAt: null },
         effective: {
           enabled: true, t1TriggerRatio: 0.4, t1Tokens: 80000,
-          t2PostPassRatio: 0.45, tierLineRatio: 0.4, t3MaxPercent: 67, t3Tokens: 80000,
+          t2PostPassRatio: 0.4, tierLineRatio: 0.4, t3MaxPercent: 67, t3Tokens: 80000,
         },
       })));
     }
@@ -1530,21 +1534,21 @@ test('a config-only T1 keeps its bar when the tier line drops', async () => {
       'the config-only tier-1 bar is the 50% of the 200k window');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('50% (100k)'),
       'the T1 label names the exact 100,000 bar');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '67' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '67' },
       'the loaded tier line is 67');
     hooks.calls.length = 0;
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '40' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '40' } });
     tree = hooks.render(component, 'session-1');
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ tierLineRatio: 0.4 }],
-      'the T3 drag stores only the tier line');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.4, tierLineRatio: 0.4 }],
+      'the escalation drag stores both share fields to one value');
     tree = hooks.render(component, 'session-1');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '50' },
       'the answered lower line leaves the displayed T1 at its own 50%');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('50% (100k)'),
       'and the label keeps the exact 100,000 bar, not the route 80,000 line');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '40' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '40' },
       'the T3 control holds the dragged line');
   } finally {
     delete globalThis.window;
@@ -1758,8 +1762,8 @@ test('the T1 label states the server count, not the rounded percent', async () =
     const tree = hooks.render(component, 'session-1');
     assert.ok(treeTexts(tree).includes('33% (100k)'),
       'the label names the bar the trigger fires at');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '70' },
-      'a payload without t3MaxPercent falls back to the whole 10..99 domain');
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '45' },
+      'the escalation row reads the post-pass share in the whole 10..99 domain');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -1811,10 +1815,10 @@ test('a save answer refreshes the draft from the server value', async () => {
     let tree = hooks.render(component, 'session-1');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('50% (200k)'),
       'the loaded view shows the server effective 50% tier 1');
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ tierLineRatio: 0.6 }], 'only the tier line was written');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.6, tierLineRatio: 0.6 }], 'the escalation drag writes both share fields');
     tree = hooks.render(component, 'session-1');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('60% (240k)'),
       'the answered save moves the tier 1 label to the answered 60%');
@@ -2207,7 +2211,7 @@ test('a refused queued reset restores the save that landed', async () => {
     const errorCall = hooks.calls.filter((call) => call.index === 7 && call.value).at(-1);
     assert.match(errorCall.value, /^Not saved: no durable storage root/);
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, t2: 45, t3: 70, stopNear: true, prefetch: false },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 60, escalation: 45, stopNear: true, prefetch: false },
       'the restored draft carries the landed value');
   } finally {
     delete globalThis.window;
@@ -3356,7 +3360,7 @@ test('a T1 drag and a T2 drag in one window send both fields', async () => {
   };
   try {
     const hooks = hookHarness();
-    const component = await loadCounterPlugin('?two-sliders=1', hooks.React);
+    const component = await loadCounterPlugin('?two-sliders-regression=1', hooks.React);
     hooks.seed(1, true);
     hooks.seed(2, { left: 10, bottom: 10 });
     hooks.seed(5, panelView());
@@ -3366,19 +3370,19 @@ test('a T1 drag and a T2 drag in one window send both fields', async () => {
 
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '20' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '20' } });
     assert.equal(timers.filter(Boolean).length, 1,
       'both drags still share the one debounce timer');
 
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ t1TriggerRatio: 0.6, t2PostPassRatio: 0.2 }],
+    assert.deepEqual(puts, [{ t1TriggerRatio: 0.6, t2PostPassRatio: 0.2, tierLineRatio: 0.2 }],
       'the window\'s one write carries both moved fields');
 
     tree = hooks.render(component, 'session-1');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60',
       'the T1 drag stays after the answer');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '20',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '20',
       'the T2 drag stays after the answer');
   } finally {
     delete globalThis.window;
@@ -3387,7 +3391,7 @@ test('a T1 drag and a T2 drag in one window send both fields', async () => {
   }
 });
 
-test('a T2 drag and a T3 drag in one window send both fields', async () => {
+test('two escalation drags in one window send one write', async () => {
   const savedFetch = globalThis.fetch;
   const savedClearTimeout = globalThis.clearTimeout;
   const timers = [];
@@ -3424,22 +3428,20 @@ test('a T2 drag and a T3 drag in one window send both fields', async () => {
     let tree = hooks.render(component, 'session-1');
     await flush();
 
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '20' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '20' } });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '65' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '65' } });
     assert.equal(timers.filter(Boolean).length, 1,
       'both drags still share the one debounce timer');
 
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ t2PostPassRatio: 0.2, tierLineRatio: 0.65 }],
-      'the window\'s one write carries both moved fields');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.65, tierLineRatio: 0.65 }],
+      'the window\'s one write carries the final escalation value in both fields');
 
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '20',
-      'the T2 drag stays after the answer');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '65',
-      'the T3 drag stays after the answer');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '65',
+      'the final escalation drag stays after the answer');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -3686,7 +3688,7 @@ test('a re-send answer does not replace a newer drag in another field', async ()
 
     tree = hooks.render(component, 'session-1');
     const scheduled = timers.length;
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     assert.equal(timers.length, scheduled + 1, 'the T2 drag waits in the debounce');
 
     puts[0].request.resolve({
@@ -3707,26 +3709,26 @@ test('a re-send answer does not replace a newer drag in another field', async ()
     })));
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '60',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '60',
       'the newer T2 drag stays on screen over the re-sent answer\'s view');
-    assert.ok(treeTexts(findLabel(tree, "T2 queue a fold at the compaction point if post T1 total >")).includes('60% (240k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('60% (240k)'),
       'the T2 row reads the drag value');
     assert.equal(puts.length, 2, 'no T2 write was sent before its timer');
 
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 3, 'the newer drag is written after the re-send');
-    assert.deepEqual(puts[2].body, { t2PostPassRatio: 0.6 });
+    assert.deepEqual(puts[2].body, { t2PostPassRatio: 0.6, tierLineRatio: 0.6 });
     puts[2].request.resolve(okJson(policyPayload({
-      policy: { t1TriggerRatio: 0.6, t2PostPassRatio: 0.6 },
+      policy: { t1TriggerRatio: 0.6, t2PostPassRatio: 0.6, tierLineRatio: 0.6 },
       effective: {
         enabled: true, t1TriggerRatio: 0.6, t1Tokens: 240000,
-        t2PostPassRatio: 0.6, t2Tokens: 240000, tierLineRatio: 0.7,
+        t2PostPassRatio: 0.6, t2Tokens: 240000, tierLineRatio: 0.6, t3Tokens: 240000,
       },
     })));
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '60',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '60',
       'the row ends at the drag value the server now holds');
     assert.equal(puts.length, 3, 'the newer drag\'s write is the last write');
   } finally {
@@ -3999,11 +4001,11 @@ test('a kept write answers into its session after another session drag', async (
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('60% (240k)'),
       'the stored 60 is shown');
 
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 write is in flight');
-    assert.deepEqual(puts[0].body, { t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[0].body, { t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
 
     tree = hooks.render(component, 'session-1');
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '65' } });
@@ -4016,7 +4018,7 @@ test('a kept write answers into its session after another session drag', async (
     loads[1].resolve(okJson(policyPayload()));
     await flush();
     tree = hooks.render(component, 'session-2');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the session-2 write waits behind the held write');
@@ -4030,10 +4032,10 @@ test('a kept write answers into its session after another session drag', async (
       'the return load is shown');
 
     puts[0].request.resolve(okJson(policyPayload({
-      policy: { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5 },
+      policy: { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5, tierLineRatio: 0.5 },
       effective: {
         enabled: true, t1TriggerRatio: 0.6, t1Tokens: 240000,
-        t2PostPassRatio: 0.5, tierLineRatio: 0.7,
+        t2PostPassRatio: 0.5, tierLineRatio: 0.5,
       },
     })));
     await flush();
@@ -4100,7 +4102,7 @@ test('a kept write answers over a server change made while away', async () => {
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 write is in flight');
@@ -4115,7 +4117,7 @@ test('a kept write answers over a server change made while away', async () => {
     loads[1].resolve(okJson(policyPayload()));
     await flush();
     tree = hooks.render(component, 'session-2');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the session-2 write waits behind the held write');
@@ -4593,7 +4595,7 @@ test('a skipped timer applies the save answer it held back', async () => {
     let tree = hooks.render(component, 'session-1');
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.ok(treeTexts(findLabel(tree, "T2 queue a fold at the compaction point if post T1 total >")).includes('45% (180k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('45% (180k)'),
       'the stored 45 is shown');
 
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
@@ -4614,16 +4616,16 @@ test('a skipped timer applies the save answer it held back', async () => {
     })));
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45',
       'the toggle answer is still held while the timer waits');
 
     runLatestTimer(timers);
     await flush();
     tree = hooks.render(component, 'session-1');
     assert.equal(puts.length, 1, 'the drag back to the confirmed value is still skipped');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '50',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '50',
       'the held answer lands after the skip');
-    assert.ok(treeTexts(findLabel(tree, "T2 queue a fold at the compaction point if post T1 total >")).includes('50% (200k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('50% (200k)'),
       'the row ends at the server value');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '65',
       'the skipped drag leaves its own field at the projection value');
@@ -5013,8 +5015,8 @@ test('shape B: a held adoption leaves a slider a queued corrective carries', asy
     assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6 });
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '45' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '45' } });
     assert.equal(puts.length, 1, 'the T2 drag waits inside the debounce');
 
     tree = hooks.render(component, 'session-1');
@@ -5561,8 +5563,8 @@ test('shape A: a skipped T2 drag does not bar the T1 answer that settles T1', as
     assert.equal(puts.length, 1, 'the toggle waits behind the T1 write');
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '45' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '45' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 wiggle is skipped against the projection');
@@ -5668,7 +5670,7 @@ test('shape B: skipped drags do not bar the reset truth', async () => {
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60',
       'the reopen load adopts the pre-reset value');
 
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 write waits behind the reset');
@@ -5682,15 +5684,15 @@ test('shape B: skipped drags do not bar the reset truth', async () => {
     })));
     await flush();
     assert.equal(puts.length, 2, 'the T2 write is sent after the reset answer');
-    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.6 });
+    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.6, tierLineRatio: 0.6 });
     tree = hooks.render(component, 'session-1');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '25',
       'the reset answer settles T1 over the queued T2 write');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('25% (100k)'),
       'the row names the reset truth');
 
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '65' } });
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '70' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '65' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '70' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 2, 'the T3 wiggle is skipped against the projection');
@@ -5708,10 +5710,10 @@ test('shape B: skipped drags do not bar the reset truth', async () => {
       'the row and the file agree on the reset truth at rest');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('25% (100k)'),
       'the row names the landed reset count');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '60', 'the T2 value stands');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '70', 'the latest escalation drag stands');
     assert.deepEqual(puts.map((put) => put.body),
-      [{ reset: true }, { t2PostPassRatio: 0.6 }], 'the PUT bodies are the probe shape');
-    assert.equal(puts.length, 2, 'no further write is needed');
+      [{ reset: true }, { t2PostPassRatio: 0.6, tierLineRatio: 0.6 }, { t2PostPassRatio: 0.7, tierLineRatio: 0.7 }], 'the PUT bodies are the probe shape');
+    assert.equal(puts.length, 3, 'the latest escalation drag is written after the answer');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -5769,8 +5771,8 @@ test('a corrective success keeps a refused toggle\'s message until the toggle la
     assert.equal(puts.length, 1, 'the toggle waits behind the T1 write');
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '45' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '45' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 wiggle is skipped against the projection');
@@ -5876,11 +5878,11 @@ test('an unreadable 2xx policy answer is named, not dropped', async () => {
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 drag is sent');
-    assert.deepEqual(puts[0].body, { t2PostPassRatio: 0.6 });
+    assert.deepEqual(puts[0].body, { t2PostPassRatio: 0.6, tierLineRatio: 0.6 });
     puts[0].request.resolve(okJson(policyPayload({
       policy: { t2PostPassRatio: 0.6 },
       effective: {
@@ -5890,7 +5892,7 @@ test('an unreadable 2xx policy answer is named, not dropped', async () => {
     })));
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '60',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '60',
       'the saved 60 is on screen');
 
     findButton(tree, 'Reset').props.onClick();
@@ -5914,10 +5916,10 @@ test('an unreadable 2xx policy answer is named, not dropped', async () => {
     loads[1].resolve(okJson(policyPayload()));
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45',
       'the reopen load settles the draft on the post-reset file');
     assert.deepEqual(puts.map((put) => put.body),
-      [{ t2PostPassRatio: 0.6 }, { reset: true }],
+      [{ t2PostPassRatio: 0.6, tierLineRatio: 0.6 }, { reset: true }],
       'no write was added after the unreadable answer');
   } finally {
     delete globalThis.window;
@@ -6228,8 +6230,8 @@ test('two plain refusals keep both unsaved fields named', async () => {
     assert.equal(puts.length, 3, 'the toggle is sent after the corrective');
     assert.deepEqual(puts[2].body, { enabled: false });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '60' } });
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '45' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '45' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 3, 'the T2 wiggle is skipped');
@@ -6301,11 +6303,11 @@ test('a multi-field refused row clears once its other field is back at the serve
 
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'one debounce window sends one write');
-    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
 
     puts[0].request.resolve({
       ok: false,
@@ -6315,7 +6317,7 @@ test('a multi-field refused row clears once its other field is back at the serve
     tree = hooks.render(component, 'session-1');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '25',
       'the refusal rolls T1 back to the served value');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45',
       'the refusal rolls T2 back to the served value');
     assert.ok(treeTexts(tree).some((text) => text.startsWith('Not saved:')),
       'the refusal is named');
@@ -6337,7 +6339,7 @@ test('a multi-field refused row clears once its other field is back at the serve
     tree = hooks.render(component, 'session-1');
 
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45');
     assert.equal(file.t1, 0.6, 'the T1 write reached the file');
     assert.equal(file.t2, 0.45, 'the refused T2 body never reached the file');
     assert.deepEqual(treeTexts(tree).filter((text) => text.startsWith('Not saved:')), [],
@@ -6388,11 +6390,11 @@ test('a multi-field entry stays named while its other field is still unsaved', a
 
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the two-field write is in flight');
-    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
     puts[0].request.resolve({
       ok: false,
       json: async () => ({ error: 'the two-field write was refused' }),
@@ -6407,7 +6409,7 @@ test('a multi-field entry stays named while its other field is still unsaved', a
     assert.deepEqual(puts[1].body, { t1TriggerRatio: 0.6 });
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     tree = hooks.render(component, 'session-1');
     runLatestTimer(timers);
     await flush();
@@ -6424,13 +6426,13 @@ test('a multi-field entry stays named while its other field is still unsaved', a
     tree = hooks.render(component, 'session-1');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60',
       'the T1 success reaches the row');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '50',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '50',
       'the newer T2 drag stays on screen');
     const row = treeTexts(tree).find((text) => text.startsWith('Not saved:')) || '';
     assert.ok(row.includes('the two-field write was refused'),
       'the entry still names the unsettled T2 field');
     assert.equal(puts.length, 3, 'the queued T2 write is sent after the T1 answer');
-    assert.deepEqual(puts[2].body, { t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[2].body, { t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -6510,8 +6512,7 @@ test('a refused reset entry clears once no field it named is unsaved', async () 
 
     assert.equal(findRange(tree, 'Auto cremate').props.checked, true);
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '70');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45');
     assert.deepEqual(treeTexts(tree).filter((text) => text.startsWith('Not saved:')), [],
       'the refused reset row clears once no named field is unsaved');
   } finally {
@@ -6567,7 +6568,7 @@ test('an unreadable 2xx advances the save count after a switch dropped the recor
     assert.equal(puts.length, 1, 'the T1 write is in flight');
     assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6 });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'the T2 write waits behind the T1 write');
@@ -6582,7 +6583,7 @@ test('an unreadable 2xx advances the save count after a switch dropped the recor
     });
     await flush();
     assert.equal(puts.length, 2, 'the queued T2 write is sent after the refusal');
-    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
 
     file.t2 = 0.5;
     puts[1].request.resolve({
@@ -6596,12 +6597,12 @@ test('an unreadable 2xx advances the save count after a switch dropped the recor
     tree = hooks.render(component, 'session-1');
 
     assert.equal(file.t2, 0.5, 'the route applied the unreadable write');
-    const t2 = findRange(tree, "T2 queue a fold at the compaction point if post T1 total >");
+    const t2 = findRange(tree, "Escalation: next tier runs if the total after a tier is >");
     const named = treeTexts(tree).some((text) => text.startsWith('Not saved:'));
     assert.ok(!t2 || t2.props.value !== '45' || named,
       'the switch-back load landed T2 45 over a file holding 0.50 with an empty row');
     assert.deepEqual(puts.map((put) => put.body), [
-      { t1TriggerRatio: 0.6 }, { t2PostPassRatio: 0.5 },
+      { t1TriggerRatio: 0.6 }, { t2PostPassRatio: 0.5, tierLineRatio: 0.5 },
     ], 'the two writes are in order');
   } finally {
     delete globalThis.window;
@@ -6723,11 +6724,11 @@ test('a success settles a named field the answered view adopts', async () => {
 
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '60' } });
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 1, 'one debounce window sends one write');
-    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[0].body, { t1TriggerRatio: 0.6, t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
     puts[0].request.resolve({
       ok: false,
       json: async () => ({ error: 'the two-field write was refused' }),
@@ -6736,15 +6737,15 @@ test('a success settles a named field the answered view adopts', async () => {
     tree = hooks.render(component, 'session-1');
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '25',
       'the refusal rolls T1 back to the served value');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45',
       'the refusal rolls T2 back to the served value');
 
     tree = hooks.render(component, 'session-1');
-    findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.onChange({ target: { value: '50' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '50' } });
     runLatestTimer(timers);
     await flush();
     assert.equal(puts.length, 2, 'the T2-only drag is written');
-    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.5 });
+    assert.deepEqual(puts[1].body, { t2PostPassRatio: 0.5, tierLineRatio: 0.5 });
     assert.equal(file.t2, 0.5, 'the route applied the write before answering');
     puts[1].request.resolve({
       ok: true,
@@ -6752,7 +6753,7 @@ test('a success settles a named field the answered view adopts', async () => {
     });
     await flush();
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '45',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '45',
       'the unreadable answer rolls the draft back to 45');
     assert.ok(treeTexts(tree).some((text) => text.startsWith('Not saved:')),
       'both refusals are named');
@@ -6776,8 +6777,8 @@ test('a success settles a named field the answered view adopts', async () => {
     tree = hooks.render(component, 'session-1');
 
     assert.equal(findRange(tree, 'T1 auto cremate every new >').props.value, '60');
-    assert.equal(findRange(tree, "T2 queue a fold at the compaction point if post T1 total >").props.value, '50');
-    assert.deepEqual(file, { enabled: true, t1: 0.6, t2: 0.5, t3: 0.7 },
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '50');
+    assert.deepEqual(file, { enabled: true, t1: 0.6, t2: 0.5, t3: 0.5 },
       'the panel and the file agree on both fields');
     assert.deepEqual(treeTexts(tree).filter((text) => text.startsWith('Not saved:')), [],
       'a field the answered view adopts no longer keeps its refused entry');
@@ -6811,7 +6812,7 @@ test('case A: a T3 drag does not rescale the T1 slider', async () => {
           enabled: true,
           t1TriggerRatio: typeof body.t1TriggerRatio === 'number' ? body.t1TriggerRatio : 0.22,
           t1Tokens: 44000,
-          t2PostPassRatio: 0.45,
+          t2PostPassRatio: 0.67232,
           tierLineRatio: typeof body.tierLineRatio === 'number' ? body.tierLineRatio : 0.67232,
           t3MaxPercent: 67,
           t3Tokens: typeof body.tierLineRatio === 'number' ? body.tierLineRatio * 200000 : 134464,
@@ -6827,7 +6828,7 @@ test('case A: a T3 drag does not rescale the T1 slider', async () => {
       trigger: { hostPointTokens: 134464, rearmAt: null },
       effective: {
         enabled: true, t1TriggerRatio: 0.22, t1Tokens: 44000,
-        t2PostPassRatio: 0.45, tierLineRatio: 0.67232,
+        t2PostPassRatio: 0.67232, tierLineRatio: 0.67232,
         t3MaxPercent: 67, t3Tokens: 134464,
       },
     })));
@@ -6845,19 +6846,19 @@ test('case A: a T3 drag does not rescale the T1 slider', async () => {
       'the T1 control opens on the stable 10..99 scale');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('22% (44k)'),
       'the T1 label states the 200k count');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '67' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '67' },
       'the T3 control opens at its 67% value on the independent 10..99 track');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('67% (134k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('67% (134k)'),
       'the T3 label states the 67% line and its count');
     assert.ok(treeTitles(tree).some((title) => title.includes('Harness\' native compaction point: 134,464 tokens')),
       'the T3 tooltip names the 200k host point, never the 400k default');
 
     hooks.calls.length = 0;
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '90' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '90' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.equal(draftCall.value.t3, 90, 'a T3 drag above the host point keeps its 90%');
-    assert.equal(rangeProps(tree, "T3 compact if post T2 total >").value, '90',
+    assert.equal(draftCall.value.escalation, 90, 'an escalation drag above the host point keeps its 90%');
+    assert.equal(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >").value, '90',
       'the T3 control keeps the dragged value above the host point');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '22' },
       'moving T3 67 -> 90 leaves the T1 range props untouched');
@@ -6865,28 +6866,28 @@ test('case A: a T3 drag does not rescale the T1 slider', async () => {
       'moving T3 leaves the T1 label untouched');
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ tierLineRatio: 0.9 }],
-      'a T3 drag above the host point writes its own independent 90%');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.9, tierLineRatio: 0.9 }],
+      'an escalation drag above the host point writes both share fields');
 
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '60' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '60' } });
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '60',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '60',
       'an in-range T3 drag moves the control');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '22' },
       'an in-range T3 drag leaves T1 alone');
 
     runLatestTimer(timers);
     await flush();
-    assert.deepEqual(puts, [{ tierLineRatio: 0.9 }, { tierLineRatio: 0.6 }],
-      'the T3 drag saves its own two steps on the tier line, never T1');
+    assert.deepEqual(puts, [{ t2PostPassRatio: 0.9, tierLineRatio: 0.9 }, { t2PostPassRatio: 0.6, tierLineRatio: 0.6 }],
+      'the escalation drags save both share fields, never T1');
     tree = hooks.render(component, 'session-1');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '22' },
       'the T3 answer leaves the T1 control untouched');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('22% (44k)'),
       'the T3 answer leaves the T1 label untouched');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '60' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '60' },
       'the T3 answer keeps its 60% value on the independent 10..99 track');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('60% (120k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('60% (120k)'),
       'the answered 60% line is labeled with its own 200k count');
   } finally {
     delete globalThis.window;
@@ -6917,7 +6918,7 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
           enabled: true,
           t1TriggerRatio: typeof body.t1TriggerRatio === 'number' ? body.t1TriggerRatio : 0.22,
           t1Tokens: 44000,
-          t2PostPassRatio: 0.45,
+          t2PostPassRatio: 0.67232,
           tierLineRatio: 0.67232,
           t3MaxPercent: 67,
           t3Tokens: 134464,
@@ -6932,7 +6933,7 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
       policy: { t1TriggerRatio: 0.22, tierLineRatio: 0.9 },
       effective: {
         enabled: true, t1TriggerRatio: 0.22, t1Tokens: 44000,
-        t2PostPassRatio: 0.45, tierLineRatio: 0.67232,
+        t2PostPassRatio: 0.67232, tierLineRatio: 0.67232,
         t3MaxPercent: 67, t3Tokens: 134464,
       },
     })));
@@ -6946,23 +6947,23 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    const t2Props = rangeProps(tree, "T2 queue a fold at the compaction point if post T1 total >");
-    const t3Props = rangeProps(tree, "T3 compact if post T2 total >");
+    const t2Props = rangeProps(tree, "Escalation: next tier runs if the total after a tier is >");
+    const t3Props = rangeProps(tree, "Escalation: next tier runs if the total after a tier is >");
     assert.deepEqual(t3Props, { min: '10', max: '99', value: '90' },
       'the loaded T3 draft is the stored 90% and the track maximum is 99');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('90% (180k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('90% (180k)'),
       'the stored 90% is the T3 value, not a host-point clamp');
     hooks.calls.length = 0;
     findRange(tree, 'T1 auto cremate every new >').props.onChange({ target: { value: '30' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, t2: 45, t3: 90, stopNear: true, prefetch: false },
+    assert.deepEqual(draftCall.value, { enabled: true, t1: 30, escalation: 90, stopNear: true, prefetch: false },
       'the T1 drag changes only the T1 draft field');
     assert.deepEqual(rangeProps(tree, 'T1 auto cremate every new >'), { min: '10', max: '99', value: '30' },
       'the T1 control shows the new value');
-    assert.deepEqual(rangeProps(tree, "T2 queue a fold at the compaction point if post T1 total >"), t2Props,
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), t2Props,
       'the T1 drag leaves the T2 props unchanged');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), t3Props,
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), t3Props,
       'the T1 drag leaves the T3 props unchanged');
 
     runLatestTimer(timers);
@@ -6970,11 +6971,9 @@ test('case B: a T1 drag moves only T1 after the tier line moved', async () => {
     assert.deepEqual(puts, [{ t1TriggerRatio: 0.3 }],
       'the T1 drag saves only the T1 ratio');
     tree = hooks.render(component, 'session-1');
-    assert.deepEqual(rangeProps(tree, "T2 queue a fold at the compaction point if post T1 total >"), t2Props,
-      'the T1 answer leaves the T2 props unchanged');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"),
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"),
       { min: '10', max: '99', value: '67' },
-      'the T1 answer shows the stub server T3 answer, with no UI clamp');
+      'the T1 answer shows the stub server escalation answer, with no UI clamp');
   } finally {
     delete globalThis.window;
     globalThis.fetch = savedFetch;
@@ -7023,11 +7022,11 @@ test('case C: a window change moves the T1 token label and the T3 value', async 
       'the 200k view keeps T1 on the stable scale');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('22% (44k)'),
       'the 200k window labels the same 22% ratio as 44k');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'the 200k view shows the stored 90% on the independent T3 track');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('90% (180k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('90% (180k)'),
       'the 200k T3 label names the stored 90% line and its live count');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('stored 90%'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('stored 90%'),
       'the stored 90% stays active after the window change');
 
     hooks.seed(1, false);
@@ -7043,11 +7042,11 @@ test('case C: a window change moves the T1 token label and the T3 value', async 
       'the 400k reopen keeps T1 on the stable scale and the same value');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('22% (88k)'),
       'the T1 token label follows the window, 44k -> 88k');
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'the 400k view keeps the stored 90% on the independent T3 track');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('90% (360k)'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('90% (360k)'),
       'the 400k T3 label names the stored 90% line and its live count');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >")).includes('stored 90%'),
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >")).includes('stored 90%'),
       'the stored 90% is the active T3 value after the window change');
     assert.deepEqual(puts, [], 'neither open writes a ratio');
   } finally {
@@ -7108,9 +7107,9 @@ test('a stored 90% line stays the active 200k-line setting', async () => {
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'the stored 90% line is the active T3 value on the 200k window');
-    const label200 = treeTexts(findLabel(tree, "T3 compact if post T2 total >"));
+    const label200 = treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >"));
     assert.ok(label200.includes('90% (180k)'),
       'the T3 label names the stored 90% line and its 180k token count');
     assert.equal(label200.some(text => text.includes('67% (134k)')), false,
@@ -7121,9 +7120,9 @@ test('a stored 90% line stays the active 200k-line setting', async () => {
       'the T3 tooltip names the 200k host point');
 
     hooks.calls.length = 0;
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '90' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '90' } });
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '90',
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '90',
       'dragging to 90 keeps the control on the independent T3 track');
     runLatestTimer(timers);
     await flush();
@@ -7131,7 +7130,7 @@ test('a stored 90% line stays the active 200k-line setting', async () => {
 
     hooks.seed(1, false);
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >"), null, 'closing drops the settings block');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >"), null, 'closing drops the settings block');
     hooks.seed(1, true);
     tree = hooks.render(component, 'session-1');
     assert.equal(loads.length, 2, 'reopening the dock issues a second policy GET');
@@ -7139,9 +7138,9 @@ test('a stored 90% line stays the active 200k-line setting', async () => {
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'the 400k payload keeps the stored 90% on the independent T3 track');
-    const label400 = treeTexts(findLabel(tree, "T3 compact if post T2 total >"));
+    const label400 = treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >"));
     assert.ok(label400.includes('90% (360k)'),
       'the 400k T3 label names the stored 90% line and its 360k token count');
     assert.ok(label400.includes('stored 90%'),
@@ -7196,9 +7195,9 @@ test('an effective line above the host point reads as the stored value', async (
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'the stored 90% line is the active T3 value above the 67% host point');
-    const label = treeTexts(findLabel(tree, "T3 compact if post T2 total >"));
+    const label = treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >"));
     assert.ok(label.includes('90% (180k)'),
       'the T3 label names the stored 90% line and its token count');
     assert.equal(label.some((text) => text.includes('67% (134k)')), false,
@@ -7209,11 +7208,11 @@ test('an effective line above the host point reads as the stored value', async (
       'the T3 tooltip names the 200k host point');
 
     hooks.calls.length = 0;
-    findRange(tree, "T3 compact if post T2 total >").props.onChange({ target: { value: '90' } });
+    findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.onChange({ target: { value: '90' } });
     tree = hooks.render(component, 'session-1');
     const draftCall = hooks.calls.filter((call) => call.index === 6).at(-1);
-    assert.equal(draftCall.value.t3, 90, 'a drag to 90 keeps its own independent 90%');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >").props.value, '90',
+    assert.equal(draftCall.value.escalation, 90, 'a drag to 90 keeps its own escalation value');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >").props.value, '90',
       'the control stays at the active 90 after the drag');
     runLatestTimer(timers);
     await flush();
@@ -7269,19 +7268,17 @@ test('a null t3Max and an unknown window keep the T3 domain at 99', async () => 
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'without t3MaxPercent the T3 track falls back to the whole 10..99 domain');
-    const labelWithoutCap = treeTexts(findLabel(tree, "T3 compact if post T2 total >"));
+    const labelWithoutCap = treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >"));
     assert.ok(labelWithoutCap.filter((text) => !text.startsWith('stored ')).includes('90%'),
       'the label uses the effective 90% ratio');
     assert.equal(labelWithoutCap.some((text) => text.includes('90% (')),
       false, 'an unknown window has no token count to append');
-    assert.deepEqual(rangeProps(tree, "T2 queue a fold at the compaction point if post T1 total >"), { min: '10', max: '99', value: '45' },
-      'T2 keeps the 10..99 domain; the missing t3Max does not leak into it');
 
     hooks.seed(1, false);
     tree = hooks.render(component, 'session-1');
-    assert.equal(findRange(tree, "T3 compact if post T2 total >"), null, 'closing drops the settings block');
+    assert.equal(findRange(tree, "Escalation: next tier runs if the total after a tier is >"), null, 'closing drops the settings block');
     hooks.seed(1, true);
     tree = hooks.render(component, 'session-1');
     assert.equal(loads.length, 2, 'reopening the dock issues a second policy GET');
@@ -7289,13 +7286,11 @@ test('a null t3Max and an unknown window keep the T3 domain at 99', async () => 
     await flush();
     tree = hooks.render(component, 'session-1');
 
-    assert.deepEqual(rangeProps(tree, "T3 compact if post T2 total >"), { min: '10', max: '99', value: '90' },
+    assert.deepEqual(rangeProps(tree, "Escalation: next tier runs if the total after a tier is >"), { min: '10', max: '99', value: '90' },
       'a null t3MaxPercent keeps the stored 90% on the independent track');
-    assert.ok(treeTexts(findLabel(tree, "T3 compact if post T2 total >"))
+    assert.ok(treeTexts(findLabel(tree, "Escalation: next tier runs if the total after a tier is >"))
       .filter((text) => !text.startsWith('stored ')).includes('90%'),
       'the label uses the stored ratio on the whole 10..99 domain');
-    assert.deepEqual(rangeProps(tree, "T2 queue a fold at the compaction point if post T1 total >"), { min: '10', max: '99', value: '45' },
-      'T2 still renders its 10..99 domain after the null t3Max');
     assert.deepEqual(puts, [], 'neither unknown-window view wrote a ratio');
   } finally {
     delete globalThis.window;
@@ -7465,21 +7460,20 @@ test('P2-A: readPolicyPayload keeps server counts on a rounded 0.675 bar', async
     await flush();
     const tree = hooks.render(component, 'session-1');
     const t1 = findRange(tree, 'T1 auto cremate every new >');
-    const t2 = findRange(tree, 'T2 queue a fold at the compaction point if post T1 total >');
-    const t3 = findRange(tree, 'T3 compact if post T2 total >');
+    const t2 = findRange(tree, 'Escalation: next tier runs if the total after a tier is >');
+    const t3 = findRange(tree, 'Escalation: next tier runs if the total after a tier is >');
     assert.equal(t1.props.value, '68');
     assert.equal(t2.props.value, '68');
     assert.equal(t3.props.value, '68');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('68% (135k)'),
       'stored T1 shows the server 135,000 count, not a rounded 68% of the window');
-    assert.ok(treeTexts(findLabel(tree, 'T2 queue a fold at the compaction point if post T1 total >')).includes('68% (135k)'),
+    assert.ok(treeTexts(findLabel(tree, 'Escalation: next tier runs if the total after a tier is >')).includes('68% (135k)'),
       'T2 keeps the server 135,001 count at the rounded bar');
-    assert.ok(treeTexts(findLabel(tree, 'T3 compact if post T2 total >')).includes('68% (135k)'),
+    assert.ok(treeTexts(findLabel(tree, 'Escalation: next tier runs if the total after a tier is >')).includes('68% (135k)'),
       'T3 shows the server 135,000 line, not a rounded 68% of the window');
     const titles = treeTitles(tree);
     assert.ok(titles.includes('T1 auto cremate every new > 68% (135,000 tokens)'));
-    assert.ok(titles.includes('T2 queue a fold at the compaction point if post T1 total > 68% (135,001 tokens)'));
-    assert.ok(titles.some(title => title.includes('T3 compact if post T2 total > 68% (135,000 tokens)')));
+    assert.ok(titles.some(title => title.includes('Escalation: next tier runs if the total after a tier is > 68% (135,001 tokens)')));
   } finally {
     globalThis.fetch = savedFetch;
     delete globalThis.window;
@@ -7519,7 +7513,7 @@ test("the dock draws the owner's Chinese lines from the locale service, and Engl
     assert.equal(`${t1[0]} ${t1[1]}${t1[2]}`, '上下文每新增 > 25% (100k)  时触发T1焚烧');
     const texts = treeTexts(tree);
     for (const line of [
-      '已节省', '自动焚烧', '上下文接近上限时停止自动焚烧', 'T1留下尾巴 >', 'T2留下尾巴 >',
+      '已节省', '自动焚烧', '上下文接近上限时停止自动焚烧', '升级：本层结果超过', ' 时进入下一层',
       '立即触发T1', '立即触发T2', '保存当前设置为所有会话默认',
       '下次T1触发点：100,000 词元',
       '后台焚烧（节省变少，但不干扰会话）',
@@ -7554,45 +7548,40 @@ test('one note node per tier survives repeated T2 warning steps', async () => {
   let tree = hooks.render(component, 'session-1');
   try {
     const notes = noteNodes(tree);
-    assert.equal(notes.length, 3, 'one note node per tier, mounted once');
+    assert.equal(notes.length, 2, 'one note node per tier, mounted once');
     for (const note of notes) {
       assert.equal(note.props.key, 'warning');
       assert.equal(note.props.role, 'note');
     }
     assert.equal(notes[0].props.hidden, true, 'T1 has no warning above 40');
     assert.equal(treeTexts(notes[0]).join(''), '');
-    assert.equal(notes[1].props.hidden, false, 'T2 warning visible above 40');
-    assert.equal(notes[2].props.hidden, false, 'T3 warning visible above 40');
-    const t2Warning = treeTexts(notes[1]).join('');
-    const t3Warning = treeTexts(notes[2]).join('');
-    assert.match(t2Warning, /^Setting T2 bar too high/u);
-    assert.match(t3Warning, /^T3 will still try to hijack compaction/u);
+    assert.equal(notes[1].props.hidden, false, 'escalation warning visible above 40');
+    const warning = treeTexts(notes[1]).join('');
+    assert.match(warning, /^Setting the escalation bar too high/u);
 
     for (const value of [41, 42, 43]) {
       hooks.seed(5, panelView({ t2: value, t3: value }));
       hooks.seed(6, panelDraft({ t2: value, t3: value }));
       tree = hooks.render(component, 'session-1');
       const stepped = noteNodes(tree);
-      assert.equal(stepped.length, 3, 'a warning step does not mount another note node');
+      assert.equal(stepped.length, 2, 'a warning step does not mount another note node');
       for (const note of stepped) {
         assert.equal(note.props.key, 'warning', 'the same keyed warning node for every tier');
         assert.equal(note.props.role, 'note');
       }
       assert.equal(stepped[0].props.hidden, true, 'T1 stays hidden');
       assert.equal(treeTexts(stepped[0]).join(''), '', 'T1 text stays empty');
-      assert.equal(stepped[1].props.hidden, false, 'T2 warning stays visible above 40');
-      assert.equal(stepped[2].props.hidden, false, 'T3 warning stays visible above 40');
-      assert.equal(treeTexts(stepped[1]).join(''), t2Warning, 'T2 warning text is unchanged');
-      assert.equal(treeTexts(stepped[2]).join(''), t3Warning, 'T3 warning text is unchanged');
-      assert.equal(findRange(tree, 'T2 queue a fold at the compaction point if post T1 total >').props.value, String(value));
-      assert.equal(findRange(tree, 'T3 compact if post T2 total >').props.value, String(value));
+      assert.equal(stepped[1].props.hidden, false, 'escalation warning stays visible above 40');
+      assert.equal(treeTexts(stepped[1]).join(''), warning, 'escalation warning text is unchanged');
+      assert.equal(findRange(tree, 'Escalation: next tier runs if the total after a tier is >').props.value, String(value));
+      assert.equal(findRange(tree, 'Escalation: next tier runs if the total after a tier is >').props.value, String(value));
     }
 
     hooks.seed(5, panelView({ t2: 40, t3: 40 }));
     hooks.seed(6, panelDraft({ t2: 40, t3: 40 }));
     tree = hooks.render(component, 'session-1');
     const calm = noteNodes(tree);
-    assert.equal(calm.length, 3, 'all three note nodes survive at 40');
+    assert.equal(calm.length, 2, 'both note nodes survive at 40');
     for (const note of calm) {
       assert.equal(note.props.key, 'warning');
       assert.equal(note.props.role, 'note');
@@ -7604,7 +7593,7 @@ test('one note node per tier survives repeated T2 warning steps', async () => {
     hooks.seed(6, panelDraft({ t2: 5, t3: 5 }));
     tree = hooks.render(component, 'session-1');
     const cold = noteNodes(tree);
-    assert.equal(cold.length, 3, 'all three note nodes survive below 40');
+    assert.equal(cold.length, 2, 'both note nodes survive below 40');
     for (const note of cold) {
       assert.equal(note.props.key, 'warning');
       assert.equal(note.props.role, 'note');
@@ -8381,10 +8370,8 @@ test('while the window is not known the rows show the default window, marked, an
     const tree = hooks.render(component, 'session-1');
     assert.ok(treeTexts(findLabel(tree, 'T1 auto cremate every new >')).includes('25% (50k default)'),
       'T1 draws its count on the default window and marks it with the one word');
-    assert.ok(treeTexts(findLabel(tree, 'T2 queue a fold at the compaction point if post T1 total >'))
+    assert.ok(treeTexts(findLabel(tree, 'Escalation: next tier runs if the total after a tier is >'))
       .includes('45% (90k default)'), 'T2 is drawn on the same default window');
-    assert.ok(treeTexts(findLabel(tree, 'T3 compact if post T2 total >')).includes('70% (140k default)'),
-      'T3 is drawn on the same default window');
     assert.equal(treeTexts(tree).some((text) => text.includes('Next T1 fire')), false,
       'no next fire is drawn while the window is not known, even when a number for it arrives');
 
@@ -8446,7 +8433,7 @@ test('when the window is known the real counts replace the marked ones and no ma
     await flush();
     tree = hooks.render(component, 'session-1');
     const tierLabels = ['T1 auto cremate every new >',
-      'T2 queue a fold at the compaction point if post T1 total >', 'T3 compact if post T2 total >'];
+      'Escalation: next tier runs if the total after a tier is >', 'Escalation: next tier runs if the total after a tier is >'];
     assert.ok(treeTexts(findLabel(tree, tierLabels[0])).includes('25% (100k)'),
       'after the answer: the model\'s own count replaces the marked one');
     for (const name of tierLabels) {
@@ -8603,3 +8590,102 @@ test('a poll of a smaller window moves the slider, names the reset once, and kee
   }
 });
 
+
+test('the DSH popover draws exactly two sliders: T1 and one escalation value', async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.window = { __ModuleLoader__: { load() {} } };
+  globalThis.fetch = (url) => Promise.resolve(okJson(
+    String(url).startsWith('/cremator/cremated') ? { netBytes: 0, display: '0 B' } : policyPayload()));
+  try {
+    const hooks = hookHarness();
+    const component = await loadCounterPlugin('?two-sliders=1', hooks.React);
+    hooks.seed(1, true);
+    hooks.seed(2, { left: 10, bottom: 10 });
+    hooks.render(component, 'session-1');
+    await flush();
+    const tree = hooks.render(component, 'session-1');
+    let sliders = 0;
+    (function walk(node) {
+      if (!node || typeof node === 'string') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.props && node.props.type === 'range') sliders += 1;
+      walk(node.children);
+    })(tree);
+    assert.equal(sliders, 2, 'the DSH popover draws exactly two sliders');
+    assert.equal(rangeProps(tree, 'T1 auto cremate every new >').value, '25');
+    assert.equal(rangeProps(tree, 'Escalation: next tier runs if the total after a tier is >').value, '45');
+    const labels = [];
+    (function walk(node) {
+      if (!node || typeof node === 'string') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.props && typeof node.props['aria-label'] === 'string') labels.push(node.props['aria-label']);
+      walk(node.children);
+    })(tree);
+    assert.equal(labels.some((label) => /T2|T3/u.test(label)), false,
+      'no separate T2 or T3 slider is drawn');
+  } finally {
+    delete globalThis.window;
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('the config page draws the T3 user/developer option; the popover does not', { timeout: 10_000 }, async () => {
+  const savedFetch = globalThis.fetch;
+  const OPTION = 'Add user and developer messages back to the T3 summary';
+  const defaultsAnswer = {
+    windowTokens: 400000, tiered: true, policy: {}, defaults: {}, allSessions: {},
+    effective: { enabled: true, t1TriggerRatio: 0.25, t2PostPassRatio: 0.6, tierLineRatio: 0.4 },
+    modelSettings: { differentiateModels: false, subagentsInheritParent: false, models: {} },
+    modelKeys: [],
+  };
+  globalThis.window = { __ModuleLoader__: { load() {} } };
+  globalThis.fetch = (url) => Promise.resolve(okJson(
+    String(url).includes('defaults=1') ? defaultsAnswer
+      : String(url).startsWith('/cremator/cremated') ? { netBytes: 0, display: '0 B' }
+        : policyPayload()));
+  try {
+    const hooks = pairHarness();
+    const loaded = [];
+    globalThis.window.__ModuleLoader__ = { load(entry) { loaded.push(entry); } };
+    await import('../dist/client.js?t3-option=page');
+    const plugin = loaded[0].factory((id) => {
+      if (id === 'react') return hooks.React;
+      throw new Error('not provided: ' + id);
+    });
+    const registered = [];
+    plugin.apply({
+      slots: {
+        inject(name, activate) { activate(); },
+        register(options, component) { registered.push(component); return () => {}; },
+      },
+    });
+    const page = registered[1];
+    const writes = [];
+    const form = (value) => ({
+      state: { status: 'ready', value, revision: 1 },
+      mutate: async (ops, revision) => { writes.push({ ops, revision }); return true; },
+    });
+    hooks.render(page, { view: 'page', form: form({ sessionDefaults: {} }) });
+    await flush();
+    assert.equal(checkboxIn(hooks.render(page, { view: 'page', form: form({ sessionDefaults: {} }) }), OPTION).props.checked,
+      false, 'nothing stored draws the option off');
+    const on = { view: 'page', form: form({ sessionDefaults: {}, t3KeepUserDeveloperText: true }) };
+    assert.equal(checkboxIn(hooks.render(page, on), OPTION).props.checked, true, 'the page draws the stored value');
+    checkboxIn(hooks.render(page, on), OPTION).props.onChange();
+    await flush();
+    assert.deepEqual(writes, [{ ops: [{ op: 'set', path: ['t3KeepUserDeveloperText'], value: false }], revision: 1 }],
+      'the tickbox writes the plugin field through the config form');
+
+    const dockHooks = hookHarness();
+    const dock = await loadCounterPlugin('?t3-option=dock', dockHooks.React);
+    dockHooks.seed(1, true);
+    dockHooks.seed(2, { left: 10, bottom: 10 });
+    dockHooks.render(dock, 'session-1');
+    await flush();
+    assert.equal(treeTexts(dockHooks.render(dock, 'session-1')).includes(OPTION), false,
+      'the popover draws no T3 option');
+  } finally {
+    delete globalThis.window;
+    globalThis.fetch = savedFetch;
+  }
+});

@@ -9,4 +9,8 @@ export const racoonsConfigSchema = Schema.object({
     .description('Per-model trigger settings: differentiateModels, subagentsInheritParent,'
       + ' and models keyed provider/model, each with enabled and t1Percent or t1Tokens')
     .volatile(),
+  t3KeepUserDeveloperText: Schema.boolean()
+    .description('T3 option: carry the user and developer messages of the summarized span'
+      + ' word for word under the T3 summary (default off)')
+    .volatile(),
 });

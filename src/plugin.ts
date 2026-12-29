@@ -108,9 +108,11 @@ import type { RebuildMessage, RebuildOrigin, RebuildRemovedUnit } from './rebuil
 import {
   type MountRecordFile, joinMountRecords, readMountRecords, releaseMountRecord,
 } from './mount-records.js';
-import { lowerRetainedPrefixArm, retainedPrefixArmApplies, runHijackPoint,
+import { applyPrefetchedTierThree, lowerRetainedPrefixArm, prepareT3Summary,
+  retainedPrefixArmApplies, runHijackPoint,
   runQueuedTierThree, runTieredBoundary } from './tiered-compaction.js';
-import type { ForcedT1Outcome, HijackPoint, TieredBoundaryOutcome } from './tiered-compaction.js';
+import type { ForcedT1Outcome, HijackPoint, PreparedT3Summary, RunTierThreeInput, TieredBoundaryOutcome }
+  from './tiered-compaction.js';
 
 import {
   forceBaselineForFirstHostReading, headerMaxTokensOf, hostPointFor,
@@ -964,11 +966,12 @@ export function racoonsPluginConfigKeys(): readonly string[] {
 }
 
 const NESTED_PROTOCOL_KEY = 'protocol';
+export const T3_KEEP_USER_DEVELOPER_TEXT_KEY = 't3KeepUserDeveloperText';
 
 export function unknownConfigKeys(raw: unknown): readonly string[] {
   const config: Readonly<Record<string, unknown>> = isRecord(raw) ? raw : {};
   const accepted = new Set([...racoonsPluginConfigKeys(), NESTED_PROTOCOL_KEY,
-    SESSION_DEFAULTS_CONFIG_KEY, MODEL_SETTINGS_CONFIG_KEY]);
+    SESSION_DEFAULTS_CONFIG_KEY, MODEL_SETTINGS_CONFIG_KEY, T3_KEEP_USER_DEVELOPER_TEXT_KEY]);
   return Object.freeze(Object.keys(config).filter((key) => !accepted.has(key)).sort());
 }
 
@@ -994,6 +997,33 @@ export function createModelSettingsReader(raw: unknown,
       ? `${MODEL_SETTINGS_CONFIG_KEY} is not a set of fields; every per-model setting is ignored`
       : `modelSettings.${field} is not a setting; that field is dropped`);
   });
+}
+
+/**
+ * The T3 option is a volatile field the config page changes in place, so it
+ * is read at every use. A value that is not true/false is
+ * named once and read as off.
+ */
+export function createT3KeepUserDeveloperTextReader(raw: unknown,
+  warn: (message: string) => void): () => boolean {
+  let named = false;
+  return () => {
+    let value = raw;
+    if (value !== null && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function') {
+      try {
+        value = (value as { get(): unknown }).get();
+      } catch {
+        return false;
+      }
+    }
+    if (value === undefined || value === null) return false;
+    if (typeof value === 'boolean') return value;
+    if (!named) {
+      named = true;
+      warn(`${T3_KEEP_USER_DEVELOPER_TEXT_KEY} is not a true/false value; it is read as off`);
+    }
+    return false;
+  };
 }
 
 export function warnConfigSpellings(raw: unknown, warn: (message: string) => void): void {
@@ -1487,6 +1517,7 @@ export function createRacoonsMount(options: {
   readonly hostToolResultPrunerOf?: (sessionId: string) => DshToolResultPruner | undefined;
   readonly readDefaults?: () => SessionDefaults;
   readonly readModelSettings?: () => ModelSettings;
+  readonly readT3KeepUserDeveloperText?: () => boolean;
   readonly subagentParentOf?: (sessionId: string) => string | null;
 }): RacoonsMount {
   const { storage } = options;
@@ -1494,6 +1525,7 @@ export function createRacoonsMount(options: {
   const clock: Clock = options.clock ?? { nowMs: () => Date.now() };
   const readDefaults = options.readDefaults ?? (() => EMPTY_SESSION_DEFAULTS);
   const readModelSettingsRecord = options.readModelSettings ?? (() => EMPTY_MODEL_SETTINGS);
+  const readT3KeepUserDeveloperText = options.readT3KeepUserDeveloperText ?? ((): boolean => false);
   const subagentParentOf = options.subagentParentOf ?? ((): string | null => null);
   const emit = options.journal ?? (() => {});
   const journal = (kind: RacoonsJournalKind, fields: Record<string, unknown>): void => {
@@ -1539,6 +1571,7 @@ export function createRacoonsMount(options: {
     applyBoundaryPolicy,
     onBoundaryChange: (entry) => {
       cancelPrefetch(entry, 'window-or-model-changed');
+      cancelTierThreePrefetch(entry.sessionId);
       entry.prefetchRetryAt = null;
     },
   });
@@ -1671,6 +1704,19 @@ export function createRacoonsMount(options: {
   const pruneRequests = new Set<string>();
 
   const passRunning = new Set<string>();
+  type TierThreePrefetchState = {
+    readonly controller: AbortController;
+    readonly generation: number;
+    readonly replaceGeneration: number | undefined;
+    readonly reading: number;
+    readonly threshold: number;
+    prepared?: PreparedT3Summary | null;
+  };
+  const tierThreePrefetches = new Map<string, TierThreePrefetchState>();
+  function cancelTierThreePrefetch(sessionId: string): void {
+    tierThreePrefetches.get(sessionId)?.controller.abort();
+    tierThreePrefetches.delete(sessionId);
+  }
   const passClaims = new Map<symbol, RacoonsSessionEntry>();
   const claimPass = (entry: RacoonsSessionEntry): symbol => {
     const token = Symbol(entry.sessionId);
@@ -2495,6 +2541,7 @@ const hijackLockJournaled = new Map<string, number>();
       let deferred = false;
       if (entry !== undefined) {
         cancelPrefetch(entry, 'native-compaction');
+        cancelTierThreePrefetch(entry.sessionId);
         entry.compactionGeneration += 1;
         generation = entry.compactionGeneration;
         const window = openAskWindow(entry);
@@ -3476,6 +3523,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         timeoutMs: config.judgeTimeoutMs,
         hijack: { reading, thresholdTokens: reading, windowTokens,
           source: readingScale === 'host' ? 'host' : 'fallback' },
+        t3KeepUserDeveloperText: readT3KeepUserDeveloperText(),
         runForcedT1: () => runForcedTierOne({ session, entry, ordinals, signal, prefix,
           fallbackWindow: config.contextWindowTokens ?? entry.windowTokens }),
         manual: { label: MANUAL_T2_LABEL },
@@ -3796,6 +3844,73 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     if (records.length > 0 && entry.pendingAppends.length === 0) {
       entry.pendingAppends.push(replayAppendRequest(records));
     }
+  }
+
+  async function advanceTierThreePrefetch(input: RunTierThreeInput,
+    point: Extract<HostCompactionPoint, { found: true }>,
+    probeHostCount: (fallbackReading: number) => Promise<HostCompactionPoint>,
+  ): Promise<{ deferred: boolean; estimate: ContentEstimate | null; hostReading?: number | null }> {
+    const { session, entry, turn, step, reading } = input;
+    const sessionId = entry.sessionId;
+    const threshold = point.thresholdTokens;
+    if (closing || input.signal?.aborted || hostCompactionLockOf(session) !== null) {
+      cancelTierThreePrefetch(sessionId);
+      return { deferred: false, estimate: null };
+    }
+    const generation = entry.compactionGeneration;
+    const replaceGeneration = session.surface?.replaceGeneration;
+    const startAt = Math.ceil(threshold * 0.78);
+    const due = reading >= threshold;
+    let pending = tierThreePrefetches.get(sessionId);
+    if (pending !== undefined && (pending.generation !== generation
+      || pending.replaceGeneration !== replaceGeneration || pending.threshold !== threshold
+      || reading < startAt)) {
+      cancelTierThreePrefetch(sessionId);
+      pending = undefined;
+    }
+    if (reading < startAt) return { deferred: false, estimate: null };
+
+    if (pending?.prepared != null) {
+      const pass = reservePass(entry);
+      if (pass === null) return { deferred: true, estimate: null };
+      const prepared = pending.prepared;
+      pending.prepared = null;
+      try {
+        const outcome = await applyPrefetchedTierThree(input, prepared, threshold, probeHostCount);
+        if (outcome !== null) {
+          cancelTierThreePrefetch(sessionId);
+          return { deferred: false, estimate: outcome.estimate, hostReading: outcome.hostCount.hostCount };
+        }
+      } finally {
+        releasePass(entry, pass);
+      }
+      if (due) cancelTierThreePrefetch(sessionId);
+      return { deferred: !due, estimate: null };
+    }
+    if (due) {
+      cancelTierThreePrefetch(sessionId);
+      return { deferred: false, estimate: null };
+    }
+    if (pending === undefined) {
+      const controller = new AbortController();
+      const attempt: TierThreePrefetchState = { controller, generation, replaceGeneration, reading, threshold };
+      tierThreePrefetches.set(sessionId, attempt);
+      journal('tier-hijack', { sessionId, turn, step, tier: 't3', source: 'host',
+        decision: 'prepare-t3', reason: 'prefetch-near-host-point', reading, threshold });
+      void prepareT3Summary({
+        ...input,
+        signal: controller.signal,
+        timeoutMs: Math.min(config.judgeTimeoutMs || DEFAULT_ASK_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS),
+      }).then(prepared => {
+        attempt.prepared = prepared;
+      }).catch(error => {
+        attempt.prepared = null;
+        if (!controller.signal.aborted) {
+          journal('prune-error', { sessionId, turn, step, message: messageOf(error) });
+        }
+      });
+    }
+    return { deferred: true, estimate: null };
   }
 
   async function runStep(session: DshMountSession,
@@ -4186,8 +4301,47 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
         source: 'command', messageId: pendingCommand.messageId,
         commandId: pendingCommand.commandId, busy: true });
     }
+    let backgroundT3Deferred = false;
+    if (manualRequested || cremateMessageId !== undefined) cancelTierThreePrefetch(entry.sessionId);
+    const backgroundHostCompaction = options.hostCompaction;
+    if (config.prunePrefetch && config.tieredCompaction !== null
+      && options.llm !== undefined && backgroundHostCompaction !== undefined
+      && hijackGateOff === null && hostCompactionLockOf(session) === null) {
+      try {
+        // A T1 write may have changed or cleared the first probe.
+        const probe = prunePassRan || stepHostPoint === null ? await backgroundHostCompaction(session, {
+          reading: estimate.totalTokens, windowTokens: config.contextWindowTokens ?? entry.windowTokens,
+        }, signal) : stepHostPoint;
+        if (probe.found && probe.source === 'host') {
+          const background = await advanceTierThreePrefetch({
+            session, entry, tiered: config.tieredCompaction,
+            turn: ordinals.turn, step: ordinals.step,
+            reading: probe.reading, readingScale: 'host', estimate, prefix,
+            llm: options.llm, target: targets.get(entry.sessionId), journal, syncPass, measureRequest,
+            t3KeepUserDeveloperText: readT3KeepUserDeveloperText(),
+            ...(options.estimateMessage === undefined ? {} : { estimateMessage: options.estimateMessage }),
+            ...(options.flush === undefined ? {} : { flush: options.flush }),
+            ...(signal === undefined ? {} : { signal }),
+          }, probe, reading => backgroundHostCompaction(session, { reading, windowTokens: probe.windowTokens }, signal));
+          backgroundT3Deferred = background.deferred;
+          if (background.estimate !== null) {
+            cancelPrefetch(entry, 'compaction-spliced');
+            spendFoldedHandoff(entry.sessionId, targets.get(entry.sessionId));
+            tieredSplicedSteps.set(session.id, stepKey);
+            estimate = background.estimate;
+            hijackGateOff = 'step-already-spliced';
+            const after = background.hostReading ?? null;
+            journal('tier-hijack', { sessionId: entry.sessionId, ...ordinals, tier: 't3',
+              decision: 'post-prefetch-probe', reading: after, threshold: probe.thresholdTokens });
+            duePoint = after !== null && after >= probe.thresholdTokens ? { ...probe, reading: after } : null;
+          }
+        }
+      } catch (error) {
+        journal('prune-error', { sessionId: entry.sessionId, ...ordinals, message: messageOf(error) });
+      }
+    }
     if (config.tieredCompaction !== null && entry.pruneTrigger.autoEnabled
-      && entry.pruneTrigger.tierThreePending
+      && entry.pruneTrigger.tierThreePending && !backgroundT3Deferred
       && !entry.forcedT1Failed
       && !passRunning.has(session.id) && tieredSplicedSteps.get(session.id) !== stepKey
       && cremateMessageId === undefined && !manualRequested
@@ -4219,6 +4373,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               ...(options.flush === undefined ? {} : { flush: options.flush }),
               timeoutMs: config.judgeTimeoutMs,
               ...(signal === undefined ? {} : { signal }),
+              t3KeepUserDeveloperText: readT3KeepUserDeveloperText(),
             });
             if (outcome.spliced) {
               cancelPrefetch(entry, 'compaction-spliced');
@@ -4403,6 +4558,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
               ...(options.flush === undefined ? {} : { flush: options.flush }),
               timeoutMs: config.judgeTimeoutMs,
               ...(signal === undefined ? {} : { signal }),
+              t3KeepUserDeveloperText: readT3KeepUserDeveloperText(),
               hijack,
               ...(prunePassRan ? { t1PassFinished: prunePassFinished } : {}),
               ...(prunePassRan ? {} : {
@@ -4499,6 +4655,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
   }
 
   async function releaseSession(sessionId: string): Promise<boolean> {
+    cancelTierThreePrefetch(sessionId);
     retryOwedTypedClears(sessionId);
     const entry = sessions.get(sessionId);
     if (entry !== undefined) {
@@ -4666,6 +4823,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     for (const entry of sessions.values()) {
       if (to === null && entry.windowTokens === null) continue;
       cancelPrefetch(entry, 'window-changed');
+      cancelTierThreePrefetch(entry.sessionId);
       entry.windowTokens = to;
       entry.pruneTrigger.setWindowTokens(to);
       entry.pruneTrigger.noteColdBoundary();
@@ -4692,6 +4850,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
       const entry = sessions.get(sessionId);
       if (entry === undefined) return;
       cancelPrefetch(entry, 'policy-changed');
+      cancelTierThreePrefetch(entry.sessionId);
       if (takeStoredWindow(entry) && entry.host !== null) {
         entry.hostReservedCompletionTokens = hostReservedCompletionTokensOf(entry.host, entry);
         entry.hostReservedKnown = hostReservedCompletionTokensKnownOf(entry.host, entry);
@@ -4718,6 +4877,7 @@ async function runManualTier2(session: DshMountSession, entry: RacoonsSessionEnt
     close: async () => {
       closing = true;
       closeAbort.abort();
+      for (const sessionId of tierThreePrefetches.keys()) cancelTierThreePrefetch(sessionId);
       typedRequests.releaseLiveCaptures();
       for (const sessionId of [...sessions.keys()]) flushOwed(sessionId);
       await drainAllBoundaries();
@@ -5914,6 +6074,8 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
       const rawModelSettings: unknown =
         (hostConfig as Readonly<Record<string, unknown>>)[MODEL_SETTINGS_CONFIG_KEY];
       const readModelSettingsRecord = createModelSettingsReader(rawModelSettings, warn);
+      const readT3KeepUserDeveloperText = createT3KeepUserDeveloperTextReader(
+        (hostConfig as Readonly<Record<string, unknown>>)[T3_KEEP_USER_DEVELOPER_TEXT_KEY], warn);
       const subagentParents = new Map<string, string>();
       let lastModelKeys: readonly string[] = Object.freeze([]);
       const listModelKeys = async (): Promise<readonly string[]> => {
@@ -6033,6 +6195,7 @@ export function createRacoonsPlugin(options: RacoonsPluginOptions = {}): {
         mount = createRacoonsMount({ config, storage, clock: { nowMs },
           readDefaults,
           readModelSettings: readModelSettingsRecord,
+          readT3KeepUserDeveloperText,
           subagentParentOf: (sessionId: string): string | null =>
             subagentParents.get(sessionId) ?? null,
           ...llm === undefined ? {} : { llm },
